@@ -53,6 +53,12 @@ DLSSNR_PIN(HdrProxy, 92);
 DLSSNR_PIN(HdrTransfer, 96);
 DLSSNR_PIN(ColourTrust, 100);
 DLSSNR_PIN(RatioSmooth, 104);
+DLSSNR_PIN(Pipelined, 108);
+DLSSNR_PIN(ReprojectEdit, 112);
+DLSSNR_PIN(GhostSlack, 116);
+DLSSNR_PIN(EditBlurUv, 120);
+DLSSNR_PIN(MotionConfident, 124);
+DLSSNR_PIN(MinConfidence, 128);
 
 
 #undef DLSSNR_PIN

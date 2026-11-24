@@ -19,14 +19,18 @@
 // shader's. Everything in this file is plumbing: which image is bound where, in what layout, and what
 // goes in the constant block.
 #include "capture.h"
+#include "crossfade/crossfade_vk.h"
+#include "motion/globalmotion_vk.h"
 #include "dlssnr_pass.h"
 #include "scaler_vk.h"
 #include "vk_table.h"
 
 #include "../../common/shm_protocol.h"
 
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace dlssnr {
 
@@ -59,8 +63,16 @@ struct FrameSettings {
     // 1: present the model's raw answer as the frame -- no blend, no guard, no compare.
     uint32_t compositionBypass = 0;
 
-    // How much of the way toward a newly arrived answer the running pair moves each frame, 0..1.
+    // Running the round trip alongside the frame instead of in front of it. From the header's
+    // pipeline field or DLSSNR_PIPELINE; the layer may still turn it off for a frame (a repaint, or
+    // no motion estimate to reproject with).
+    bool pipelined = false;
 
+    // How much of the way toward a newly arrived answer the running pair moves each frame, 0..1.
+    // 1 is the take-it-whole behaviour. Only consulted on the pipelined path.
+    float settleRate = 1.0f;
+
+    // How far past its neighbours' brightness a pipelined pixel may land. See ghostSlackPercent.
     float ghostSlack = 0.5f;
 
     // Radius splitting the stale edit's safe half from the half that can ghost, in uv.
@@ -111,8 +123,13 @@ class Composition {
     // the encode writes normalised linear light instead of an sRGB picture. hdrTransfer = 1 says the
     // swapchain itself carries PQ. Both are honoured only while the device can hold a float16 proxy;
     // Prepare reports the decision it actually made through HdrProxyActive().
+    //
+    // beforeRebuild, when given, runs right before an existing set of surfaces is destroyed. The
+    // pipelined path keeps several frames of this pass's work in flight, so it uses this to wait for
+    // them; the synchronous path has already waited and passes nothing.
     bool Prepare(uint32_t width, uint32_t height, VkFormat swapchainFormat, const FrameSettings& s,
-                 bool linearHdr, bool hdrProxy = false, uint32_t hdrTransfer = 0);
+                 bool linearHdr, bool hdrProxy = false, uint32_t hdrTransfer = 0,
+                 const std::function<void()>& beforeRebuild = nullptr);
 
     // The raster the model will work at, for a caller that has to size a transport before Prepare
     // runs. Same arithmetic Prepare uses, in one place so the two cannot disagree.
@@ -136,6 +153,69 @@ class Composition {
     // Leg 1. Leaves the proxy the model should see in the download buffer, and the swapchain image
     // back in PRESENT_SRC_KHR so a caller that gives up after this still presents something valid.
     bool RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s);
+
+    // The three parts of leg 1, which RecordCapture runs back to back. The pipelined path runs them
+    // on their own: it grabs and encodes every frame, and sends only when the helper is free.
+    bool RecordGrab(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s);
+    bool RecordEncode(VkCommandBuffer cb, const FrameSettings& s);
+    bool RecordSend(VkCommandBuffer cb, const FrameSettings& s);
+
+    // ---------------------------------------------------------------------
+    // The pipelined path, ported from DLSS5VKLayer-Plus. Off unless the header's pipeline field (or
+    // DLSSNR_PIPELINE=1) asks for it; with it off nothing below is allocated or recorded and the
+    // synchronous path above runs exactly as it always has.
+    // ---------------------------------------------------------------------
+
+    // Allocate what the pipelined path needs at the current raster. Call after Prepare; a no-op once
+    // built, and dropped with every other surface on a rebuild. False when it cannot be built, in
+    // which case the caller stays on the synchronous path.
+    bool EnsurePipeline();
+    bool PipelineReady() const { return _pipeReady; }
+
+    // Whether the layer can measure the displacement itself. The pipelined path needs it: without a
+    // motion estimate a stale answer cannot be moved back under its content.
+    bool HasGlobalMotion() const { return _globalMotion != nullptr; }
+
+    // Forget the pairs the pipelined path is holding, so turning it back on starts from a fresh
+    // answer rather than one from before it was switched off.
+    void ResetPipeline() {
+        _flightValid = false;
+        _targetValid = false;
+        _settled = false;
+    }
+
+    // Keep a copy of what this frame is about to send, so the answer can be differenced against it
+    // when it arrives. Recorded straight after RecordSend, in the same command buffer.
+    bool RecordKeepSent(VkCommandBuffer cb);
+    bool HasSentProxy() const { return _targetValid; }
+
+    // A new answer has landed, so the proxy it was computed from stops being the one in flight and
+    // becomes the one the composition reads. A swap of handles, not a copy.
+    // False when there was no proxy in flight to match the answer with, in which case the answer must
+    // not be composed: differenced against any other picture it is not an edit.
+    bool AdoptSentProxy() {
+        if (!_flightValid) return false;
+        std::swap(_proxyTarget, _proxyFlight);
+        std::swap(_workTarget, _workFlight);
+        _flightValid = false;
+        _targetValid = true;
+        return true;
+    }
+
+    // How many presented frames the answer just taken up had been in flight for. The filter on the
+    // displacement divides by it, because what it filters is a velocity.
+    void SetAnswerAge(float frames) { _answerAge = frames > 1.0f ? frames : 1.0f; }
+
+    // Whether this frame recorded a capture readback, which the pipelined path has to wait for
+    // before reading what the copy produced.
+    bool CaptureRecorded() const { return _captureRecorded; }
+
+    // Leg 2 on the pipelined path: compose the held answer onto *this* frame, moved by the measured
+    // global motion to where its content has got to. refreshModel says whether a new answer has just
+    // arrived in the shared region; on the frames between answers it is false and the last answer is
+    // reused -- the helper may be writing that region for the next request, so it must not be read.
+    bool RecordComposePipelined(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                                bool refreshModel);
 
     // The pixels leg 1 produced, and where the model's answer goes before leg 2.
     const void* ProxyPixels() const { return _download.mapped; }
@@ -176,6 +256,27 @@ class Composition {
                _answerXfer.height == _modelH;
     }
     void DropXfer();
+
+    // Frame generation, stage 2: the helper's generated frame, adopted like the answer. It is the
+    // frame between this answer and the previous one, at the model's raster.
+    bool ImportGeneratedFd(int fd, uint32_t w, uint32_t h);
+    bool GeneratedImported() const {
+        return _genXfer.image != VK_NULL_HANDLE && _genXfer.width == _modelW && _genXfer.height == _modelH;
+    }
+    // Whether a generated frame can be shown on this swapchain: an 8-bit frame on an SDR swapchain.
+    bool CanShowGenerated() const;
+    // This frame's generated frame is in the imported image (the dma-buf route).
+    bool UseImportedGenerated() {
+        _genSource = GeneratedImported() ? 1 : 0;
+        return _genSource != 0;
+    }
+    // Or it came through the shared-memory file: copied into a staging buffer here, uploaded by
+    // RecordGenerated. Tightly packed RGBA8, w x h.
+    bool UploadGenerated(const void* pixels, uint32_t w, uint32_t h);
+    bool HasGenerated() const { return _genSource != 0; }
+    // Take the generated frame from the helper and put it in a swapchain image of our own, scaled to
+    // the swapchain, ready to present. The image was just acquired, so its contents do not matter.
+    bool RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage);
 
     // The channel's readiness, restated every present: the exportable proxy is only built while it
     // is on, and leg 1 only writes it while it is on. Turning it off mid-run falls back to the
@@ -239,6 +340,7 @@ class Composition {
     void DropHostBuffer(HostBuffer& buf);
     void EnsureTransport();
     void DropAll();
+    void DropPipeline();
 
     bool BuildMeterPipeline();
     void DropMeterObjects();
@@ -277,6 +379,25 @@ class Composition {
     bool _haveModel = false;
 
     Image _frame{}, _keep{}, _proxy{}, _work{}, _model{}, _composed{};
+
+    // The pipelined path's surfaces. _proxyFlight/_workFlight hold what was sent and is still being
+    // worked on; _proxyTarget/_workTarget/_modelTarget the pair that last came back; _proxySent/
+    // _workSent (with _model) the running pair the settle ramp walks toward the target. Allocated by
+    // EnsurePipeline only.
+    Image _proxySent{}, _workSent{};
+    Image _proxyFlight{}, _workFlight{};
+    Image _proxyTarget{}, _workTarget{}, _modelTarget{};
+    std::unique_ptr<CrossfadeVk> _crossfade;
+    std::unique_ptr<GlobalMotionVk> _globalMotion;
+    bool _pipeTried = false;
+    bool _pipeReady = false;
+    bool _settled = false;
+    bool _targetValid = false;
+    bool _flightValid = false;
+    float _answerAge = 1.0f;
+    // Frames since the picture the estimate is measured against was recorded: the round trip the
+    // answer took, plus one for every frame it has been held since.
+    float _ageFrames = 1.0f;
 
     // Supersampling: the model works above the frame, so the proxy is enlarged on the way in and the
     // answer averaged back on the way out. _modelNative holds that average; without it the resolve
@@ -318,6 +439,10 @@ class Composition {
     // _answerXfer is the helper's answer, imported from its dma-buf. Both are null when the
     // channel is not up, and the host transport above carries the frame.
     Image _proxyXfer{}, _answerXfer{};
+    Image _genXfer{};  // frame generation's in-between frame, imported from the helper
+    Image _genLocal{};       // ... or uploaded from the shared-memory file
+    HostBuffer _genStaging{};
+    int _genSource = 0;      // where this frame's generated frame is: 0 none, 1 _genXfer, 2 _genLocal
     bool _dmaBuf = false;
     bool _answerViaFd = false;
 

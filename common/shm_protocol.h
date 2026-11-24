@@ -13,6 +13,8 @@
 //   [0, kHeaderBytes)                       ShmHeader
 //   [kHeaderBytes, +kMaxFrame)              the proxy the layer encoded, for the model
 //   [kHeaderBytes + kMaxFrame, +kMaxFrame)  the model's answer, for the composition
+//   [kHeaderBytes + 2*kMaxFrame, +kGenFrame) frame generation's in-between frame (v24), when the
+//                                           layer cannot adopt the helper's dma-buf
 //
 // The proxy is R8G8B8A8_UNORM, display-referred, unless the HDR path is on: then it is
 // R16G16B16A16_SFLOAT carrying linear light normalised by the white point, and the model is shown the
@@ -37,7 +39,11 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // 64 KiB because VK_EXT_external_memory_host demands the imported pointer meet
 // minImportedHostPointerAlignment and NVIDIA answers 64 KiB, and the dma-buf exchange and HDR
 // and round-trip attribution. A stale mapping of either lineage must be re-created, not half-read.
-static constexpr uint32_t kShmVersion = 20;
+// v21 (DLSS5VKLayer-Merged, now DLSS5VKLayer-Enhanced): the Plus branch's pipelined path appended after mvecPixelSize -- the
+// run-alongside switch, its settle, ghost bound, edit split, cadence and motion smoothing, and the
+// helper's round-trip attribution stamps. Every older offset is unchanged.
+// v22: compareKey appended after the round-trip stamps (the compare view's in-game key).
+static constexpr uint32_t kShmVersion = 26;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -50,6 +56,10 @@ static constexpr uint32_t kMinW = 64, kMinH = 64;
 // each region. The mapping is file-backed and sparse, so an SDR session never commits the second half.
 static constexpr size_t kMaxFrame = size_t(kMaxW) * kMaxH * 8;
 static constexpr size_t kHeaderBytes = 65536;
+// The generated frame is always 8-bit, so its region is half the size of the others. Its offset is a
+// 64 KiB multiple like theirs.
+static constexpr size_t kGenFrame = size_t(kMaxW) * kMaxH * 4;
+static constexpr size_t kGenOffset = kHeaderBytes + kMaxFrame * 2;
 
 // The ceiling on how many times the model runs over one frame. It is OptiScaler's
 // DlssNr::kMaxPasses and sizes the per-pass arrays below.
@@ -203,7 +213,7 @@ inline std::string ShmRuntimeDir() {
 
 inline std::string ShmDefaultPath() { return ShmRuntimeDir() + "/shm.bin"; }
 
-inline size_t ShmTotalBytes() { return kHeaderBytes + kMaxFrame * 2; }
+inline size_t ShmTotalBytes() { return kHeaderBytes + kMaxFrame * 2 + kGenFrame; }
 
 // One pass's overrides. Every field is present; `overrideMask` says which of them mean anything.
 struct PassControl {
@@ -533,6 +543,84 @@ struct ShmHeader {
     std::atomic<uint32_t> sdr16Multipass;
     std::atomic<uint32_t> mvecPixelSize;
 
+    // --- v21: the pipelined path, ported from DLSS5VKLayer-Plus ---------------------------------
+    // Whether the layer waits for the model (0, the default and the original behaviour) or lets it
+    // work alongside the game's next frame (1). Running alongside costs staleness in the *edit*
+    // only: the frame under it is always the one being presented, and the layer measures its own
+    // global motion to move the stale edit back under its content. DLSSNR_PIPELINE=0/1 overrides.
+    std::atomic<uint32_t> pipeline;
+    // How far the running answer/proxy pair walks toward a newly arrived one each frame, in
+    // hundredths. 100 takes a new answer whole; lower values turn the step into a ramp.
+    std::atomic<uint32_t> settlePercent;
+    // How far past its own neighbourhood's brightness a pipelined pixel may land, in hundredths.
+    // This is what stops a stale edit from showing as a second copy of the scene.
+    std::atomic<uint32_t> ghostSlackPercent;
+    // Radius splitting a stale edit into the low half that cannot ghost and the high half that can,
+    // in thousandths of the frame's width. 0 applies the edit whole.
+    std::atomic<uint32_t> editBlurMilli;
+    // The gap between model requests, in presented frames. 0 and 1 leave it to the round trip.
+    std::atomic<uint32_t> publishStride;
+    // How hard the measured displacement is filtered over time, in hundredths.
+    std::atomic<uint32_t> motionSmoothPercent;
+    // Round-trip attribution, written by the helper: when its poll first saw the request and when
+    // the answer was in shared memory. Milliseconds as double bits, split into 32-bit halves so the
+    // layout is identical under GCC and MinGW. Diagnostic only.
+    std::atomic<uint32_t> dbgDetectLo;
+    std::atomic<uint32_t> dbgDetectHi;
+    std::atomic<uint32_t> dbgWrittenLo;
+    std::atomic<uint32_t> dbgWrittenHi;
+
+    // v22: a second in-game key, which switches the compare view between off and the last compare
+    // mode used (wipe until one has been). A Linux KEY_* code, 0 for none; DLSSNR_COMPARE_KEY wins.
+    std::atomic<uint32_t> compareKey;
+
+    // v23: frame generation, stage 2 -- NVIDIA's frame generation model run between two answers, and
+    // the frame it makes presented by the layer between the real ones.
+    //
+    // fgMode is the user's choice: 0 off, 1 2x (one generated frame per real one); higher values are
+    // kept for 3x/4x. The helper also sets 1 at start when DLSSNR_MFG=1. The layer reads it when a swapchain is created (it asks for one more
+    // image, so it can hold a frame of its own while the application holds one) and on every present.
+    std::atomic<uint32_t> fgMode;
+    // The generated frame crosses as a dma-buf exactly like the answer: the helper owns an exportable
+    // image and names it here; the layer adopts it and echoes the sequence it holds in layerGenSeq.
+    std::atomic<uint32_t> genExportSeq;
+    std::atomic<uint32_t> genPid;
+    std::atomic<uint32_t> genFd;
+    std::atomic<uint32_t> genGen;
+    std::atomic<uint32_t> layerGenSeq;
+    // The request whose generated frame is in the image (it lies between that answer and the one
+    // before it), stored before seq_resp; 0 when this answer has none.
+    std::atomic<uint32_t> genReq;
+    // How many generated frames the layer has put on screen. Diagnostic.
+    std::atomic<uint32_t> layerGenFrames;
+
+    // v24: the generated frame through the shared-memory file, for a layer that cannot open the
+    // helper's dma-buf (a program inside the Steam Runtime container, for one). The layer sets
+    // layerGenShm while it wants that; the helper then writes the frame into the region at
+    // kGenOffset, tightly packed RGBA8, genW x genH. genWhere says where this answer's generated frame
+    // is: 1 the dma-buf image, 2 the region. All stored before seq_resp.
+    std::atomic<uint32_t> layerGenShm;
+    std::atomic<uint32_t> genWhere;
+    std::atomic<uint32_t> genW;
+    std::atomic<uint32_t> genH;
+
+    // v25: frame rate and pacing, for the window's pacing card. Written by the layer.
+    // The slowest 1% of the gaps between the application's presents over the last 240 (ms, float
+    // bits): 1000 / this is the "1% low" frame rate.
+    std::atomic<uint32_t> layerFrameP99Bits;
+    // How long the real frame is held back after a generated one, smoothed (ms, float bits; 0 without
+    // frame generation).
+    std::atomic<uint32_t> layerHoldMsBits;
+    // Generated frames that had no free swapchain image, and frames presented without the model's
+    // answer (the helper not ready, a size change, a refused frame). Running counts.
+    std::atomic<uint32_t> layerGenSkipped;
+    std::atomic<uint32_t> layerPassedThrough;
+
+    // v26: the in-game OSD (frame rate, frame generation, GPU and CPU load, power and temperatures in
+    // the top-left corner). osdShown is the switch, flipped by the window or by osdKey in game (a Linux
+    // KEY_ code, F10 by default, 0 for none; DLSSNR_OSD_KEY wins).
+    std::atomic<uint32_t> osdShown;
+    std::atomic<uint32_t> osdKey;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -548,7 +636,14 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 1968, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2084, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, osdShown) == 2076, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, layerFrameP99Bits) == 2060, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, layerGenShm) == 2044, "layout changed -- bump kShmVersion");
+static_assert(kGenOffset % 65536 == 0, "the generated frame's region must stay 64 KiB aligned");
+static_assert(offsetof(ShmHeader, fgMode) == 2012, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, compareKey) == 2008, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, pipeline) == 1968, "layout changed -- bump kShmVersion");
 
 static_assert(offsetof(ShmHeader, enabled) == 44, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, transferStrengthBits) == 88, "layout changed -- bump kShmVersion");
@@ -615,6 +710,9 @@ inline void ShmResetSettings(ShmHeader* h) {
         uint32_t answerExportSeq, answerPid, answerFd, answerGen;
         uint32_t layerProxySeq, layerAnswerSeq;
         uint32_t hdrDetected, hdrActive, proxyFormat, hdrEncode;
+        uint32_t genExportSeq, genPid, genFd, genGen, layerGenSeq, genReq, layerGenFrames;
+        uint32_t layerGenShm, genWhere, genW, genH;
+        uint32_t layerFrameP99Bits, layerHoldMsBits, layerGenSkipped, layerPassedThrough;
     } v;
 #define DLSSNR_SAVE(f) v.f = h->f.load()
     DLSSNR_SAVE(seq_req); DLSSNR_SAVE(seq_resp); DLSSNR_SAVE(width); DLSSNR_SAVE(height);
@@ -633,6 +731,11 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_SAVE(answerExportSeq); DLSSNR_SAVE(answerPid); DLSSNR_SAVE(answerFd);
     DLSSNR_SAVE(answerGen); DLSSNR_SAVE(layerProxySeq); DLSSNR_SAVE(layerAnswerSeq);
     DLSSNR_SAVE(hdrDetected); DLSSNR_SAVE(hdrActive); DLSSNR_SAVE(proxyFormat); DLSSNR_SAVE(hdrEncode);
+    DLSSNR_SAVE(genExportSeq); DLSSNR_SAVE(genPid); DLSSNR_SAVE(genFd); DLSSNR_SAVE(genGen);
+    DLSSNR_SAVE(layerGenSeq); DLSSNR_SAVE(genReq); DLSSNR_SAVE(layerGenFrames);
+    DLSSNR_SAVE(layerGenShm); DLSSNR_SAVE(genWhere); DLSSNR_SAVE(genW); DLSSNR_SAVE(genH);
+    DLSSNR_SAVE(layerFrameP99Bits); DLSSNR_SAVE(layerHoldMsBits); DLSSNR_SAVE(layerGenSkipped);
+    DLSSNR_SAVE(layerPassedThrough);
 #undef DLSSNR_SAVE
     char helperReason[kReasonBytes], layerReason[kReasonBytes], gameName[kNameBytes];
     std::memcpy(helperReason, h->helperReason, sizeof(helperReason));
@@ -657,6 +760,11 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_LOAD(answerExportSeq); DLSSNR_LOAD(answerPid); DLSSNR_LOAD(answerFd);
     DLSSNR_LOAD(answerGen); DLSSNR_LOAD(layerProxySeq); DLSSNR_LOAD(layerAnswerSeq);
     DLSSNR_LOAD(hdrDetected); DLSSNR_LOAD(hdrActive); DLSSNR_LOAD(proxyFormat); DLSSNR_LOAD(hdrEncode);
+    DLSSNR_LOAD(genExportSeq); DLSSNR_LOAD(genPid); DLSSNR_LOAD(genFd); DLSSNR_LOAD(genGen);
+    DLSSNR_LOAD(layerGenSeq); DLSSNR_LOAD(genReq); DLSSNR_LOAD(layerGenFrames);
+    DLSSNR_LOAD(layerGenShm); DLSSNR_LOAD(genWhere); DLSSNR_LOAD(genW); DLSSNR_LOAD(genH);
+    DLSSNR_LOAD(layerFrameP99Bits); DLSSNR_LOAD(layerHoldMsBits); DLSSNR_LOAD(layerGenSkipped);
+    DLSSNR_LOAD(layerPassedThrough);
 #undef DLSSNR_LOAD
     std::memcpy(h->helperReason, helperReason, sizeof(helperReason));
     std::memcpy(h->layerReason, layerReason, sizeof(layerReason));
@@ -668,13 +776,19 @@ inline void ShmResetSettings(ShmHeader* h) {
 }
 
 inline void ShmInitDefaults(ShmHeader* h) {
+    // The header is marked invalid first and valid last. Between the two, every setting passes
+    // through zero on its way to its default, and a reader that copied the settings in that window
+    // -- the interface saves them to config.ini whenever they change -- stored zeros as if they were
+    // the user's choices. That is how "Apply the model's edit" came to be saved off when two builds
+    // were re-initialising each other. Readers check ShmHeaderValid and wait for the magic.
+    h->magic.store(0);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     std::memset(static_cast<void*>(h), 0, sizeof(ShmHeader));
-    h->magic.store(kShmMagic);
-    h->version.store(kShmVersion);
     h->helperState.store(kHelperStopped);
     h->format.store(1);
     h->passes.store(1);
     h->enabled.store(1);
+    h->osdKey.store(68);  // KEY_F10
     h->autoMask.store(1);
     h->intensityBits.store(FloatToBits(1.0f));
     h->localToneBits.store(FloatToBits(1.0f));
@@ -717,6 +831,13 @@ inline void ShmInitDefaults(ShmHeader* h) {
     h->ratioSmoothPercent.store(100);
     h->sdr16Multipass.store(0);
 
+    h->pipeline.store(0);
+    h->settlePercent.store(100);
+    h->ghostSlackPercent.store(50);
+    h->editBlurMilli.store(0);
+    h->publishStride.store(0);
+    h->motionSmoothPercent.store(100);
+
 
     for (uint32_t i = 0; i < kMaxPasses; ++i) {
         h->pass[i].overrideMask.store(0);
@@ -731,6 +852,19 @@ inline void ShmInitDefaults(ShmHeader* h) {
         h->pass[i].preset.store(0);
         h->pass[i].autoMask.store(1);
     }
+
+    // Valid last, after every default is in place. See the top of this function.
+    h->version.store(kShmVersion);
+    std::atomic_thread_fence(std::memory_order_release);
+    h->magic.store(kShmMagic);
+}
+
+// Whether the header is a fully initialised one of this build's version. Anything that copies the
+// settings out of it -- above all into config.ini -- checks this first, so a header that belongs to
+// another build, or is half-way through being reset, is never mistaken for the user's settings.
+inline bool ShmHeaderValid(const ShmHeader* h) {
+    return h && h->magic.load(std::memory_order_acquire) == kShmMagic &&
+           h->version.load() == kShmVersion && h->passes.load() != 0;
 }
 
 inline uint32_t ShmPassCeiling(const ShmHeader* h) {
@@ -798,4 +932,20 @@ inline uint32_t ShmMVecQuality(const ShmHeader* h) {
 inline uint32_t ShmMVecPixelSize(const ShmHeader* h) {
     const uint32_t size = h->mvecPixelSize.load();
     return size <= kMVecPixels8 ? size : kMVecPixels4;
+}
+
+inline bool ShmPipelined(const ShmHeader* h) { return h && h->pipeline.load() != 0; }
+
+// Milliseconds cross the boundary as bits, for the same reason the floats do: a double is not
+// guaranteed to be a lock-free atomic, and the two processes are built by different toolchains.
+inline uint64_t DoubleBits(double d) {
+    uint64_t u = 0;
+    std::memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+inline double BitsDouble(uint64_t u) {
+    double d = 0.0;
+    std::memcpy(&d, &u, sizeof(d));
+    return d;
 }

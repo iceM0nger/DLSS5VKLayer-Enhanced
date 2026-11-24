@@ -12,6 +12,7 @@
 #include <vulkan/vk_layer.h>
 
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,11 @@
 
 #include "../../common/shm_protocol.h"
 #include "composition.h"
+#include "../../common/version.h"
+#include "log.h"
+#include "badge/badge_vk.h"
+#include "osd/osd_vk.h"
+#include "osd/sysstats.h"
 #include "hotkey.h"
 #include "vk_table.h"
 
@@ -67,21 +73,14 @@ static bool LayerRequestedForLogging() {
 
 static void Log(const char* fmt, ...) {
     if (!LayerRequestedForLogging()) return;
-    static FILE* f = [] {
-        const char* p = getenv("DLSSNR_LOG");
-        return p && *p ? fopen(p, "a") : stderr;
-    }();
     char buf[2048];
     va_list args;
     va_start(args, fmt);
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    // One mutex for the sink, not one per line: the previous form allocated a fresh
-    // std::mutex on every call and leaked it, which at present rates is a leak per frame.
-    static std::mutex sinkMutex;
-    std::lock_guard<std::mutex> lk(sinkMutex);
-    fprintf(f, "[dlssnr-layer] %s\n", buf);
-    fflush(f);
+    // The same sink and lock as the composition's (log.h): one file, lines never interleaved.
+    std::lock_guard<std::mutex> lk(dlssnr::LogMutex());
+    dlssnr::WriteLogLine(dlssnr::LogSink(), buf);
 }
 
 static bool TimeEnabled() {
@@ -138,6 +137,9 @@ struct ShmMap {
     uint8_t* inPixels = nullptr;
     uint8_t* outPixels = nullptr;
     size_t mappedFrameBytes = 0;
+    // Frame generation's region (v24), mapped on first use at the size in use.
+    uint8_t* genPixels = nullptr;
+    size_t genMappedBytes = 0;
     uint32_t seq = 0;
     uint32_t timeouts = 0;
 
@@ -147,6 +149,26 @@ struct ShmMap {
     double retryAfterMs = 0.0;
     uint32_t lastControlSeq = 0;
     uint32_t lastHeartbeat = 0;
+
+    // The pipelined transport (from DLSS5VKLayer-Plus): a request published and not waited for.
+    // pendingReq is the request the helper has not answered yet, 0 when none is out; the rest is
+    // what that request was, so the answer can be checked against it when it lands.
+    uint32_t pendingReq = 0;
+    uint32_t pendingW = 0, pendingH = 0;
+    size_t pendingBytes = 0;
+    bool pendingAnswerFd = false;
+    double publishMs = 0.0;     // when the request was handed to the helper
+    double recordMs = 0.0;      // when its pixels were recorded
+    // How old, in presented frames, the answers being composed are.
+    uint64_t frames = 0;
+    uint64_t publishedAtFrame = 0;
+    uint32_t lastAge = 1;
+    uint64_t ageSum = 0;
+    uint32_t ageCount = 0;
+    uint32_t ageMax = 0;
+    // Where the round trip goes; see dbgDetectLo in the protocol.
+    double rtSum = 0.0, helperSum = 0.0, deferSum = 0.0;
+    uint32_t rtCount = 0;
     bool dead = false;
     // The file path, kept so the dma-buf socket can be named beside it.
     std::string path;
@@ -231,6 +253,24 @@ static bool ShmMapFrames(ShmMap& s, size_t bytes) {
     s.inPixels = (uint8_t*) in;
     s.outPixels = (uint8_t*) out;
     s.mappedFrameBytes = want;
+    return true;
+}
+
+// The generated frame's region, read-only in practice, mapped at the size this frame needs.
+static bool ShmMapGen(ShmMap& s, size_t bytes) {
+    if (s.genPixels && s.genMappedBytes >= bytes) return true;
+    if (s.fd < 0 || bytes > kGenFrame) return false;
+    const size_t want = ((bytes + 65535) / 65536) * 65536;
+    if (s.genPixels) munmap(s.genPixels, s.genMappedBytes);
+    s.genPixels = nullptr;
+    s.genMappedBytes = 0;
+    void* p = mmap(nullptr, want, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, (off_t) kGenOffset);
+    if (p == MAP_FAILED) {
+        Log("[shm] could not map the generated frame's region (%zu bytes)", want);
+        return false;
+    }
+    s.genPixels = (uint8_t*) p;
+    s.genMappedBytes = want;
     return true;
 }
 
@@ -343,6 +383,166 @@ static bool DmaBufEnabled() {
         return !(v && !strcmp(v, "0"));
     }();
     return on;
+}
+
+// ---------------------------------------------------------------------------
+// The pipelined transport: publish, and do not wait (ported from DLSS5VKLayer-Plus)
+// ---------------------------------------------------------------------------
+// The blocking round trip below is exact and it is also the whole frame cost: the game's GPU idles
+// while the model runs. Publishing without waiting lets the two overlap, at the price of the answer
+// being a few frames old when it lands -- which the composition answers by measuring the motion in
+// between and moving the answer by it. Whether the input region may be written again is not
+// guessed: seq_resp says the helper has finished with the last request.
+static bool ShmAnswerReady(ShmMap& s) {
+    return s.hdr && s.pendingReq != 0 && s.hdr->seq_resp.load() >= s.pendingReq;
+}
+
+// Not only this path's own request: a synchronous round trip that timed out leaves its request with
+// the helper, and publishing over it rewrites the region and the raster the helper is still reading
+// (seen 2026-11-23 right after a swapchain rebuild). The helper's own counter says whether it is
+// between frames. A helper that restarts sets seq_resp to seq_req, which frees this again.
+static bool ShmInputFree(ShmMap& s) {
+    if (!s.hdr) return false;
+    if (s.pendingReq != 0 && s.hdr->seq_resp.load() < s.pendingReq) return false;
+    return s.hdr->seq_resp.load() >= s.hdr->seq_req.load();
+}
+
+// The gap the user asked for between requests, in presented frames. DLSSNR_PUBLISH_STRIDE
+// overrides it. Bounded, because a stride longer than the estimator can warp across is a worse
+// picture rather than a smoother one.
+static uint32_t ShmPublishStride(ShmMap& s) {
+    static const int forced = [] {
+        const char* v = getenv("DLSSNR_PUBLISH_STRIDE");
+        return v && *v ? atoi(v) : -1;
+    }();
+    if (forced >= 0) return uint32_t(forced > 64 ? 64 : forced);
+    if (!s.hdr) return 0;
+    const uint32_t v = s.hdr->publishStride.load();
+    return v > 64 ? 64 : v;
+}
+
+// How many presented frames the answer spent in flight, and where its round trip went.
+static void ShmNoteAge(ShmMap& s) {
+    const uint64_t age = s.frames - s.publishedAtFrame;
+    {
+        const double collect = NowMs();
+        const double detect = BitsDouble(ShmLoad64(s.hdr->dbgDetectLo, s.hdr->dbgDetectHi));
+        const double written = BitsDouble(ShmLoad64(s.hdr->dbgWrittenLo, s.hdr->dbgWrittenHi));
+        const double rt = collect - s.publishMs;
+        const double helper = written - detect;
+        if (rt > 0.0 && helper >= 0.0 && helper <= rt) {
+            s.rtSum += rt;
+            s.helperSum += helper;
+            s.deferSum += s.publishMs - s.recordMs;
+            ++s.rtCount;
+        }
+    }
+    s.lastAge = uint32_t(age ? age : 1);
+    s.ageSum += age;
+    s.ageMax = age > s.ageMax ? uint32_t(age) : s.ageMax;
+    if (++s.ageCount >= 300) {
+        if (TimeEnabled()) {
+            Log("[pipe] answers are %.1f frames old on average, worst %u; request gap %u (0 = as soon as "
+                "ready)", double(s.ageSum) / double(s.ageCount), s.ageMax, ShmPublishStride(s));
+            if (s.rtCount) {
+                const double n = double(s.rtCount);
+                Log("[pipe] round trip %.2f ms = helper %.2f + handshake %.2f; the proxy was recorded "
+                    "%.2f ms before it was published",
+                    s.rtSum / n, s.helperSum / n, (s.rtSum - s.helperSum) / n, s.deferSum / n);
+            }
+        }
+        s.rtSum = s.helperSum = s.deferSum = 0.0;
+        s.rtCount = 0;
+        s.ageSum = 0;
+        s.ageCount = 0;
+        s.ageMax = 0;
+    }
+}
+
+// Take delivery of an answer that has already arrived. Never blocks. False when there was none, or
+// when the one that arrived does not belong to the raster and transport this frame is using -- a
+// rebuild between the publish and the answer makes it some other frame's bytes.
+static bool ShmCollect(ShmMap& s, void* modelOut, uint32_t curW, uint32_t curH, size_t curBytes,
+                       bool answerViaFdNow) {
+    if (!ShmAnswerReady(s)) return false;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint32_t req = s.pendingReq;
+    const bool ok = s.hdr->seq_ok.load() >= req && s.hdr->answeredW.load() == s.pendingW &&
+                    s.hdr->answeredH.load() == s.pendingH && s.pendingW == curW && s.pendingH == curH &&
+                    s.pendingBytes == curBytes && s.pendingAnswerFd == answerViaFdNow;
+    ShmNoteAge(s);
+    s.pendingReq = 0;
+    s.timeouts = 0;
+    if (!ok) {
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1) < 8) Log("[pipe] answer %u not usable here (ok=%u)", req, s.hdr->seq_ok.load());
+        return false;
+    }
+    s.everAnswered = true;
+    if (!s.pendingAnswerFd && modelOut && modelOut != (void*) s.outPixels)
+        std::memcpy(modelOut, s.outPixels, s.pendingBytes);
+    return true;
+}
+
+// Hand over a frame whose pixels the GPU has already finished writing. Never blocks. The same
+// publish the synchronous round trip makes, field for field.
+static bool ShmPublish(ShmMap& s, uint32_t w, uint32_t h, size_t bytes, const void* proxy,
+                       bool proxyInRegion, bool answerFromFd, bool hdrEncode) {
+    if (s.dead || !s.hdr) return false;
+    if (w > kMaxW || h > kMaxH || w < kMinW || h < kMinH) return false;
+    if (bytes != size_t(w) * h * 4 && bytes != size_t(w) * h * 8) return false;
+    if (s.hdr->quit.load()) { s.dead = true; return false; }
+    if (!ShmMapFrames(s, bytes)) { s.dead = true; return false; }
+    if (!proxyInRegion && proxy && proxy != (const void*) s.inPixels) std::memcpy(s.inPixels, proxy, bytes);
+    s.hdr->width.store(w);
+    s.hdr->height.store(h);
+    s.hdr->format.store(1u);
+    s.hdr->hdrEncode.store(hdrEncode ? 1u : 0u);
+    const uint32_t req = s.hdr->seq_req.load() + 1;
+    std::atomic_thread_fence(std::memory_order_release);
+    s.hdr->seq_req.store(req);
+    s.pendingReq = req;
+    s.pendingW = w;
+    s.pendingH = h;
+    s.pendingBytes = bytes;
+    s.pendingAnswerFd = answerFromFd;
+    s.publishedAtFrame = s.frames;
+    s.publishMs = NowMs();
+    {
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1) < 3)
+            Log("[pipe] published request %u: %ux%u, %zu bytes, proxy %s, answer %s, hdr=%d "
+                "(seq_resp=%u, helperState=%u)", req, w, h, bytes,
+                proxyInRegion ? "via dma-buf" : (proxy == (const void*) s.inPixels ? "in region" : "copied"),
+                answerFromFd ? "via dma-buf" : "shared memory", int(hdrEncode), s.hdr->seq_resp.load(),
+                s.hdr->helperState.load());
+    }
+    return true;
+}
+
+// A request that has been out too long. The synchronous path would have timed out by now, and so
+// does this: the request is written off and, after four in a row, the helper is treated as gone
+// exactly as the synchronous path treats it.
+static void ShmCheckPending(ShmMap& s) {
+    if (!s.hdr || !s.pendingReq || ShmAnswerReady(s)) return;
+    const bool helperPresent = s.hdr->helperState.load() != kHelperStopped;
+    const double budgetMs = !helperPresent ? 250.0 : (s.everAnswered ? 1000.0 : 10000.0);
+    if (NowMs() - s.publishMs < budgetMs) return;
+    {
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1) < 8)
+            Log("[pipe] request %u unanswered after %.0f ms: seq_req=%u seq_resp=%u seq_ok=%u "
+                "version=%u helperState=%u heartbeat=%u", s.pendingReq, NowMs() - s.publishMs,
+                s.hdr->seq_req.load(), s.hdr->seq_resp.load(), s.hdr->seq_ok.load(),
+                s.hdr->version.load(), s.hdr->helperState.load(), s.hdr->heartbeat.load());
+    }
+    s.pendingReq = 0;
+    if (++s.timeouts >= 4) {
+        s.dead = true;
+        s.retryAfterMs = NowMs() + 5000.0;
+        Log("[pipe] no answer in %.0f ms x4 (helper %s); passing frames through, retrying in 5s", budgetMs,
+            helperPresent ? "is present but silent" : "not running");
+    }
 }
 
 static bool ShmProcessFrame(ShmMap& s, uint32_t w, uint32_t h, size_t bytes, const void* proxy,
@@ -464,7 +664,7 @@ struct InstanceChain {
     X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkGetDeviceQueue2) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) \
     X(vkGetSwapchainImagesKHR) X(vkQueuePresentKHR) X(vkQueueSubmit) X(vkQueueSubmit2) X(vkQueueWaitIdle) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
-    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) \
     X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) \
     X(vkMapMemory) X(vkUnmapMemory) X(vkCreateBuffer) X(vkDestroyBuffer) \
@@ -504,9 +704,66 @@ struct SwapchainState {
     bool ready = false;
     bool passThrough = false;
 
+    // A ring for the pipelined path, so the present hook never waits for the work it just submitted.
+    // Three slots: one being recorded, one in flight, one spare, so the only wait left is on a slot
+    // three frames old. Separate from cb above, which the synchronous path keeps for itself.
+    static constexpr uint32_t kRing = 3;
+    VkCommandBuffer ring[kRing] = {};
+    VkFence ringFence[kRing] = {};
+    bool ringSubmitted[kRing] = {};
+    uint64_t ringSerial[kRing] = {};
+    uint64_t serial = 0;
+    uint32_t ringSlot = 0;
+    // A send recorded into a slot, published once that slot's GPU work has landed. The helper reads
+    // those pages the moment it sees the sequence number, so the copy into them must be complete.
+    uint32_t pendingSlot = kRing;
+    uint64_t pendingSerial = 0;
+    uint32_t pendingW = 0, pendingH = 0;
+    size_t pendingBytes = 0;
+    bool pendingProxyInRegion = false, pendingAnswerFd = false, pendingHdr = false;
+    bool wasPipelined = false;
+
     // The pass. Owns every surface it needs, including the transport pair -- the shared-memory
     // regions themselves when the driver will import them, host-visible staging when it will not.
     std::unique_ptr<dlssnr::Composition> comp;
+    // The "layer active" badge, built on first use; badgeOff once it could not be built here.
+    std::unique_ptr<dlssnr::BadgeVk> badge;
+    bool badgeOff = false;
+    // The in-game keys' labels ("DLSS5-NR ON / OFF", "COMPARE ..."), one per BadgeKind, built on first
+    // use. With neural rendering off nothing else is submitted, so they have their own small ring of
+    // command buffers.
+    std::unique_ptr<dlssnr::BadgeVk> labels[dlssnr::kBadgeKinds];
+    bool labelsOff = false;
+    static constexpr uint32_t kLabelRing = 3;
+    VkCommandBuffer labelCb[kLabelRing] = {};
+    VkFence labelFence[kLabelRing] = {};
+    bool labelSubmitted[kLabelRing] = {};
+    uint32_t labelSlot = 0;
+
+    // Frame generation, stage 2: a swapchain image of our own per real frame, holding the frame
+    // the helper generated between this answer and the previous one, presented half a frame before
+    // the real one. Built on first use.
+    VkCommandBuffer genCb = VK_NULL_HANDLE;
+    VkFence genFence = VK_NULL_HANDLE;
+    VkSemaphore genAcquire = VK_NULL_HANDLE;
+    bool genOff = false;       // gave up on this swapchain
+    bool genReady = false;     // this frame's answer came with a generated frame
+    bool extraImage = false;   // asked for one more image at creation
+    double lastRealMs = 0.0;   // when the application last presented, and the gap between its presents
+    double intervalMs = 0.0;
+    // The last 240 gaps, for the "1% low" (the slowest 1% of them).
+    static constexpr uint32_t kGaps = 240;
+    float gaps[kGaps] = {};
+    uint32_t gapCount = 0, gapPos = 0, gapsSincePublish = 0;
+    uint64_t genShown = 0, genMissed = 0;
+
+    // The in-game OSD (top-left), built when first shown; its text is repainted 4 times a second.
+    std::unique_ptr<dlssnr::OsdVk> osd;
+    bool osdOff = false;
+    double osdNextMs = 0.0, osdBaseMs = 0.0;
+    uint64_t osdFrames = 0, osdBaseFrames = 0, osdBaseGen = 0;
+    double osdGameFps = 0.0, osdGenFps = 0.0;
+    float p99Ms = 0.0f;   // the slowest 1% of the gaps, as last measured
 };
 
 struct DeviceChain {
@@ -560,10 +817,12 @@ struct DeviceChain {
     ShmMap shm;
     uint64_t framesComposed = 0;
     uint64_t framesPassedThrough = 0;
+    double holdEmaMs = 0.0;   // the pacing hold, smoothed, for the window
     // Phase 5: the dma-buf exchange. The export sequences last imported; a new sequence means the
     // image behind the descriptor changed and the reference is taken again.
     uint32_t proxySeqSeen = 0;
     uint32_t answerSeqSeen = 0;
+    uint32_t genSeqSeen = 0;   // frame generation's crossing image
 };
 
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
@@ -589,6 +848,18 @@ static PrimarySwap g_primary;
 static std::mutex g_primaryMutex;
 
 // Adopts a larger swapchain; a present from anything else passes through untouched.
+// Frame generation, stage 2. On when the helper says so (fgMode 1, which DLSSNR_MFG=1 sets at its
+// start) or when this process has DLSSNR_MFG=1; DLSSNR_MFG=0 here keeps it off for this program.
+static bool FrameGenWanted(DeviceChain* dc) {
+    static const int env = [] {
+        const char* v = getenv("DLSSNR_MFG");
+        return v && *v ? atoi(v) : -1;
+    }();
+    if (env == 0) return false;
+    if (env >= 1) return true;
+    return ShmOpen(dc->shm) && dc->shm.hdr->fgMode.load() >= 1;
+}
+
 static bool ClaimPrimary(VkDevice device, VkSwapchainKHR swapchain, uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> lk(g_primaryMutex);
     const uint64_t area = uint64_t(w) * h;
@@ -674,15 +945,116 @@ static uint32_t ToggleKey(const ShmHeader* hdr) {
 
 // Polled before anything asks whether the pass is enabled, because asking first would make turning it
 // off a one-way door: the early return would skip the very code that reads the key to turn it back on.
+// Overlay timing, shared by the "active" badge and the toggle-key labels (see RecordBadge).
+static double g_badgeStartMs = 0.0;
+static double g_lastComposedMs = -1.0e9;
+static bool g_skipNextBadge = false;   // the toggle key's own label already says NR is back
+static double g_toggleMs = -1.0e9;
+static dlssnr::BadgeKind g_labelKind = dlssnr::BadgeKind::NrOn;   // which label the keys last asked for
+
+// The compare view's key: DLSSNR_COMPARE_KEY, else the header (the interface's setting).
+static uint32_t CompareKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_COMPARE_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->compareKey.load() : 0u;
+}
+
+// The OSD's key: DLSSNR_OSD_KEY, else the header (F10 unless the interface says otherwise).
+static uint32_t OsdKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_OSD_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->osdKey.load() : 0u;
+}
+
+// A label in the lower-left corner for 3 s; the big badge stands down so the two never overlap.
+static void ShowLabel(dlssnr::BadgeKind kind) {
+    g_toggleMs = NowMs();
+    g_labelKind = kind;
+    g_badgeStartMs = -1.0e9;
+}
+
 static void PollHotkeys(DeviceChain* dc) {
     if (!ShmOpen(dc->shm) || !dc->shm.hdr) return;
-    const uint32_t key = ToggleKey(dc->shm.hdr);
-    if (!key || !g_hotkeys.Pressed(key)) return;
+    ShmHeader* h = dc->shm.hdr;
 
-    const bool wasOn = dc->shm.hdr->enabled.load() != 0;
-    dc->shm.hdr->enabled.store(wasOn ? 0u : 1u);
-    dc->shm.hdr->controlSeq.fetch_add(1);
-    Log("[hotkey] %s -> neural rendering %s", dlssnr::KeyNameFromCode(key), wasOn ? "off" : "on");
+    const uint32_t key = ToggleKey(h);
+    if (key && g_hotkeys.Pressed(key)) {
+        const bool wasOn = h->enabled.load() != 0;
+        h->enabled.store(wasOn ? 0u : 1u);
+        h->controlSeq.fetch_add(1);
+        Log("[hotkey] %s -> neural rendering %s", dlssnr::KeyNameFromCode(key), wasOn ? "off" : "on");
+        ShowLabel(wasOn ? dlssnr::BadgeKind::NrOff : dlssnr::BadgeKind::NrOn);
+        g_skipNextBadge = !wasOn;  // the label already says NR is back
+    }
+
+    // Compare: off <-> the last compare mode used (wipe until one has been). The same key on both
+    // keys' settings is ignored here, so one press cannot do two things.
+    const uint32_t ckey = CompareKey(h);
+    if (ckey && ckey != key && g_hotkeys.Pressed(ckey)) {
+        static uint32_t lastMode = 2;  // wipe
+        const uint32_t mode = h->compareMode.load();
+        uint32_t next = 0;
+        if (mode == 1 || mode == 2) lastMode = mode;
+        else next = lastMode;
+        h->compareMode.store(next);
+        h->controlSeq.fetch_add(1);
+        Log("[hotkey] %s -> compare %s", dlssnr::KeyNameFromCode(ckey),
+            next == 0 ? "off" : next == 1 ? "side by side" : "wipe");
+        ShowLabel(next == 0 ? dlssnr::BadgeKind::CompareOff
+                            : next == 1 ? dlssnr::BadgeKind::CompareSide : dlssnr::BadgeKind::CompareWipe);
+    }
+
+    // The OSD: shown or hidden. Stored in the header, so the window's switch follows it.
+    const uint32_t okey = OsdKey(h);
+    if (okey && okey != key && okey != ckey && g_hotkeys.Pressed(okey)) {
+        const bool shown = h->osdShown.load() != 0;
+        h->osdShown.store(shown ? 0u : 1u);
+        h->controlSeq.fetch_add(1);
+        Log("[hotkey] %s -> OSD %s", dlssnr::KeyNameFromCode(okey), shown ? "hidden" : "shown");
+    }
+}
+
+// The game's name for the interface: the executable's file name without its folder or ".exe". Under
+// Proton argv[0] is the Windows path of the game's .exe; a native game's is its binary.
+static const std::string& GameName() {
+    static const std::string name = [] {
+        std::string argv0;
+        if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+            int c;
+            while ((c = std::fgetc(f)) != EOF && c != 0) argv0.push_back(char(c));
+            std::fclose(f);
+        }
+        if (argv0.empty()) {
+            if (FILE* f = std::fopen("/proc/self/comm", "rb")) {
+                int c;
+                while ((c = std::fgetc(f)) != EOF && c != '\n') argv0.push_back(char(c));
+                std::fclose(f);
+            }
+        }
+        const size_t slash = argv0.find_last_of("/\\");
+        std::string base = slash == std::string::npos ? argv0 : argv0.substr(slash + 1);
+        if (base.size() > 4) {
+            std::string ext = base.substr(base.size() - 4);
+            for (char& ch : ext) ch = char(std::tolower((unsigned char)ch));
+            if (ext == ".exe") base.resize(base.size() - 4);
+        }
+        return base;
+    }();
+    return name;
+}
+
+// Written when the stored name is not ours (first frame, or another process wrote its own).
+static void PublishGameName(ShmHeader* h) {
+    static uint32_t lastSeq = ~0u;
+    if (!h || h->gameNameSeq.load() == lastSeq) return;
+    ShmStoreString(h->gameNameSeq, h->gameName, kNameBytes, GameName().c_str());
+    lastSeq = h->gameNameSeq.load();
 }
 
 static bool LayerEnabled() {
@@ -703,6 +1075,10 @@ static bool LayerEnabled() {
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
     VkInstance* pInstance) {
+    {
+        static std::once_flag said;
+        std::call_once(said, [] { Log("[layer] " DLSSNR_PRODUCT " " DLSSNR_VERSION); });
+    }
     auto* link = const_cast<VkLayerInstanceCreateInfo*>((const VkLayerInstanceCreateInfo*)pCreateInfo->pNext);
     while (link && !(link->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO &&
                      link->function == VK_LAYER_LINK_INFO))
@@ -1168,6 +1544,8 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
         dc->repaintRun.store(false);
         dc->repaintThread.join();
     }
+    // The OSD's reader thread: the library may be unloaded after the device goes.
+    dlssnr::sysstats::Stop();
     {
         std::lock_guard<std::mutex> lk(dc->lock);
         for (auto& kv : dc->swapchains) ReleasePrimary(device, kv.first);
@@ -1183,10 +1561,16 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
         std::lock_guard<std::mutex> lk(dc->lock);
         for (auto& kv : dc->swapchains) {
             SwapchainState& sc = kv.second;
+            sc.badge.reset();
+            for (auto& label : sc.labels) label.reset();
+            for (VkFence f : sc.labelFence)
+                if (f) dc->vkDestroyFence(device, f, nullptr);
             sc.comp.reset();
             if (sc.fenceLeg1) dc->vkDestroyFence(device, sc.fenceLeg1, nullptr);
             if (sc.fenceLeg2) dc->vkDestroyFence(device, sc.fenceLeg2, nullptr);
             if (sc.repaintFence) dc->vkDestroyFence(device, sc.repaintFence, nullptr);
+            for (VkFence f : sc.ringFence)
+                if (f) dc->vkDestroyFence(device, f, nullptr);
             if (sc.pool) dc->vkDestroyCommandPool(device, sc.pool, nullptr);
         }
         dc->swapchains.clear();
@@ -1281,7 +1665,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat))
         m.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+    // Frame generation presents a frame of its own while the application holds one, which needs an
+    // image the application's own count did not budget for. Asked for only while it is on; a surface
+    // that refuses the larger count gets the application's request unchanged.
+    bool extraImage = false;
+    if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat)) {
+        std::lock_guard<std::mutex> lk(dc->lock);
+        extraImage = FrameGenWanted(dc);
+    }
+    if (extraImage) m.minImageCount += 1;
+
     VkResult res = dc->vkCreateSwapchainKHR(device, &m, pAllocator, pSwapchain);
+    if (res != VK_SUCCESS && extraImage) {
+        Log("[mfg] the swapchain refused %u images (%d); creating it as asked", m.minImageCount, (int)res);
+        m.minImageCount -= 1;
+        extraImage = false;
+        res = dc->vkCreateSwapchainKHR(device, &m, pAllocator, pSwapchain);
+    }
     if (res != VK_SUCCESS || dc->inert || !LayerEnabled()) return res;
 
     uint32_t count = 0;
@@ -1297,6 +1697,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     sc.height = pCreateInfo->imageExtent.height;
     const bool tooSmall = sc.width < kMinW || sc.height < kMinH;
     sc.passThrough = !SupportedFormat(sc.format) || sc.width > kMaxW || sc.height > kMaxH || tooSmall;
+    sc.extraImage = extraImage;
+    if (extraImage)
+        Log("[mfg] swapchain asked for %u images (one more for frame generation), got %u", m.minImageCount,
+            uint32_t(sc.images.size()));
 
     LifecycleGuard lifecycle(dc);
     std::lock_guard<std::mutex> lk(dc->lock);
@@ -1327,10 +1731,19 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         if (dc->vkDeviceWaitIdle) dc->vkDeviceWaitIdle(device);
         lk.lock();
         SwapchainState& sc = it->second;
+        sc.badge.reset();
+        sc.osd.reset();
+        for (auto& label : sc.labels) label.reset();
+        for (VkFence f : sc.labelFence)
+            if (f) dc->vkDestroyFence(device, f, nullptr);
         sc.comp.reset();
         if (sc.fenceLeg1) dc->vkDestroyFence(device, sc.fenceLeg1, nullptr);
         if (sc.fenceLeg2) dc->vkDestroyFence(device, sc.fenceLeg2, nullptr);
         if (sc.repaintFence) dc->vkDestroyFence(device, sc.repaintFence, nullptr);
+        if (sc.genFence) dc->vkDestroyFence(device, sc.genFence, nullptr);
+        if (sc.genAcquire && dc->table.vkDestroySemaphore) dc->table.vkDestroySemaphore(device, sc.genAcquire, nullptr);
+        for (VkFence f : sc.ringFence)
+            if (f) dc->vkDestroyFence(device, f, nullptr);
         if (sc.pool) dc->vkDestroyCommandPool(device, sc.pool, nullptr);
         dc->swapchains.erase(it);
     }
@@ -1380,6 +1793,21 @@ static bool CreateResources(DeviceChain* dc, SwapchainState& sc, uint32_t family
     if (dc->vkCreateFence(d, &fci, nullptr, &sc.fenceLeg1) != VK_SUCCESS) return false;
     if (dc->vkCreateFence(d, &fci, nullptr, &sc.fenceLeg2) != VK_SUCCESS) return false;
 
+    // The pipelined path's ring. Small, and allocated with everything else so turning the path on
+    // mid-game never has to allocate on the present thread.
+    VkCommandBufferAllocateInfo rai{};
+    rai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    rai.commandPool = sc.pool;
+    rai.commandBufferCount = SwapchainState::kRing;
+    if (dc->vkAllocateCommandBuffers(d, &rai, sc.ring) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < SwapchainState::kRing; ++i) {
+        if (!SetLoaderData(dc, sc.ring[i])) {
+            Log("[layer] vkSetDeviceLoaderData failed for a pipelined command buffer");
+            return false;
+        }
+        if (dc->vkCreateFence(d, &fci, nullptr, &sc.ringFence[i]) != VK_SUCCESS) return false;
+    }
+
     if (!dc->instance) return false;
     sc.comp = std::make_unique<dlssnr::Composition>(&dc->table, &dc->instance->table, d, dc->physical);
     if (!sc.comp->Usable()) {
@@ -1410,6 +1838,316 @@ static bool NoteVk(DeviceChain* dc, VkResult r, const char* what) {
     return false;
 }
 
+// Wait for every pipelined frame still on the GPU. Called before anything they use is destroyed or
+// rebuilt, and when the synchronous path takes over again. A send recorded but not yet published is
+// dropped: its surfaces may be about to change, and the helper has not been told about it.
+static bool DrainRing(DeviceChain* dc, SwapchainState& sc) {
+    bool ok = true;
+    for (uint32_t i = 0; i < SwapchainState::kRing; ++i) {
+        if (!sc.ringSubmitted[i]) continue;
+        if (!NoteVk(dc, dc->vkWaitForFences(dc->self, 1, &sc.ringFence[i], VK_TRUE, UINT64_MAX),
+                    "vkWaitForFences(ring)"))
+            ok = false;
+        dc->vkResetFences(dc->self, 1, &sc.ringFence[i]);
+        sc.ringSubmitted[i] = false;
+    }
+    sc.pendingSlot = SwapchainState::kRing;
+    return ok;
+}
+
+// Whether every pipelined submission up to and including this one has finished. Polled, never
+// waited on. A fence covers only its own submission, so the older ones are checked too.
+static bool SerialLanded(DeviceChain* dc, SwapchainState& sc, uint64_t serial) {
+    for (uint32_t i = 0; i < SwapchainState::kRing; ++i) {
+        if (!sc.ringSubmitted[i] || sc.ringSerial[i] > serial) continue;
+        if (dc->vkGetFenceStatus(dc->self, sc.ringFence[i]) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The badge: "DLSS5-VKLAYER / NEURAL RENDERING ACTIVE", lower left, for ten seconds whenever neural
+// rendering starts composing frames -- at game start, and again after any gap of two seconds or
+// more (F12 off and on, a helper restart, a stall that recovered). DLSSNR_BADGE=0 turns it off.
+// ---------------------------------------------------------------------------
+// Called once per composed frame. 1 s fade in, 7.5 s shown, 1.5 s fade out.
+static float BadgeFade(double now) {
+    static const bool off = [] {
+        const char* v = getenv("DLSSNR_BADGE");
+        return v && *v == '0';
+    }();
+    if (off) return 0.0f;
+    if (now - g_lastComposedMs > 2000.0) g_badgeStartMs = g_skipNextBadge ? -1.0e9 : now;
+    g_skipNextBadge = false;
+    g_lastComposedMs = now;
+    const double t = (now - g_badgeStartMs) / 1000.0;
+    double a = 0.0;
+    if (t < 1.0) a = t;
+    else if (t < 8.5) a = 1.0;
+    else if (t < 10.0) a = (10.0 - t) / 1.5;
+    a = a * a * (3.0 - 2.0 * a);  // smoothstep, so the fades ease in and out
+    return float(a);
+}
+
+// Recorded at the end of a compose, into the same command buffer, with the image in PRESENT_SRC.
+static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
+    const float fade = BadgeFade(NowMs());
+    if (fade <= 0.0f || sc.badgeOff) return;
+    // An HDR swapchain carries light levels, not display code values: the badge's colours would mean
+    // something else there (PQ white is 10000 nits). Not drawn rather than drawn wrong.
+    if (sc.hdrKind != kHdrNone) {
+        static std::once_flag said;
+        std::call_once(said, [] { Log("[badge] not drawn on an HDR swapchain"); });
+        sc.badgeOff = true;
+        return;
+    }
+    if (!sc.badge) {
+        if (!dc->instance) { sc.badgeOff = true; return; }
+        // Its third line: the in-game keys, as set now (the OSD first, as the newest).
+        std::string hint;
+        const ShmHeader* h = dc->shm.hdr;
+        const auto add = [&](uint32_t code, const char* what) {
+            const char* name = code ? dlssnr::KeyNameFromCode(code) : nullptr;
+            if (!name || !*name) return;
+            hint += (hint.empty() ? "" : "   ") + std::string(name) + " " + what;
+        };
+        add(OsdKey(h), "OSD STATS");
+        add(ToggleKey(h), "NR ON/OFF");
+        add(CompareKey(h), "COMPARE");
+        sc.badge = std::make_unique<dlssnr::BadgeVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
+                                                     sc.format, sc.width, sc.height, dlssnr::BadgeKind::Active, hint);
+        if (!sc.badge->Usable()) {
+            Log("[badge] unavailable: %s", sc.badge->Reason());
+            sc.badge.reset();
+            sc.badgeOff = true;
+            return;
+        }
+    }
+    sc.badge->Record(cb, image, fade);
+}
+
+static bool OsdShown(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->osdShown.load() != 0; }
+
+static std::string OsdFmt(const char* fmt, ...) {
+    char buf[96];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    return buf;
+}
+
+// The OSD's lines, from this swapchain's own counters, the header and the machine's readings.
+static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc, double now) {
+    const ShmHeader* h = dc->shm.hdr;
+    // Frames per second over the time since the last repaint, smoothed so the digits do not jitter.
+    if (sc.osdBaseMs > 0.0 && now > sc.osdBaseMs) {
+        const double span = (now - sc.osdBaseMs) / 1000.0;
+        const double game = double(sc.osdFrames - sc.osdBaseFrames) / span;
+        const double gen = double(sc.genShown - sc.osdBaseGen) / span;
+        sc.osdGameFps = sc.osdGameFps > 0.0 ? sc.osdGameFps * 0.6 + game * 0.4 : game;
+        sc.osdGenFps = sc.osdGenFps * 0.6 + gen * 0.4;
+    }
+    sc.osdBaseMs = now;
+    sc.osdBaseFrames = sc.osdFrames;
+    sc.osdBaseGen = sc.genShown;
+
+    const dlssnr::sysstats::Readings& r = dlssnr::sysstats::Now();
+    std::vector<dlssnr::OsdLine> lines;
+    const double total = sc.osdGameFps + sc.osdGenFps;
+    const bool fg = sc.osdGenFps >= 0.5;
+    // Whose numbers these are: with a streamed game the picture comes from another machine, and none of
+    // this is about that machine.
+    {
+        dlssnr::OsdLine title;
+        title.label = "THIS IS YOUR PC STATS";
+        title.title = true;
+        lines.push_back(title);
+    }
+    lines.push_back({"FPS", fg ? OsdFmt("%.0f  (%.0f + %.0f FG)", total, sc.osdGameFps, sc.osdGenFps)
+                               : OsdFmt("%.0f", sc.osdGameFps)});
+    std::string frame = total > 0.5 ? OsdFmt("%.1f MS", 1000.0 / total) : std::string("-");
+    if (sc.p99Ms > 0.0f) frame += OsdFmt("   1%% LOW %.0f", 1000.0 / double(sc.p99Ms));
+    lines.push_back({"FRAME", frame});
+    if (h) {
+        // The layer's own time per frame (the model's round trip included), and its share of the time the
+        // game gives each frame: past 100 % the work slows the game down.
+        const double work = double(BitsToFloat(h->layerMsBits.load()));
+        std::string w = OsdFmt("%.1f MS", work);
+        if (sc.osdGameFps > 1.0) w += OsdFmt("   BUDGET %.0f%%", work / (1000.0 / sc.osdGameFps) * 100.0);
+        lines.push_back({"WORK", w});
+        const unsigned passed = h->layerPassedThrough.load(), genSkipped = h->layerGenSkipped.load();
+        lines.push_back({"PACE", fg ? OsdFmt("WAIT %.1f MS   SKIP %u + %u", double(BitsToFloat(h->layerHoldMsBits.load())),
+                                             passed, genSkipped)
+                                    : OsdFmt("SKIP %u", passed)});
+    }
+    std::string gpu;
+    const auto add = [](std::string& to, const std::string& part) { to += (to.empty() ? "" : "  ") + part; };
+    if (r.gpuPct >= 0) add(gpu, OsdFmt("%.0f%%", double(r.gpuPct)));
+    if (r.gpuW >= 0) add(gpu, OsdFmt("%.0f W", double(r.gpuW)));
+    if (r.gpuTempC >= 0) add(gpu, OsdFmt("%.0f^C", double(r.gpuTempC)));
+    if (r.gpuMHz >= 0) add(gpu, OsdFmt("%.0f MHZ", double(r.gpuMHz)));
+    lines.push_back({"GPU", gpu.empty() ? std::string("-") : gpu});
+    if (r.vramTotalGB > 0) lines.push_back({"VRAM", OsdFmt("%.1f / %.0f GB", double(r.vramUsedGB), double(r.vramTotalGB))});
+    std::string cpu;
+    if (r.cpuPct >= 0) add(cpu, OsdFmt("%.0f%%", double(r.cpuPct)));
+    if (r.cpuW >= 0) add(cpu, OsdFmt("%.0f W", double(r.cpuW)));
+    if (r.cpuTempC >= 0) add(cpu, OsdFmt("%.0f^C", double(r.cpuTempC)));
+    lines.push_back({"CPU", cpu.empty() ? std::string("-") : cpu});
+    if (h) {
+        lines.push_back({"NR", h->enabled.load()
+                                   ? OsdFmt("ON  MODEL %.1f MS", double(BitsToFloat(h->helperEvalMsBits.load())))
+                                   : std::string("OFF")});
+        lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", h->fgMode.load() ? "FG 2X" : "FG OFF",
+                                        h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
+    }
+    return lines;
+}
+
+// The OSD over `image` (in PRESENT_SRC, left there), when it is shown. Called for real frames, frames the
+// layer passed through, and generated frames alike, so it never blinks.
+static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
+    if (!OsdShown(dc) || sc.osdOff) return;
+    if (sc.hdrKind != kHdrNone) {
+        static std::once_flag said;
+        std::call_once(said, [] { Log("[osd] not drawn on an HDR swapchain"); });
+        sc.osdOff = true;
+        return;
+    }
+    if (!sc.osd) {
+        if (!dc->instance) { sc.osdOff = true; return; }
+        sc.osd = std::make_unique<dlssnr::OsdVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
+                                                 sc.format, sc.width, sc.height);
+        if (!sc.osd->Usable()) {
+            Log("[osd] unavailable: %s", sc.osd->Reason());
+            sc.osd.reset();
+            sc.osdOff = true;
+            return;
+        }
+    }
+    dlssnr::sysstats::Start();
+    const double now = NowMs();
+    if (now >= sc.osdNextMs) {
+        sc.osdNextMs = now + 250.0;
+        sc.osd->SetLines(OsdLines(dc, sc, now));
+    }
+    sc.osd->Record(cb, image);
+}
+
+// The toggle key's label: 3 s, a quick 0.25 s fade in and a 0.7 s fade out, so A/B comparisons with
+// F12 are not covered for long. DLSSNR_BADGE=0 turns this off too.
+static float ToggleFade(double now) {
+    static const bool off = [] {
+        const char* v = getenv("DLSSNR_BADGE");
+        return v && *v == '0';
+    }();
+    if (off) return 0.0f;
+    const double t = (now - g_toggleMs) / 1000.0;
+    double a = 0.0;
+    if (t < 0.0) a = 0.0;
+    else if (t < 0.25) a = t / 0.25;
+    else if (t < 2.3) a = 1.0;
+    else if (t < 3.0) a = (3.0 - t) / 0.7;
+    a = a * a * (3.0 - 2.0 * a);
+    return float(a);
+}
+
+// Drawn in a submit of its own just before the present, on the present's queue, after everything
+// the layer itself submitted for this frame. It takes the application's wait semaphores when nothing
+// before it did (neural rendering off), so the present then goes out with none, as on the composed
+// path.
+static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed) {
+    const float fade = ToggleFade(NowMs());
+    // The OSD rides this submit too: it goes on every presented frame, composed or not.
+    const bool osd = OsdShown(dc);
+    if (fade <= 0.0f && !osd) return;
+    VkDevice d = dc->self;
+    for (uint32_t i = 0; i < pi->swapchainCount; ++i) {
+        auto sit = dc->swapchains.find(pi->pSwapchains[i]);
+        if (sit == dc->swapchains.end()) continue;
+        SwapchainState& sc = sit->second;
+        if (!sc.ready || sc.passThrough || !sc.pool || pi->pImageIndices[i] >= sc.images.size()) continue;
+        if (!IsPrimary(d, pi->pSwapchains[i])) continue;
+        if (sc.hdrKind != kHdrNone) {
+            static std::once_flag said;
+            std::call_once(said, [] { Log("[badge] toggle label not drawn on an HDR swapchain"); });
+            sc.labelsOff = true;
+            return;
+        }
+
+        dlssnr::BadgeVk* labelToDraw = nullptr;
+        if (fade > 0.0f && !sc.labelsOff) {
+            std::unique_ptr<dlssnr::BadgeVk>& label = sc.labels[uint32_t(g_labelKind)];
+            if (!label && dc->instance) {
+                label = std::make_unique<dlssnr::BadgeVk>(&dc->table, &dc->instance->table, d, dc->physical,
+                                                          sc.format, sc.width, sc.height, g_labelKind);
+                if (!label->Usable()) {
+                    Log("[badge] toggle label unavailable: %s", label->Reason());
+                    label.reset();
+                    sc.labelsOff = true;
+                }
+            }
+            labelToDraw = label.get();
+        }
+        if (!labelToDraw && !(osd && !sc.osdOff)) return;
+        if (!sc.labelCb[0]) {
+            VkCommandBufferAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = sc.pool;
+            ai.commandBufferCount = SwapchainState::kLabelRing;
+            VkFenceCreateInfo fci{};
+            fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+            bool ok = dc->vkAllocateCommandBuffers(d, &ai, sc.labelCb) == VK_SUCCESS;
+            for (uint32_t k = 0; ok && k < SwapchainState::kLabelRing; ++k)
+                ok = SetLoaderData(dc, sc.labelCb[k]) &&
+                     dc->vkCreateFence(d, &fci, nullptr, &sc.labelFence[k]) == VK_SUCCESS;
+            if (!ok) {
+                Log("[badge] could not set up the toggle label's command buffers");
+                sc.labelsOff = true;
+                return;
+            }
+        }
+
+        // A slot three labels old. Waited on briefly; if the GPU is that far behind, skip this frame's
+        // label rather than stall the game for it.
+        const uint32_t slot = sc.labelSlot;
+        if (sc.labelSubmitted[slot]) {
+            if (dc->vkWaitForFences(d, 1, &sc.labelFence[slot], VK_TRUE, 50ull * 1000ull * 1000ull) != VK_SUCCESS)
+                return;
+            dc->vkResetFences(d, 1, &sc.labelFence[slot]);
+            sc.labelSubmitted[slot] = false;
+        }
+        VkCommandBuffer cb = sc.labelCb[slot];
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (dc->vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return;
+        if (labelToDraw) labelToDraw->Record(cb, sc.images[pi->pImageIndices[i]], fade);
+        if (osd) RecordOsd(dc, sc, cb, sc.images[pi->pImageIndices[i]]);
+        if (dc->vkEndCommandBuffer(cb) != VK_SUCCESS) return;
+
+        const uint32_t waitCount = *waitsConsumed ? 0u : pi->waitSemaphoreCount;
+        std::vector<VkPipelineStageFlags> stages(waitCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.waitSemaphoreCount = waitCount;
+        si.pWaitSemaphores = waitCount ? pi->pWaitSemaphores : nullptr;
+        si.pWaitDstStageMask = waitCount ? stages.data() : nullptr;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        if (dc->vkQueueSubmit(queue, 1, &si, sc.labelFence[slot]) != VK_SUCCESS) return;
+        sc.labelSubmitted[slot] = true;
+        sc.labelSlot = (slot + 1) % SwapchainState::kLabelRing;
+        if (waitCount) *waitsConsumed = true;
+        return;  // the primary swapchain only
+    }
+}
+
+static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
+                                    VkImage swapchainImage, uint32_t waitCount,
+                                    const VkSemaphore* waitSemaphores, bool* waitsConsumed,
+                                    dlssnr::FrameSettings& fs, double t0);
+
 // Returns true if the swapchain image now holds the composed frame.
 //
 // Three steps around one round trip. The pass encodes a proxy of the frame on the GPU, that proxy
@@ -1429,6 +2167,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
                             const VkSemaphore* waitSemaphores, bool repaint,
                             bool* waitsConsumed) {
     if (waitsConsumed) *waitsConsumed = false;
+    if (!repaint) sc.genReady = false;
     if (!sc.comp) return false;
     VkDevice d = dc->self;
     VkCommandBuffer cb = sc.cb;
@@ -1456,6 +2195,9 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     // this path reads the swapchain, and on a repaint the swapchain holds the previous composed
     // output: each redraw would compose on top of the last and the edits would stack.
     if (repaint) fs.holdFrame = 1;
+    // Nor does it run alongside: a repaint is one frame with nothing to overlap, and it must not
+    // leave work in the pipelined ring behind it.
+    if (repaint) fs.pipelined = false;
 
     // The HDR decision, made once per frame before anything is sized or encoded.
     //
@@ -1479,7 +2221,11 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     if (dc->shm.hdr && ShmOpen(dc->shm)) {
         uint32_t mw = 0, mh = 0;
         dlssnr::Composition::ModelExtent(sc.width, sc.height, fs, mw, mh);
-        if (ShmMapFrames(dc->shm, size_t(mw) * mh * (hdrProxy ? 8 : 4)))
+        const size_t needBytes = size_t(mw) * mh * (hdrProxy ? 8 : 4);
+        // A remap unmaps the pages the transport buffers alias, so pipelined frames still reading
+        // them have to be finished first.
+        if (needBytes > dc->shm.mappedFrameBytes || !dc->shm.inPixels || !dc->shm.outPixels) DrainRing(dc, sc);
+        if (ShmMapFrames(dc->shm, needBytes))
             sc.comp->SetTransport(dc->shm.inPixels, dc->shm.outPixels, dc->shm.mappedFrameBytes);
         else
             sc.comp->SetTransport(nullptr, nullptr, 0);
@@ -1497,7 +2243,8 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     // through, and the helper honours them on exactly the frame they were set for.
     sc.comp->SetDmaBuf(DmaBufEnabled());
 
-    if (!sc.comp->Prepare(sc.width, sc.height, sc.format, fs, linearHdr, hdrProxy, hdrTransfer)) {
+    if (!sc.comp->Prepare(sc.width, sc.height, sc.format, fs, linearHdr, hdrProxy, hdrTransfer,
+                          [dc, &sc] { DrainRing(dc, sc); })) {
         Log("[layer] composition cannot run here: %s", sc.comp->Reason());
         return false;
     }
@@ -1531,6 +2278,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         ShmHeader* hdr = dc->shm.hdr;
         const uint32_t ps = hdr->proxyExportSeq.load();
         if (ps && ps != dc->proxySeqSeen) {
+            DrainRing(dc, sc);
             const int fd = AdoptPeerFd(hdr->proxyPid.load(), hdr->proxyFd.load());
             if (fd >= 0 && sc.comp->ImportProxy(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
                 dc->proxySeqSeen = ps;
@@ -1539,11 +2287,21 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         }
         const uint32_t as = hdr->answerExportSeq.load();
         if (as && as != dc->answerSeqSeen) {
+            DrainRing(dc, sc);
             const int fd = AdoptPeerFd(hdr->answerPid.load(), hdr->answerFd.load());
             if (fd >= 0 && sc.comp->ImportAnswerFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
                 dc->answerSeqSeen = as;
         } else if (!as) {
             dc->answerSeqSeen = 0;
+        }
+        const uint32_t gs = hdr->genExportSeq.load();
+        if (gs && gs != dc->genSeqSeen && FrameGenWanted(dc) && sc.comp->CanShowGenerated()) {
+            DrainRing(dc, sc);
+            const int fd = AdoptPeerFd(hdr->genPid.load(), hdr->genFd.load());
+            if (fd >= 0 && sc.comp->ImportGeneratedFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
+                dc->genSeqSeen = gs;
+        } else if (!gs) {
+            dc->genSeqSeen = 0;
         }
     }
 
@@ -1556,6 +2314,24 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     if (dc->shm.hdr) {
         dc->shm.hdr->layerProxySeq.store(sc.comp->ProxyActive() ? dc->proxySeqSeen : 0u);
         dc->shm.hdr->layerAnswerSeq.store(answerViaFd ? dc->answerSeqSeen : 0u);
+        // Frame generation only on the path that waits for the answer: the pipelined one composes
+        // answers that are frames old, and a frame between two of those is not between the frames
+        // being shown.
+        const bool genHere = !fs.pipelined && !repaint && FrameGenWanted(dc) && sc.comp->DmaBuf() &&
+                             sc.comp->GeneratedImported() && sc.comp->CanShowGenerated();
+        dc->shm.hdr->layerGenSeq.store(genHere ? dc->genSeqSeen : 0u);
+        // Without the dma-buf (this program cannot open the helper's -- inside the Steam Runtime
+        // container, for one), ask for it through the shared-memory file instead.
+        const bool genShm = !genHere && !fs.pipelined && !repaint && FrameGenWanted(dc) &&
+                            sc.comp->CanShowGenerated();
+        dc->shm.hdr->layerGenShm.store(genShm ? 1u : 0u);
+        if (fs.pipelined && !repaint && FrameGenWanted(dc)) {
+            static std::once_flag said;
+            std::call_once(said, [] {
+                Log("[mfg] frame generation is on but the pipelined path is selected; generated frames are "
+                    "only shown on the synchronous path (Settings: pipelined off)");
+            });
+        }
     }
 
     // A capture is asked for by writing a frame count into the header; taking it clears the request,
@@ -1563,6 +2339,58 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     if (dc->shm.hdr) {
         if (const uint32_t frames = dc->shm.hdr->captureRequest.exchange(0); frames > 0)
             sc.comp->RequestCapture(std::min<uint32_t>(frames, 64));
+    }
+
+    // ---- the pipelined path, when asked for and possible ----
+    //
+    // It needs its surfaces and a motion estimate; without the estimate a stale answer cannot be
+    // moved back under its content, and the synchronous path is the honest answer.
+    bool pipelined = false;
+    if (fs.pipelined) {
+        pipelined = sc.comp->EnsurePipeline() && sc.comp->HasGlobalMotion();
+        if (!pipelined) {
+            static std::once_flag said;
+            std::call_once(said, [] {
+                Log("[layer] the pipelined path was asked for but cannot run here (no surfaces or no "
+                    "motion estimate); the round trip stays in front of the frame");
+            });
+        }
+    }
+    if (pipelined) {
+        if (!sc.wasPipelined) {
+            sc.comp->ResetPipeline();
+            sc.wasPipelined = true;
+            Log("[layer] running the model alongside the frame (pipelined)");
+        }
+        // Plus presented the model's answer itself here, warped by one global translation. That
+        // answer is 1-3 frames old, and a camera moving through a 3D scene never moves the whole
+        // picture by one amount (parallax), so the presented picture wobbled against where the frame
+        // really is and snapped on every new answer: the "shaking" of test 2. By default the current
+        // frame is the picture and only the model's edit (answer - the proxy it saw) is warped onto
+        // it, so geometry is always current and only the look lags. DLSSNR_PIPE_RAW=1 restores the
+        // Plus behaviour.
+        static const bool rawAnswer = [] {
+            const char* v = getenv("DLSSNR_PIPE_RAW");
+            const bool on = v && *v == '1';
+            Log("[layer] pipelined picture: %s", on ? "the model's answer, warped (DLSSNR_PIPE_RAW=1)"
+                                                    : "the current frame with the model's edit warped on");
+            return on;
+        }();
+        fs.compositionBypass = rawAnswer ? 1u : 0u;
+        return ProcessPresentPipelined(dc, sc, queue, swapchainImage, waitCount, waitSemaphores,
+                                       waitsConsumed, fs, t0);
+    }
+    if (sc.wasPipelined) {
+        DrainRing(dc, sc);
+        sc.comp->ResetPipeline();
+        sc.wasPipelined = false;
+        Log("[layer] back to running the model in front of the frame");
+    }
+    // A pipelined request still with the helper would answer into the region the round trip below is
+    // about to use. Let it clear first; the frame in between is presented as the game drew it.
+    if (dc->shm.pendingReq) {
+        if (ShmAnswerReady(dc->shm) || NowMs() - dc->shm.publishMs > 1000.0) dc->shm.pendingReq = 0;
+        else return false;
     }
 
     VkCommandBufferBeginInfo bi{};
@@ -1623,6 +2451,22 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     }
     sc.comp->MarkModelFrame();
     const double tHelper = time ? NowMs() : 0.0;
+    // Did the answer bring a frame to show before this one? genReq names the request it belongs to.
+    if (!repaint && dc->shm.hdr) {
+        ShmHeader* hdr = dc->shm.hdr;
+        const uint32_t gr = hdr->genReq.load();
+        if (gr != 0 && gr == hdr->seq_req.load()) {
+            const uint32_t where = hdr->genWhere.load();
+            if (where == 1 && hdr->layerGenSeq.load() != 0) {
+                sc.genReady = sc.comp->UseImportedGenerated();
+            } else if (where == 2 && hdr->layerGenShm.load()) {
+                const uint32_t gw = hdr->genW.load(), gh = hdr->genH.load();
+                const size_t bytes = size_t(gw) * gh * 4;
+                sc.genReady = gw && gh && ShmMapGen(dc->shm, bytes) &&
+                              sc.comp->UploadGenerated(dc->shm.genPixels, gw, gh);
+            }
+        }
+    }
 
     // ---- leg 2: the answer, composed back ----
     if (!NoteVk(dc, dc->vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer")) return false;
@@ -1630,6 +2474,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         dc->vkEndCommandBuffer(cb);
         return false;
     }
+    RecordBadge(dc, sc, cb, swapchainImage);
     // No wait. The present that follows runs on this same queue behind these commands, so the image
     // is composed before it is shown without the CPU ever parking here; the fence is collected at
     // the top of the next frame, where the reused surfaces actually need it.
@@ -1644,6 +2489,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         dc->shm.hdr->layerFormat.store(uint32_t(sc.format));
         dc->shm.hdr->layerCompositionUp.store(1);
         dc->shm.hdr->layerPid.store(uint32_t(getpid()));
+        PublishGameName(dc->shm.hdr);
         dc->shm.hdr->layerMsBits.store(FloatToBits(float(tReturn - t0)));
         dc->shm.hdr->layerMeasuredWhiteBits.store(FloatToBits(sc.comp->MeasuredWhitePoint()));
         dc->shm.hdr->layerHeartbeat.fetch_add(1);
@@ -1658,6 +2504,268 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         }
     }
     return true;
+}
+
+// The pipelined present (ported from DLSS5VKLayer-Plus, reworked onto this layer).
+//
+// One command buffer, one submit, and no waiting on the helper. Order: grab this frame, encode it,
+// compose the answer that arrived for an earlier frame onto it -- moved by the measured motion --
+// then, when the helper is free, send this frame's encode and put it aside as the proxy that answer
+// will be matched with. The send is published to the helper on a later frame, once the GPU has
+// actually written it; that is checked by polling, never by waiting.
+//
+// Everything the synchronous path set up this frame -- transport, Prepare, the dma-buf decision,
+// the capture request -- has already run by the time this is called.
+static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
+                                    VkImage swapchainImage, uint32_t waitCount,
+                                    const VkSemaphore* waitSemaphores, bool* waitsConsumed,
+                                    dlssnr::FrameSettings& fs, double t0) {
+    VkDevice d = dc->self;
+    ShmMap& shm = dc->shm;
+    const bool time = TimeEnabled();
+
+    // A request that has been out far too long is written off, as the synchronous path would.
+    ShmCheckPending(shm);
+    if (shm.dead) return false;
+
+    // The next slot, and its previous submission, three frames old and in practice long finished.
+    const uint32_t slot = sc.ringSlot;
+    sc.ringSlot = (slot + 1) % SwapchainState::kRing;
+    if (sc.ringSubmitted[slot]) {
+        if (!NoteVk(dc, dc->vkWaitForFences(d, 1, &sc.ringFence[slot], VK_TRUE, UINT64_MAX),
+                    "vkWaitForFences(ring)"))
+            return false;
+        dc->vkResetFences(d, 1, &sc.ringFence[slot]);
+        sc.ringSubmitted[slot] = false;
+    }
+    VkCommandBuffer cb = sc.ring[slot];
+
+    shm.frames++;
+    // The cadence gate is on the *request*: an evenly spaced send gives evenly spaced answers.
+    const uint32_t cadence = ShmPublishStride(shm);
+    const bool atCadence = cadence < 2 || (shm.frames % cadence) == 0;
+
+    bool haveAnswer = false;
+    if (ShmAnswerReady(shm)) {
+        haveAnswer = ShmCollect(shm, sc.comp->ModelPixels(), sc.comp->ModelWidth(), sc.comp->ModelHeight(),
+                                sc.comp->ModelBytes(), sc.comp->AnswerViaFd());
+        // The proxy that answer was computed from becomes the matched one, before anything reads
+        // the pair. No proxy in flight means nothing to match it with, and an unmatched answer is not
+        // an edit of anything.
+        if (haveAnswer && !sc.comp->AdoptSentProxy()) haveAnswer = false;
+        if (haveAnswer) sc.comp->MarkModelFrame();
+    }
+    // Free to send only when the helper has finished with the last request and the last send has
+    // been handed over: recording another before then would overwrite what it is about to read.
+    const bool mayPublish = atCadence && ShmInputFree(shm) && !shm.dead &&
+                            sc.pendingSlot >= SwapchainState::kRing;
+    const bool willCompose = sc.comp->HasSentProxy();
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!NoteVk(dc, dc->vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer")) return false;
+
+    // Grabbed and encoded every frame: the encode makes the keep, and the keep is the frame the
+    // composition works on. Only the send is gated.
+    if (!sc.comp->RecordGrab(cb, swapchainImage, fs) || !sc.comp->RecordEncode(cb, fs)) {
+        dc->vkEndCommandBuffer(cb);
+        return false;
+    }
+    sc.comp->SetAnswerAge(float(shm.lastAge));
+    if (willCompose && !sc.comp->RecordComposePipelined(cb, swapchainImage, fs, haveAnswer)) {
+        dc->vkEndCommandBuffer(cb);
+        return false;
+    }
+    if (willCompose) RecordBadge(dc, sc, cb, swapchainImage);
+    bool sending = false;
+    if (mayPublish) {
+        if (!sc.comp->RecordSend(cb, fs) || !sc.comp->RecordKeepSent(cb)) {
+            dc->vkEndCommandBuffer(cb);
+            return false;
+        }
+        sending = true;
+    }
+    if (!NoteVk(dc, dc->vkEndCommandBuffer(cb), "vkEndCommandBuffer")) return false;
+
+    // The game's present semaphores are waited on here, by the only submit this frame makes.
+    if (sc.waitStages.size() < waitCount) sc.waitStages.resize(waitCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    si.waitSemaphoreCount = waitCount;
+    si.pWaitSemaphores = waitCount ? waitSemaphores : nullptr;
+    si.pWaitDstStageMask = waitCount ? sc.waitStages.data() : nullptr;
+    if (!NoteVk(dc, dc->vkQueueSubmit(queue, 1, &si, sc.ringFence[slot]), "vkQueueSubmit")) return false;
+    if (waitsConsumed && waitCount != 0) *waitsConsumed = true;
+    sc.ringSubmitted[slot] = true;
+    sc.ringSerial[slot] = ++sc.serial;
+    sc.comp->ConsumeMeter();
+
+    // A capture reads back what the copy produced, so it is the one thing here that waits. Debug
+    // path, taken only on the frames someone asked to see.
+    if (sc.comp->CaptureRecorded()) {
+        if (NoteVk(dc, dc->vkWaitForFences(d, 1, &sc.ringFence[slot], VK_TRUE, UINT64_MAX), "vkWaitForFences")) {
+            dc->vkResetFences(d, 1, &sc.ringFence[slot]);
+            sc.ringSubmitted[slot] = false;
+        }
+        sc.comp->WriteCapturedFrame();
+    }
+
+    // A send recorded on an earlier frame, published once its GPU work -- and everything submitted
+    // before it -- has landed.
+    if (sc.pendingSlot < SwapchainState::kRing && SerialLanded(dc, sc, sc.pendingSerial)) {
+        ShmPublish(shm, sc.pendingW, sc.pendingH, sc.pendingBytes, sc.comp->ProxyPixels(),
+                   sc.pendingProxyInRegion, sc.pendingAnswerFd, sc.pendingHdr);
+        sc.pendingSlot = SwapchainState::kRing;
+    }
+    if (sending) {
+        shm.recordMs = NowMs();
+        sc.pendingSlot = slot;
+        sc.pendingSerial = sc.ringSerial[slot];
+        sc.pendingW = sc.comp->ModelWidth();
+        sc.pendingH = sc.comp->ModelHeight();
+        sc.pendingBytes = sc.comp->ModelBytes();
+        sc.pendingProxyInRegion = sc.comp->ProxyActive();
+        sc.pendingAnswerFd = sc.comp->AnswerViaFd();
+        sc.pendingHdr = sc.comp->HdrProxyActive();
+    }
+
+    if (shm.hdr && willCompose) {
+        ShmStore64(shm.hdr->layerFramesLo, shm.hdr->layerFramesHi, ++dc->framesComposed);
+        shm.hdr->layerWidth.store(sc.width);
+        shm.hdr->layerHeight.store(sc.height);
+        shm.hdr->layerFormat.store(uint32_t(sc.format));
+        shm.hdr->layerCompositionUp.store(1);
+        shm.hdr->layerPid.store(uint32_t(getpid()));
+        PublishGameName(shm.hdr);
+        shm.hdr->layerMsBits.store(FloatToBits(float((time ? NowMs() : 0.0) - t0)));
+        shm.hdr->layerMeasuredWhiteBits.store(FloatToBits(sc.comp->MeasuredWhitePoint()));
+        shm.hdr->layerHeartbeat.fetch_add(1);
+    } else if (shm.hdr) {
+        // Attached and running, with no answer to compose yet: still a layer that is there.
+        shm.hdr->layerPid.store(uint32_t(getpid()));
+        PublishGameName(shm.hdr);
+        shm.hdr->layerHeartbeat.fetch_add(1);
+    }
+
+    if (time) {
+        static int frameNo = 0;
+        if (++frameNo % TimeInterval() == 0) {
+            Log("[time] alongside=%.2f ms (model %ux%u, answer %s, age %u frames)", NowMs() - t0,
+                sc.comp->ModelWidth(), sc.comp->ModelHeight(),
+                haveAnswer ? "new this frame" : "carried from an earlier one", shm.lastAge);
+        }
+    }
+    return willCompose;
+}
+
+// Show the generated frame: an image of our own from the swapchain, the frame copied in, presented
+// now; the caller then holds the real frame back by half the gap between the application's presents.
+// Returns when the real frame should go out, 0 for "now" (nothing was shown, or no gap is known).
+static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queue, VkSwapchainKHR swapchain) {
+    sc.genReady = false;
+    if (sc.genOff || !sc.comp || !sc.comp->HasGenerated() || !sc.comp->CanShowGenerated()) return 0.0;
+    VkDevice d = dc->self;
+    if (!sc.genCb) {
+        VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ai.commandPool = sc.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkFenceCreateInfo fci{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        VkSemaphoreCreateInfo sci{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if (dc->vkAllocateCommandBuffers(d, &ai, &sc.genCb) != VK_SUCCESS || !SetLoaderData(dc, sc.genCb) ||
+            dc->vkCreateFence(d, &fci, nullptr, &sc.genFence) != VK_SUCCESS ||
+            !dc->table.vkCreateSemaphore || dc->table.vkCreateSemaphore(d, &sci, nullptr, &sc.genAcquire) != VK_SUCCESS) {
+            Log("[mfg] could not make the objects to present generated frames; off for this swapchain");
+            sc.genOff = true;
+            return 0.0;
+        }
+    }
+
+    // Never waits: with the extra image there is one free, and without one the frame is skipped.
+    uint32_t index = 0;
+    const VkResult acq = dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index);
+    if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
+        ++sc.genMissed;
+        if (dc->shm.hdr) dc->shm.hdr->layerGenSkipped.store(uint32_t(sc.genMissed));
+        if (sc.genMissed <= 3 || sc.genMissed % 600 == 0)
+            Log("[mfg] no free swapchain image for a generated frame (%d, %llu missed%s)", (int)acq,
+                (unsigned long long)sc.genMissed, sc.extraImage ? "" : "; the swapchain was made before frame "
+                "generation was switched on -- restart the program for the extra image");
+        return 0.0;
+    }
+    if (index >= sc.images.size()) {
+        // Cannot happen; the image still has to go back, and presenting it is how.
+        VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &sc.genAcquire;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &index;
+        dc->vkQueuePresentKHR(queue, &pi);
+        sc.genOff = true;
+        return 0.0;
+    }
+
+    VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    dc->vkBeginCommandBuffer(sc.genCb, &bi);
+    sc.comp->RecordGenerated(sc.genCb, sc.images[index]);
+    // The same overlays the real frame carries, or they blink at the real frame rate: the "active"
+    // badge while it shows, and an in-game key's label while it fades.
+    RecordBadge(dc, sc, sc.genCb, sc.images[index]);
+    {
+        const float fade = ToggleFade(NowMs());
+        auto& label = sc.labels[uint32_t(g_labelKind)];
+        if (fade > 0.0f && label && !sc.labelsOff) label->Record(sc.genCb, sc.images[index], fade);
+    }
+    RecordOsd(dc, sc, sc.genCb, sc.images[index]);
+    dc->vkEndCommandBuffer(sc.genCb);
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &sc.genAcquire;
+    si.pWaitDstStageMask = &stage;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &sc.genCb;
+    if (!NoteVk(dc, dc->vkQueueSubmit(queue, 1, &si, sc.genFence), "vkQueueSubmit(generated)")) {
+        sc.genOff = true;
+        return 0.0;
+    }
+    // Finished before it is shown and before the helper writes the next one into the same image. The
+    // copy is small; the wait also covers this frame's compose, queued in front of it.
+    if (dc->vkWaitForFences(d, 1, &sc.genFence, VK_TRUE, 200ull * 1000ull * 1000ull) != VK_SUCCESS) {
+        Log("[mfg] the generated frame's copy did not finish; off for this swapchain");
+        sc.genOff = true;
+        return 0.0;
+    }
+    dc->vkResetFences(d, 1, &sc.genFence);
+    VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &swapchain;
+    pi.pImageIndices = &index;
+    const VkResult pr = dc->vkQueuePresentKHR(queue, &pi);
+    const double shownAt = NowMs();
+    if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) return 0.0;
+    ++sc.genShown;
+    if (dc->shm.hdr) dc->shm.hdr->layerGenFrames.fetch_add(1);
+    if (sc.genShown == 1)
+        Log("[mfg] stage 2: first generated frame on screen (swapchain %ux%u, %zu images)", sc.width, sc.height,
+            sc.images.size());
+    if (sc.genShown % 600 == 0)
+        Log("[mfg] %llu generated frames shown, %llu skipped; the application presents every %.2f ms",
+            (unsigned long long)sc.genShown, (unsigned long long)sc.genMissed, sc.intervalMs);
+
+    // Half the application's own gap, so the two land evenly. DLSSNR_MFG_PACE scales it (1.0 = half
+    // the gap; 0 presents the real frame at once). Not for a gap too long to be animation.
+    static const double pace = [] {
+        const char* v = getenv("DLSSNR_MFG_PACE");
+        return v && *v ? atof(v) : 1.0;
+    }();
+    if (sc.intervalMs < 4.0 || sc.intervalMs > 50.0 || pace <= 0.0) return 0.0;
+    return shownAt + 0.5 * sc.intervalMs * pace;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
@@ -1682,6 +2790,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     // time is a wait that never completes -- which is what a second layer in the chain, Steam's
     // overlay among them, turns from a latent bug into a hang.
     bool waitsConsumed = false;
+    // When the real frame goes out, after a generated one; 0 for now.
+    double holdUntilMs = 0.0;
 
     // Held from here to the present at the end, alongside Hook_QueueSubmit{,2}. Vulkan requires
     // external synchronization for every operation on a queue; the repaint uses the application's
@@ -1690,7 +2800,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     if (!dc->inert && LayerEnabled()) {
         lk = std::unique_lock<std::mutex>(dc->lock);
         PollHotkeys(dc);
-        if (!ShmNeuralEnabled(dc->shm)) return dc->vkQueuePresentKHR(queue, pPresentInfo);
+        if (!ShmNeuralEnabled(dc->shm)) {
+            // Nothing is composed, but the toggle key's "OFF" label may still be fading out.
+            DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
+            if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
+            VkPresentInfoKHR pi = *pPresentInfo;
+            pi.waitSemaphoreCount = 0;
+            pi.pWaitSemaphores = nullptr;
+            return dc->vkQueuePresentKHR(queue, &pi);
+        }
         uint32_t family = 0;
         auto qit = dc->queueFamilies.find(queue);
         if (qit != dc->queueFamilies.end()) family = qit->second;
@@ -1727,11 +2845,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
             }
             const uint32_t waitCount = waitsConsumed ? 0u : pPresentInfo->waitSemaphoreCount;
             bool submittedWaits = false;
+            {
+                // The gap between the application's presents, which the generated frame splits.
+                const double now = NowMs();
+                if (sc.lastRealMs > 0.0) {
+                    const double dt = now - sc.lastRealMs;
+                    if (dt > 0.0 && dt < 100.0)
+                        sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + dt * 0.1 : dt;
+                    // Every gap up to a second goes into the 1% low; a longer one is a pause, not a frame.
+                    if (dt > 0.0 && dt < 1000.0) {
+                        sc.gaps[sc.gapPos] = float(dt);
+                        sc.gapPos = (sc.gapPos + 1) % SwapchainState::kGaps;
+                        if (sc.gapCount < SwapchainState::kGaps) ++sc.gapCount;
+                        if (++sc.gapsSincePublish >= 30 && sc.gapCount >= 30 && dc->shm.hdr) {
+                            sc.gapsSincePublish = 0;
+                            float sorted[SwapchainState::kGaps];
+                            std::copy(sc.gaps, sc.gaps + sc.gapCount, sorted);
+                            const uint32_t k = uint32_t(double(sc.gapCount) * 0.99);
+                            std::nth_element(sorted, sorted + k, sorted + sc.gapCount);
+                            dc->shm.hdr->layerFrameP99Bits.store(FloatToBits(sorted[k]));
+                            sc.p99Ms = sorted[k];
+                        }
+                    }
+                }
+                sc.lastRealMs = now;
+                ++sc.osdFrames;
+            }
             const bool composed = ProcessPresent(dc, sc, queue, sc.images[pPresentInfo->pImageIndices[i]],
                                                  waitCount, pPresentInfo->pWaitSemaphores,
                                                  /*repaint=*/false, &submittedWaits);
             waitsConsumed = waitsConsumed || submittedWaits;
-            if (!composed) ++dc->framesPassedThrough;
+            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1)
+                holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i]);
+            if (!composed) {
+                ++dc->framesPassedThrough;
+                if (dc->shm.hdr) dc->shm.hdr->layerPassedThrough.store(uint32_t(dc->framesPassedThrough));
+            }
             if (VerboseEnabled()) {
                 Log("[present] swapchain=%p image=%u seq=%u composed=%d",
                     (void*)pPresentInfo->pSwapchains[i], pPresentInfo->pImageIndices[i],
@@ -1748,6 +2897,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
                     (unsigned long long)dc->framesPassedThrough);
             }
         }
+        DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
+    }
+
+    // A generated frame went out: hold the real one back so the two are evenly spaced. Not under the
+    // lock, which the application's other submits take; it is taken again for the present itself.
+    {
+        // The hold, smoothed for the window: 0 on frames without one, so it fades when frame
+        // generation stops.
+        const double held = holdUntilMs > 0.0 ? std::max(0.0, holdUntilMs - NowMs()) : 0.0;
+        dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
+        if (dc->shm.hdr && LayerEnabled()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
+    }
+    if (holdUntilMs > 0.0) {
+        const bool had = lk.owns_lock();
+        if (had) lk.unlock();
+        double left = holdUntilMs - NowMs();
+        if (left > 25.0) left = 25.0;
+        if (left > 1.5) std::this_thread::sleep_for(std::chrono::microseconds(int64_t((left - 1.0) * 1000.0)));
+        while (NowMs() < holdUntilMs && NowMs() - holdUntilMs > -25.0) CpuYield();
+        if (had) lk.lock();
     }
 
     if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);

@@ -1,0 +1,4734 @@
+// DLSS5-NR-VKLayer Enhanced: the GTK4 / libadwaita interface, styled like ENV_MOD.
+//
+// Same shared header, same config.ini and the same profiles as the Qt window (gui/), so either one can
+// be used and they agree on every setting. Layout:
+//
+//   header bar   Start/Stop helper, the page switcher, and a status dot visible from every page
+//   Info         the main page: read-only, everything the layer and the helper report about themselves
+//   Rendering, Composition, Inspect, Passes   the settings, in coloured sections of card rows
+//   Profiles     save, load and delete setting profiles
+//   Settings     runner, NGX binaries, rebuild spacing, appearance (window opacity, light/dark), maintenance
+//
+// Every setting is one Add* line bound to one header field (the Qt ShmBinder's idea): the row reads the
+// header when built and again on every poll, and writes the header when the user changes it. AtCreate
+// settings also bump tuningSeq, which tells the helper to rebuild the model's feature.
+#include <adwaita.h>
+#include <gtk/gtk.h>
+#include <glib/gstdio.h>
+
+#include "../common/runner_discovery.h"
+#include "../common/shm_protocol.h"
+#include "../common/settings_table.h"
+#include "../common/version.h"
+#include "../layer_linux/src/hotkey.h"
+
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <memory>
+#include <set>
+#include <unordered_map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Field = std::atomic<uint32_t> ShmHeader::*;
+using PassField = std::atomic<uint32_t> PassControl::*;
+enum Latch { Live, AtCreate };
+
+// ── settings that go into config.ini and profiles ───────────────────────────────────────────────
+// The table is shared with dlssnr-shmctl restore (common/settings_table.h).
+using dlssnr_cfg::SettingEntry;
+using dlssnr_cfg::kSettings;
+using dlssnr_cfg::PassSettingEntry;
+using dlssnr_cfg::kPassSettings;
+using dlssnr_cfg::SettingRaw;
+using dlssnr_cfg::ApplyPassSetting;
+
+const char* const kToggleKeys[] = {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+                                   "F12", "HOME", "END", "INSERT", "DELETE", "PAGEUP", "PAGEDOWN",
+                                   "PAUSE", "SCROLLLOCK", "GRAVE"};
+
+// ── small helpers ────────────────────────────────────────────────────────────────────────────────
+std::string Env(const char* name, const std::string& fallback = std::string()) {
+    const char* v = getenv(name);
+    return (v && *v) ? std::string(v) : fallback;
+}
+
+std::string Home() { return g_get_home_dir(); }
+
+bool Exists(const std::string& p) { return !p.empty() && g_file_test(p.c_str(), G_FILE_TEST_EXISTS); }
+
+std::string Dirname(const std::string& p) {
+    gchar* d = g_path_get_dirname(p.c_str());
+    std::string s = d;
+    g_free(d);
+    return s;
+}
+
+void MakeDirs(const std::string& dir) { g_mkdir_with_parents(dir.c_str(), 0755); }
+
+std::string Trim(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return std::string();
+    const size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+bool EndsWithNoCase(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return g_ascii_strcasecmp(s.c_str() + s.size() - suffix.size(), suffix.c_str()) == 0;
+}
+
+bool ContainsNoCase(const std::string& s, const char* needle) {
+    gchar* low = g_ascii_strdown(s.c_str(), -1);
+    const bool hit = strstr(low, needle) != nullptr;
+    g_free(low);
+    return hit;
+}
+
+std::string Fmt(const char* fmt, ...) G_GNUC_PRINTF(1, 2);
+std::string Fmt(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    gchar* s = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    std::string out = s;
+    g_free(s);
+    return out;
+}
+
+std::string Escape(const std::string& s) {
+    gchar* e = g_markup_escape_text(s.c_str(), -1);
+    std::string out = e;
+    g_free(e);
+    return out;
+}
+
+uint32_t ParseUint(const std::string& s) { return uint32_t(strtoul(s.c_str(), nullptr, 10)); }
+float ParseFloat(const std::string& s) { return g_ascii_strtod(s.c_str(), nullptr); }
+
+std::string FloatText(float f) {
+    char buf[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(buf, sizeof(buf), "%.9g", double(f));
+    return buf;
+}
+
+std::string SettingText(const SettingEntry& e, uint32_t raw) {
+    if (e.invert) return raw ? "0" : "1";
+    return e.isFloat ? FloatText(BitsToFloat(raw)) : std::to_string(raw);
+}
+
+
+std::string PassKey(uint32_t pass, const PassSettingEntry& e) {
+    return "set_pass_" + std::to_string(pass) + "_" + e.suffix;
+}
+
+std::string PassText(const PassSettingEntry& e, uint32_t raw) {
+    return e.isFloat ? FloatText(BitsToFloat(raw)) : std::to_string(raw);
+}
+
+
+// key=value, '#' comments, optional quotes around the value.
+std::vector<std::pair<std::string, std::string>> ReadIni(const std::string& path, bool* ok = nullptr) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::ifstream in(path);
+    if (ok) *ok = bool(in);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = Trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = Trim(line.substr(0, eq));
+        std::string value = Trim(line.substr(eq + 1));
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+            value = value.substr(1, value.size() - 2);
+        out.emplace_back(key, value);
+    }
+    return out;
+}
+
+const char* VkFormatName(uint32_t f) {
+    switch (f) {
+        case 37: return "R8G8B8A8 UNORM";
+        case 43: return "R8G8B8A8 SRGB";
+        case 44: return "B8G8R8A8 UNORM";
+        case 50: return "B8G8R8A8 SRGB";
+        case 58: return "A2R10G10B10 UNORM (10-bit)";
+        case 64: return "A2B10G10R10 UNORM (10-bit)";
+        case 97: return "R16G16B16A16 SFLOAT (16-bit float)";
+        default: return nullptr;
+    }
+}
+
+// ── the application state ───────────────────────────────────────────────────────────────────────
+struct Bound {
+    enum Kind { Bool, Int, Float, Choice, Percent } kind;
+    Field field;
+    Latch latch;
+    bool invert;
+    GtkWidget* row;  // AdwSwitchRow, AdwSpinRow or AdwComboRow
+};
+
+struct PassRow {
+    enum Kind { Float, Int, Choice, Bool } kind;
+    uint32_t bit;
+    PassField field;
+    GtkWidget* on;
+    GtkWidget* value;
+};
+
+struct InfoLabels {
+    GtkWidget *statusDot, *statusBig, *statusDetail;
+    GtkWidget *game, *process, *resolution, *format, *hdr, *layerMs, *transport, *composition,
+        *layerSays;
+    GtkWidget *nr, *compare, *frameGen, *model, *mode, *passes, *evalMs, *uploadMs, *answers, *vram, *whitePoint;
+    GtkWidget *runner, *binaries, *shm, *log, *version;
+};
+
+// The FPS counter: the layer's presented-frame counters sampled 4 times a second, averaged over the last
+// second, and kept for a minute for the graph and the min / avg / max. What reaches the screen: the
+// game's own frames plus, with frame generation on, the generated ones.
+struct PerfSample {
+    gint64 t;          // us
+    uint64_t frames;   // the game's frames the layer composed
+    uint64_t gen;      // generated frames the layer showed
+};
+struct Perf {
+    std::deque<PerfSample> window;
+    std::deque<double> history;   // fps on screen, 10 a second, newest last; 0 = not presenting
+    gint64 lastSampleUs = 0;      // when the newest one was taken: the graph slides between samples
+    int tick = 0;
+    double fps = 0.0;             // on screen
+    double gameFps = 0.0, genFps = 0.0;
+    bool live = false;
+    GtkWidget *fpsRow = nullptr, *fpsLabel = nullptr, *fgLabel = nullptr, *frameTimeLabel = nullptr,
+              *statsLabel = nullptr, *graph = nullptr;
+};
+// Sampled 10 times a second for the graph (the numbers change 3 times a second, to stay readable); the
+// rate is averaged over the last half second, so the curve follows the game closely.
+constexpr int kPerfSampleMs = 100;
+constexpr size_t kPerfHistory = 600;  // 60 s at 10 samples a second
+
+struct App {
+    AdwApplication* app = nullptr;
+    GtkWidget* win = nullptr;
+    GtkWidget* toasts = nullptr;
+    GtkWidget* helperBtn = nullptr;
+    GtkWidget* headerIcon = nullptr;
+    GtkWidget* headerDot = nullptr;
+
+    // config.ini (shared with the Qt window; window_width/height are the Qt window's and kept as read)
+    std::string runnerType, runnerPath, binariesPath, logPath, dxvkVendor, dxvkDevice, shmPath, language;
+    std::string lastProfilePath;
+    int windowW = 620, windowH = 680;
+    std::vector<std::pair<std::string, std::string>> pending;
+    std::string helperCli;
+
+    // gtk.ini (this window only)
+    int gtkW = 1100, gtkH = 900;
+    double opacity = 1.0;
+    int colorScheme = 0;  // 0 follow the system, 1 light, 2 dark
+    bool trayOn = true;        // show a tray icon
+    bool closeToTray = true;   // closing the window hides it to the tray
+    bool startHelperOnOpen = false;  // start the helper when this window starts
+    GtkWidget* trayStatusRow = nullptr;
+    GtkWidget* closeToTrayRow = nullptr;
+
+    void* shmBase = nullptr;
+    ShmHeader* hdr = nullptr;
+
+    std::deque<Bound> bound;
+    bool reloading = false;
+    std::vector<Bound*> compositionRows;
+    Bound* bypassBound = nullptr;
+
+    GtkWidget* keyRow = nullptr;
+    GtkWidget* compareKeyRow = nullptr;
+    GtkWidget* osdKeyRow = nullptr;
+    GtkWidget* captureSpin = nullptr;
+
+    std::vector<PassRow> passRows;
+    uint32_t curPass = 0;
+
+    GtkWidget* runnerRow = nullptr;
+    GtkWidget* runnerEntry = nullptr;
+    std::vector<std::pair<std::string, std::string>> runners;  // type, path
+    GtkWidget* binariesRow = nullptr;
+
+    GtkWidget* profileList = nullptr;
+    GtkWidget* profileEntry = nullptr;
+    GtkWidget* profileState = nullptr;
+    std::string lastSettingsBlob, profileBlob, defaultsBlob;
+
+    GtkCssProvider* opacityCss = nullptr;
+    GtkWidget* opacityLabel = nullptr;
+    GtkWidget* opacityScale = nullptr;
+
+    InfoLabels info{};
+    Perf perf;
+    bool helperRunning = false;
+    bool firstPoll = true;
+    uint64_t lastLayerFrames = 0, lastHelperFrames = 0;
+    uint32_t lastGenFrames = 0;
+    double genPerSec = 0.0;  // generated frames the layer put on screen, per second
+    gint64 lastPollUs = 0;
+};
+
+App A;
+
+// ── paths ────────────────────────────────────────────────────────────────────────────────────────
+std::string ConfigFile() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/config.ini"; }
+
+std::string ProfilesDir() {
+    const std::string dir = Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/profiles";
+    MakeDirs(dir);
+    return dir;
+}
+
+// Must match DATA_DIR in dlssnr-helper.
+std::string DataDir() { return Env("XDG_DATA_HOME", Home() + "/.local/share") + "/dlssnr"; }
+std::string DefaultBinariesDir() { return DataDir() + "/binaries"; }
+std::string EffectiveBinariesDir() { return A.binariesPath.empty() ? DefaultBinariesDir() : A.binariesPath; }
+bool BinariesMissing() { return !Exists(EffectiveBinariesDir() + "/nvngx_dlssnr.dll"); }
+std::string DefaultLogPath() { return Env("XDG_STATE_HOME", Home() + "/.local/state") + "/dlssnr/helper.log"; }
+std::string PidFilePath() { return Dirname(A.shmPath) + "/helper.pid"; }
+
+std::string FindHelperCli() {
+    const std::string env = Env("DLSSNR_HELPER_CLI");
+    if (Exists(env)) return env;
+    if (gchar* found = g_find_program_in_path("dlssnr-helper")) {
+        std::string s = found;
+        g_free(found);
+        return s;
+    }
+    for (const std::string& c : {Home() + "/.local/bin/dlssnr-helper", std::string("/usr/bin/dlssnr-helper"),
+                                 std::string("/usr/local/bin/dlssnr-helper")})
+        if (Exists(c)) return c;
+    return std::string();
+}
+
+// The PID the launcher wrote, alive, and still the helper (PIDs are recycled).
+bool HelperRunningNow() {
+    std::ifstream f(PidFilePath());
+    long pid = 0;
+    if (!(f >> pid) || pid <= 0) return false;
+    if (kill(pid_t(pid), 0) != 0) return false;
+    std::ifstream cmd("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+    if (cmd) {
+        const std::string c((std::istreambuf_iterator<char>(cmd)), std::istreambuf_iterator<char>());
+        if (c.find("dlssnr_helper.exe") == std::string::npos) return false;
+    }
+    return true;
+}
+
+// ── dialogs ─────────────────────────────────────────────────────────────────────────────────────
+void Alert(const std::string& message, const std::string& detail = std::string()) {
+    GtkAlertDialog* d = gtk_alert_dialog_new("%s", message.c_str());
+    if (!detail.empty()) gtk_alert_dialog_set_detail(d, detail.c_str());
+    gtk_alert_dialog_show(d, GTK_WINDOW(A.win));
+    g_object_unref(d);
+}
+
+// Buttons left to right; `cancel` is the index Escape picks, `def` the one Enter picks. `done`
+// receives the chosen index (or -1 when the dialog was dismissed another way).
+void Choose(const std::string& message, const std::string& detail, const std::vector<const char*>& buttons,
+            int cancel, int def, std::function<void(int)> done) {
+    GtkAlertDialog* d = gtk_alert_dialog_new("%s", message.c_str());
+    if (!detail.empty()) gtk_alert_dialog_set_detail(d, detail.c_str());
+    std::vector<const char*> labels(buttons);
+    labels.push_back(nullptr);
+    gtk_alert_dialog_set_buttons(d, labels.data());
+    gtk_alert_dialog_set_cancel_button(d, cancel);
+    gtk_alert_dialog_set_default_button(d, def);
+    auto* fn = new std::function<void(int)>(std::move(done));
+    gtk_alert_dialog_choose(
+        d, GTK_WINDOW(A.win), nullptr,
+        [](GObject* src, GAsyncResult* res, gpointer data) {
+            std::unique_ptr<std::function<void(int)>> cb(static_cast<std::function<void(int)>*>(data));
+            GError* err = nullptr;
+            const int which = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(src), res, &err);
+            if (err) g_error_free(err);
+            (*cb)(which);
+        },
+        fn);
+    g_object_unref(d);
+}
+
+void Confirm(const std::string& message, const std::string& detail, const char* yes, std::function<void()> onYes) {
+    Choose(message, detail, {"Cancel", yes}, 0, 1, [onYes](int which) {
+        if (which == 1) onYes();
+    });
+}
+
+using PathCallback = std::function<void(const std::string&)>;
+
+void FileDialogDone(GObject* src, GAsyncResult* res, gpointer data, bool folder) {
+    std::unique_ptr<PathCallback> cb(static_cast<PathCallback*>(data));
+    GError* err = nullptr;
+    GFile* f = folder ? gtk_file_dialog_select_folder_finish(GTK_FILE_DIALOG(src), res, &err)
+                      : gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, &err);
+    if (err) g_error_free(err);
+    if (!f) return;
+    gchar* p = g_file_get_path(f);
+    g_object_unref(f);
+    if (!p) return;
+    const std::string path = p;
+    g_free(p);
+    (*cb)(path);
+}
+
+void PickPath(bool folder, const char* title, const std::string& startDir, PathCallback done) {
+    GtkFileDialog* fd = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(fd, title);
+    if (Exists(startDir)) {
+        GFile* start = g_file_new_for_path(startDir.c_str());
+        gtk_file_dialog_set_initial_folder(fd, start);
+        g_object_unref(start);
+    }
+    auto* cb = new PathCallback(std::move(done));
+    if (folder)
+        gtk_file_dialog_select_folder(
+            fd, GTK_WINDOW(A.win), nullptr,
+            [](GObject* s, GAsyncResult* r, gpointer d) { FileDialogDone(s, r, d, true); }, cb);
+    else
+        gtk_file_dialog_open(
+            fd, GTK_WINDOW(A.win), nullptr,
+            [](GObject* s, GAsyncResult* r, gpointer d) { FileDialogDone(s, r, d, false); }, cb);
+    g_object_unref(fd);
+}
+
+void OpenPath(const std::string& path) {
+    gchar* uri = g_filename_to_uri(path.c_str(), nullptr, nullptr);
+    if (!uri) return;
+    GError* err = nullptr;
+    if (!g_app_info_launch_default_for_uri(uri, nullptr, &err)) {
+        Alert("Could not open " + path, err ? err->message : "");
+        if (err) g_error_free(err);
+    }
+    g_free(uri);
+}
+
+// ── shared memory ───────────────────────────────────────────────────────────────────────────────
+bool EnsureShm() {
+    if (A.hdr) return true;
+    MakeDirs(Dirname(A.shmPath));
+    const int fd = open(A.shmPath.c_str(), O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return false;
+    const size_t total = ShmTotalBytes();
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || size_t(st.st_size) < total) {
+        if (ftruncate(fd, off_t(total)) != 0) {
+            close(fd);
+            return false;
+        }
+    }
+    void* m = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return false;
+    A.shmBase = m;
+    A.hdr = static_cast<ShmHeader*>(m);
+    if (A.hdr->magic.load() != kShmMagic || A.hdr->version.load() != kShmVersion || A.hdr->passes.load() == 0)
+        ShmInitDefaults(A.hdr);
+    return true;
+}
+
+std::string SettingsBlob() {
+    std::string b;
+    if (!A.hdr) return b;
+    for (const SettingEntry& e : kSettings) b += std::string(e.key) + "=" + SettingText(e, (A.hdr->*e.field).load()) + ";";
+    for (uint32_t p = 0; p < kMaxPasses; ++p)
+        for (const PassSettingEntry& e : kPassSettings)
+            b += PassKey(p, e) + "=" + PassText(e, (A.hdr->pass[p].*e.field).load()) + ";";
+    return b;
+}
+
+void WriteSettings(std::ofstream& out) {
+    for (const SettingEntry& e : kSettings) out << e.key << "=" << SettingText(e, (A.hdr->*e.field).load()) << "\n";
+    for (uint32_t p = 0; p < kMaxPasses; ++p)
+        for (const PassSettingEntry& e : kPassSettings)
+            out << PassKey(p, e) << "=" << PassText(e, (A.hdr->pass[p].*e.field).load()) << "\n";
+}
+
+// ── config.ini ──────────────────────────────────────────────────────────────────────────────────
+void LoadConfig() {
+    for (const auto& kv : ReadIni(ConfigFile())) {
+        const std::string& k = kv.first;
+        const std::string& v = kv.second;
+        if (k == "runner_type") A.runnerType = v;
+        else if (k == "runner_path") A.runnerPath = v;
+        else if (k == "binaries") A.binariesPath = v;
+        else if (k == "shm") {
+            // An older build pinned the mapping to $XDG_RUNTIME_DIR, which a Steam game cannot see.
+            const std::string legacy = Env("XDG_RUNTIME_DIR") + "/dlssnr/shm.bin";
+            A.shmPath = (v == legacy) ? std::string() : v;
+        }
+        else if (k == "log") A.logPath = v;
+        else if (k == "dxvk_vendor") A.dxvkVendor = v;
+        else if (k == "dxvk_device") A.dxvkDevice = v;
+        else if (k == "window_width") A.windowW = std::max(560, atoi(v.c_str()));
+        else if (k == "window_height") A.windowH = std::max(480, atoi(v.c_str()));
+        else if (k == "profile") A.lastProfilePath = v;
+        else if (k == "language") A.language = v;
+        else if (k.rfind("set_", 0) == 0) A.pending.emplace_back(k, v);
+    }
+}
+
+void SaveConfig() {
+    const std::string path = ConfigFile();
+    MakeDirs(Dirname(path));
+
+    // A header that is not a fully initialised one of this build's version holds nobody's settings;
+    // keep the ones already in the file instead.
+    std::vector<std::string> kept;
+    const bool liveValid = ShmHeaderValid(A.hdr);
+    if (!liveValid) {
+        std::ifstream old(path);
+        std::string line;
+        while (std::getline(old, line))
+            if (line.rfind("set_", 0) == 0) kept.push_back(line);
+    }
+
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return;
+    out << "runner_type=" << A.runnerType << "\n";
+    out << "runner_path=" << A.runnerPath << "\n";
+    out << "binaries=" << A.binariesPath << "\n";
+    out << "shm=" << A.shmPath << "\n";
+    out << "log=" << A.logPath << "\n";
+    out << "dxvk_vendor=" << A.dxvkVendor << "\n";
+    out << "dxvk_device=" << A.dxvkDevice << "\n";
+    out << "window_width=" << A.windowW << "\n";
+    out << "window_height=" << A.windowH << "\n";
+    out << "profile=" << A.lastProfilePath << "\n";
+    out << "language=" << A.language << "\n";
+    if (liveValid) WriteSettings(out);
+    else
+        for (const std::string& l : kept) out << l << "\n";
+}
+
+// Put the saved settings into the header before any control reads it.
+void RestoreSettings() {
+    if (!A.hdr) {
+        A.pending.clear();
+        return;
+    }
+    bool touched = false;
+    for (const auto& kv : A.pending) {
+        bool found = false;
+        for (const SettingEntry& e : kSettings) {
+            if (kv.first != e.key) continue;
+            (A.hdr->*e.field).store(SettingRaw(e, kv.second));
+            found = touched = true;
+            break;
+        }
+        if (!found && ApplyPassSetting(A.hdr, kv.first, kv.second)) touched = true;
+    }
+    A.pending.clear();
+    if (touched) {
+        A.hdr->controlSeq.fetch_add(1);
+        A.hdr->tuningSeq.fetch_add(1);
+    }
+    A.lastSettingsBlob = SettingsBlob();
+}
+
+
+// ── gtk.ini: this window's own look and size ────────────────────────────────────────────────────
+// Kept out of config.ini because the Qt window rewrites that file and drops keys it does not know.
+constexpr double kMinOpacity = 0.2;
+
+std::string GtkIniPath() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/gtk.ini"; }
+
+void LoadGtkIni() {
+    for (const auto& kv : ReadIni(GtkIniPath())) {
+        if (kv.first == "width") A.gtkW = std::max(560, atoi(kv.second.c_str()));
+        else if (kv.first == "height") A.gtkH = std::max(480, atoi(kv.second.c_str()));
+        else if (kv.first == "opacity") A.opacity = std::min(1.0, std::max(kMinOpacity, double(ParseFloat(kv.second))));
+        else if (kv.first == "color_scheme") A.colorScheme = std::min(2, std::max(0, atoi(kv.second.c_str())));
+        else if (kv.first == "tray") A.trayOn = kv.second != "0";
+        else if (kv.first == "close_to_tray") A.closeToTray = kv.second != "0";
+        else if (kv.first == "start_helper") A.startHelperOnOpen = kv.second == "1";
+    }
+}
+
+void SaveGtkIni() {
+    if (A.win) {
+        int w = 0, h = 0;
+        gtk_window_get_default_size(GTK_WINDOW(A.win), &w, &h);
+        if (w > 0) A.gtkW = w;
+        if (h > 0) A.gtkH = h;
+    }
+    const std::string path = GtkIniPath();
+    MakeDirs(Dirname(path));
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return;
+    out << "width=" << A.gtkW << "\nheight=" << A.gtkH << "\nopacity=" << FloatText(float(A.opacity))
+        << "\ncolor_scheme=" << A.colorScheme << "\ntray=" << (A.trayOn ? 1 : 0)
+        << "\nclose_to_tray=" << (A.closeToTray ? 1 : 0) << "\nstart_helper=" << (A.startHelperOnOpen ? 1 : 0) << "\n";
+}
+
+// The acrylic look: the window, header and cards become see-through; the cards stay more solid than the
+// window behind them so the text on them stays readable. The blur behind it is the compositor's job
+// (on KDE: Blur, or Better Blur with "force blur" for this window).
+void ApplyOpacity(double op) {
+    if (!A.opacityCss) {
+        A.opacityCss = gtk_css_provider_new();
+        gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(A.opacityCss),
+                                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    }
+    std::string css;
+    if (op < 0.995) {
+        const double card = std::min(1.0, op + (1.0 - op) * 0.5);
+        char a[G_ASCII_DTOSTR_BUF_SIZE], c[G_ASCII_DTOSTR_BUF_SIZE];
+        g_ascii_formatd(a, sizeof(a), "%.2f", op);
+        g_ascii_formatd(c, sizeof(c), "%.2f", card);
+        css = std::string("window.background { background-color: alpha(@window_bg_color, ") + a + "); }\n" +
+              "headerbar, toolbarview > .top-bar, toolbarview > .bottom-bar { background-color: "
+              "alpha(@headerbar_bg_color, " + a + "); }\n" +
+              "list.boxed-list, .card { background-color: alpha(@card_bg_color, " + c + "); }\n";
+    }
+    gtk_css_provider_load_from_string(A.opacityCss, css.c_str());
+}
+
+void ApplyColorScheme() {
+    static const AdwColorScheme schemes[] = {ADW_COLOR_SCHEME_DEFAULT, ADW_COLOR_SCHEME_FORCE_LIGHT,
+                                             ADW_COLOR_SCHEME_FORCE_DARK};
+    adw_style_manager_set_color_scheme(adw_style_manager_get_default(), schemes[A.colorScheme]);
+}
+
+void Toast(const std::string& text) {
+    if (!A.toasts) return;
+    AdwToast* t = adw_toast_new(Escape(text).c_str());
+    adw_toast_set_timeout(t, 3);
+    adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(A.toasts), t);
+}
+
+// ── binding rows to header fields ───────────────────────────────────────────────────────────────
+void UpdateCompositionVisibility();
+void UpdateProfileState();
+void LoadPass(uint32_t pass);
+void ReloadToggleKey();
+
+void Write(const Bound& b, uint32_t raw) {
+    if (!A.hdr || A.reloading) return;
+    (A.hdr->*b.field).store(raw);
+    A.hdr->controlSeq.fetch_add(1);
+    if (b.latch == AtCreate) A.hdr->tuningSeq.fetch_add(1);
+    if (b.field == &ShmHeader::compositionBypass || b.field == &ShmHeader::pipeline) UpdateCompositionVisibility();
+}
+
+void ReloadOne(Bound& b) {
+    if (!A.hdr) return;
+    const uint32_t raw = (A.hdr->*b.field).load();
+    switch (b.kind) {
+        case Bound::Bool: {
+            const bool v = b.invert ? raw == 0 : raw != 0;
+            if (bool(adw_switch_row_get_active(ADW_SWITCH_ROW(b.row))) != v)
+                adw_switch_row_set_active(ADW_SWITCH_ROW(b.row), v);
+            break;
+        }
+        case Bound::Choice: {
+            GListModel* model = adw_combo_row_get_model(ADW_COMBO_ROW(b.row));
+            const guint n = model ? g_list_model_get_n_items(model) : 0;
+            const guint v = raw < n ? raw : 0;
+            if (adw_combo_row_get_selected(ADW_COMBO_ROW(b.row)) != v) adw_combo_row_set_selected(ADW_COMBO_ROW(b.row), v);
+            break;
+        }
+        default: {
+            // Never overwrite the number under the user's cursor.
+            if (gtk_widget_get_state_flags(b.row) & GTK_STATE_FLAG_FOCUS_WITHIN) break;
+            double v = 0.0;
+            if (b.kind == Bound::Int) v = double(raw);
+            else if (b.kind == Bound::Float) v = double(BitsToFloat(raw));
+            else v = std::round(double(BitsToFloat(raw)) * 100.0);
+            if (std::fabs(adw_spin_row_get_value(ADW_SPIN_ROW(b.row)) - v) > 1e-6)
+                adw_spin_row_set_value(ADW_SPIN_ROW(b.row), v);
+            break;
+        }
+    }
+}
+
+void ReloadAll() {
+    A.reloading = true;
+    for (Bound& b : A.bound) ReloadOne(b);
+    A.reloading = false;
+}
+
+void OnSwitch(GObject* obj, GParamSpec*, gpointer data) {
+    const Bound* b = static_cast<const Bound*>(data);
+    const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(obj));
+    Write(*b, (b->invert ? !on : on) ? 1u : 0u);
+}
+
+void OnSpin(GObject* obj, GParamSpec*, gpointer data) {
+    const Bound* b = static_cast<const Bound*>(data);
+    const double v = adw_spin_row_get_value(ADW_SPIN_ROW(obj));
+    if (b->kind == Bound::Int) Write(*b, uint32_t(v < 0 ? 0 : std::lround(v)));
+    else if (b->kind == Bound::Float) Write(*b, FloatToBits(float(v)));
+    else Write(*b, FloatToBits(float(v) / 100.0f));
+}
+
+void OnCombo(GObject* obj, GParamSpec*, gpointer data) {
+    const Bound* b = static_cast<const Bound*>(data);
+    const guint sel = adw_combo_row_get_selected(ADW_COMBO_ROW(obj));
+    if (sel == GTK_INVALID_LIST_POSITION) return;
+    Write(*b, uint32_t(sel));
+}
+
+// ── layout: pages, coloured sections, rows ──────────────────────────────────────────────────────
+// ENV_MOD's look: a coloured dot and a title over a rounded card list whose rows carry a coloured bar on
+// the left; every row shows its name and, under it, what it does.
+struct Section {
+    GtkWidget* list;
+    const char* color;
+    GtkWidget* meta;
+    std::string key;  // "page/section title", for the layout editor
+};
+
+// ── the layout editor: rows rearranged by the user ──────────────────────────────────────────────
+// Every row added to a section is registered here under "page/section::row title". The layout of a
+// section is a list of lines, each one row or two side by side. Rearrange mode (the pencil in the
+// header) lets rows be dragged: onto a row's top or bottom half to go above or below it, onto its left
+// or right edge to share its line. Saved to ~/.config/dlssnr/layout.ini; rows the file does not
+// mention (new in an update) stay where the program puts them.
+namespace layout {
+
+struct Sec {
+    std::string key;
+    GtkWidget* list = nullptr;
+    std::vector<std::string> defaults;               // full row ids, in the order the program made them
+    std::vector<std::vector<std::string>> lines;     // the current layout
+};
+
+std::vector<std::unique_ptr<Sec>> g_secs;
+std::unordered_map<std::string, Sec*> g_secByKey;
+std::unordered_map<std::string, GtkWidget*> g_rows;   // full id -> row
+std::unordered_map<GtkWidget*, std::string> g_idOf;   // row -> full id
+bool g_editing = false;
+// How a pair's line is split: the left row's share, keyed by the left row. 0.5 when not set.
+std::unordered_map<std::string, double> g_ratio;
+std::vector<GtkWidget*> g_paneds;   // the pairs' dividers now on screen
+guint g_saveTimer = 0;
+std::string g_dragId;
+double g_hotX = 0, g_hotY = 0;
+
+std::string Path() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/layout.ini"; }
+
+Sec* SecOf(const std::string& key, GtkWidget* list) {
+    auto it = g_secByKey.find(key);
+    if (it != g_secByKey.end()) return it->second;
+    g_secs.push_back(std::make_unique<Sec>());
+    Sec* sec = g_secs.back().get();
+    sec->key = key;
+    sec->list = list;
+    g_secByKey[key] = sec;
+    return sec;
+}
+
+// Where a row is now: its section, line and position. False when it is not placed.
+bool Find(const std::string& id, Sec** sec, size_t* line, size_t* pos) {
+    for (auto& up : g_secs)
+        for (size_t l = 0; l < up->lines.size(); ++l)
+            for (size_t p = 0; p < up->lines[l].size(); ++p)
+                if (up->lines[l][p] == id) {
+                    *sec = up.get();
+                    *line = l;
+                    *pos = p;
+                    return true;
+                }
+    return false;
+}
+
+void Save();
+
+// A divider's handle: the paned's child that is neither of the two rows.
+GtkWidget* HandleOf(GtkWidget* paned) {
+    GtkWidget* a = gtk_paned_get_start_child(GTK_PANED(paned));
+    GtkWidget* b = gtk_paned_get_end_child(GTK_PANED(paned));
+    for (GtkWidget* c = gtk_widget_get_first_child(paned); c; c = gtk_widget_get_next_sibling(c))
+        if (c != a && c != b) return c;
+    return nullptr;
+}
+
+// The divider moves only in Rearrange mode.
+void SetDividersMovable(bool on) {
+    for (GtkWidget* p : g_paneds)
+        if (GtkWidget* h = HandleOf(p)) gtk_widget_set_can_target(h, on);
+}
+
+gboolean SaveSoon(gpointer) {
+    g_saveTimer = 0;
+    Save();
+    return G_SOURCE_REMOVE;
+}
+
+// The split is kept as a share of the pair's full width: the width changes with the window, the share
+// does not. The full width, not GTK's max-position: that one is the width less the right-hand row's
+// minimum width, which differs from row to row, so the same share landed a few pixels apart in
+// neighbouring pairs and the dividers never lined up.
+int PanedWidth(GObject* paned) { return gtk_widget_get_width(GTK_WIDGET(paned)); }
+
+void ApplyRatio(GObject* paned, double r) {
+    const int w = PanedWidth(paned);
+    if (w <= 0) return;
+    g_object_set_data(paned, "dlssnr-applying", GINT_TO_POINTER(1));
+    gtk_paned_set_position(GTK_PANED(paned), int(r * w + 0.5));
+    g_object_set_data(paned, "dlssnr-applying", nullptr);
+}
+
+double SavedRatio(GObject* paned) {
+    const char* left = static_cast<const char*>(g_object_get_data(paned, "dlssnr-left"));
+    if (left) {
+        auto it = g_ratio.find(left);
+        if (it != g_ratio.end()) return it->second;
+    }
+    return 0.5;
+}
+
+// Width changed (max-position follows it): put the divider back at its share.
+void OnPanedMax(GObject* paned, GParamSpec*, gpointer) { ApplyRatio(paned, SavedRatio(paned)); }
+
+void OnPanedMoved(GObject* paned, GParamSpec*, gpointer) {
+    if (!g_editing || g_object_get_data(paned, "dlssnr-applying")) return;
+    const int w = PanedWidth(paned);
+    const char* left = static_cast<const char*>(g_object_get_data(paned, "dlssnr-left"));
+    if (w <= 0 || !left) return;
+    const int pos = gtk_paned_get_position(GTK_PANED(paned));
+    double r = double(pos) / double(w);
+    // Magnetic, in pixels: within 12 px of another divider (at the same x on screen) or of a neat split,
+    // it snaps there, so dividers stacked in one card line up exactly. Further away it moves freely.
+    {
+        double bestX = -1.0, bestD = 12.0;
+        const auto consider = [&](double x) {
+            const double d = x > pos ? x - pos : pos - x;
+            if (d < bestD) { bestD = d; bestX = x; }
+        };
+        for (GtkWidget* o : g_paneds) {
+            if (o == GTK_WIDGET(paned) || !gtk_widget_get_mapped(o)) continue;
+            // The other divider's x, in this pair's coordinates: right for any width or indent.
+            graphene_point_t in = GRAPHENE_POINT_INIT(float(gtk_paned_get_position(GTK_PANED(o))), 0.0f);
+            graphene_point_t out;
+            if (gtk_widget_compute_point(o, GTK_WIDGET(paned), &in, &out)) consider(out.x);
+        }
+        for (double c : {0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75}) consider(c * w);
+        if (bestX >= 0.0) {
+            const int snapped = int(bestX + 0.5);
+            if (snapped != pos) {
+                g_object_set_data(paned, "dlssnr-applying", GINT_TO_POINTER(1));
+                gtk_paned_set_position(GTK_PANED(paned), snapped);
+                g_object_set_data(paned, "dlssnr-applying", nullptr);
+            }
+            r = double(snapped) / double(w);
+        }
+    }
+    r = r < 0.15 ? 0.15 : (r > 0.85 ? 0.85 : r);
+    g_ratio[left] = r;
+    if (g_saveTimer) g_source_remove(g_saveTimer);
+    g_saveTimer = g_timeout_add(400, SaveSoon, nullptr);
+}
+
+// A divider leaves the list the moment it goes away, so nothing ever walks a destroyed one. (It was
+// cleared once per RebuildAll, which rebuilds twice: the second pass destroyed the first pass's
+// dividers and left them listed, and the next drag or pencil click touched freed memory.)
+void ForgetPaned(GtkWidget* pane) {
+    g_paneds.erase(std::remove(g_paneds.begin(), g_paneds.end(), pane), g_paneds.end());
+}
+
+void OnPanedDestroy(GtkWidget* pane, gpointer) { ForgetPaned(pane); }
+
+// Take a pair holder apart: its two rows out (held by the caller), its divider forgotten and silenced,
+// then the holder out of the list.
+void DismantleHolder(GtkWidget* list, GtkWidget* holder, std::vector<GtkWidget*>& held) {
+    GtkWidget* pane = gtk_list_box_row_get_child(GTK_LIST_BOX_ROW(holder));
+    if (pane && GTK_IS_PANED(pane)) {
+        g_signal_handlers_disconnect_by_func(pane, (gpointer)OnPanedMax, nullptr);
+        g_signal_handlers_disconnect_by_func(pane, (gpointer)OnPanedMoved, nullptr);
+        ForgetPaned(pane);
+        // Each half is a one-row list (libadwaita rows belong in a GtkListBox).
+        for (GtkWidget* half : {gtk_paned_get_start_child(GTK_PANED(pane)), gtk_paned_get_end_child(GTK_PANED(pane))}) {
+            if (!half || !GTK_IS_LIST_BOX(half)) continue;
+            for (GtkWidget* r = gtk_widget_get_first_child(half); r;) {
+                GtkWidget* rn = gtk_widget_get_next_sibling(r);
+                if (GTK_IS_LIST_BOX_ROW(r)) {
+                    g_object_ref(r);
+                    held.push_back(r);
+                    gtk_list_box_remove(GTK_LIST_BOX(half), r);
+                }
+                r = rn;
+            }
+        }
+    }
+    gtk_list_box_remove(GTK_LIST_BOX(list), holder);
+}
+
+// Put the section's rows into its list as its lines say.
+void Rebuild(Sec& sec) {
+    std::vector<GtkWidget*> held;
+    // Every row that will live here, taken out of wherever it is now.
+    for (const auto& line : sec.lines)
+        for (const std::string& id : line) {
+            auto it = g_rows.find(id);
+            if (it == g_rows.end()) continue;
+            GtkWidget* row = it->second;
+            g_object_ref(row);
+            held.push_back(row);
+            GtkWidget* parent = gtk_widget_get_parent(row);
+            if (parent && GTK_IS_LIST_BOX(parent)) gtk_list_box_remove(GTK_LIST_BOX(parent), row);
+        }
+    // What is left in this list: pair holders, now empty or holding rows that moved elsewhere (those
+    // were taken out above when their own section was rebuilt first, or are taken out now).
+    for (GtkWidget* c = gtk_widget_get_first_child(sec.list); c;) {
+        GtkWidget* next = gtk_widget_get_next_sibling(c);
+        if (GTK_IS_LIST_BOX_ROW(c) && g_idOf.find(c) == g_idOf.end()) DismantleHolder(sec.list, c, held);
+        c = next;
+    }
+    for (const auto& line : sec.lines) {
+        std::vector<GtkWidget*> rows;
+        for (const std::string& id : line) {
+            auto it = g_rows.find(id);
+            if (it != g_rows.end()) rows.push_back(it->second);
+        }
+        if (rows.empty()) continue;
+        if (rows.size() == 1) {
+            gtk_widget_remove_css_class(rows[0], "pair-left");
+            gtk_widget_remove_css_class(rows[0], "pair-right");
+            gtk_widget_set_hexpand(rows[0], FALSE);
+            gtk_list_box_append(GTK_LIST_BOX(sec.list), rows[0]);
+            continue;
+        }
+        GtkWidget* holder = gtk_list_box_row_new();
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(holder), FALSE);
+        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(holder), FALSE);
+        gtk_widget_set_focusable(holder, FALSE);
+        gtk_widget_add_css_class(holder, "pairrow");
+        // A divider between the two, which Rearrange mode lets the user drag.
+        GtkWidget* pane = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_paned_set_wide_handle(GTK_PANED(pane), TRUE);
+        gtk_paned_set_shrink_start_child(GTK_PANED(pane), FALSE);
+        gtk_paned_set_shrink_end_child(GTK_PANED(pane), FALSE);
+        gtk_paned_set_resize_start_child(GTK_PANED(pane), TRUE);
+        gtk_paned_set_resize_end_child(GTK_PANED(pane), TRUE);
+        gtk_widget_add_css_class(pane, "pairpane");
+        for (size_t k = 0; k < rows.size(); ++k) {
+            gtk_widget_set_hexpand(rows[k], TRUE);
+            gtk_widget_add_css_class(rows[k], k == 0 ? "pair-left" : "pair-right");
+            gtk_widget_remove_css_class(rows[k], k == 0 ? "pair-right" : "pair-left");
+        }
+        for (size_t k = 0; k < 2; ++k) {
+            GtkWidget* half = gtk_list_box_new();
+            gtk_list_box_set_selection_mode(GTK_LIST_BOX(half), GTK_SELECTION_NONE);
+            gtk_widget_add_css_class(half, "pairlist");
+            // The section's colour bar goes on the half, which is always the pair's full height; on the
+            // row it stopped where a shorter row ended (two rows in a pair rarely wrap to the same height).
+            {
+                char** classes = gtk_widget_get_css_classes(rows[k]);
+                for (char** c = classes; c && *c; ++c)
+                    if (g_str_has_prefix(*c, "cat-")) gtk_widget_add_css_class(half, *c);
+                g_strfreev(classes);
+            }
+            gtk_list_box_append(GTK_LIST_BOX(half), rows[k]);
+            if (k == 0) gtk_paned_set_start_child(GTK_PANED(pane), half);
+            else gtk_paned_set_end_child(GTK_PANED(pane), half);
+        }
+        g_signal_connect(pane, "destroy", G_CALLBACK(OnPanedDestroy), nullptr);
+        g_object_set_data_full(G_OBJECT(pane), "dlssnr-left", g_strdup(line[0].c_str()), g_free);
+        g_signal_connect(pane, "notify::max-position", G_CALLBACK(OnPanedMax), nullptr);
+        g_signal_connect(pane, "notify::position", G_CALLBACK(OnPanedMoved), nullptr);
+        g_paneds.push_back(pane);
+        if (GtkWidget* h = HandleOf(pane)) gtk_widget_set_can_target(h, g_editing);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(holder), pane);
+        gtk_list_box_append(GTK_LIST_BOX(sec.list), holder);
+    }
+    for (GtkWidget* r : held) g_object_unref(r);
+}
+
+// A section whose rows have all been moved elsewhere is only its title and description: hidden, except in
+// Rearrange mode, where it stays so rows can be dropped back on its title.
+void UpdateEmptySections() {
+    for (auto& up : g_secs) {
+        GtkWidget* box = up->list ? gtk_widget_get_parent(up->list) : nullptr;
+        if (!box) continue;
+        bool empty = true;
+        for (const auto& line : up->lines)
+            if (!line.empty()) { empty = false; break; }
+        gtk_widget_set_visible(box, !empty || g_editing);
+        if (empty) gtk_widget_add_css_class(box, "section-empty");
+        else gtk_widget_remove_css_class(box, "section-empty");
+    }
+}
+
+void RebuildAll() {
+    // Two passes: the first takes every row out of every holder, the second places them. A row that
+    // moved between sections is then never left inside the other section's holder.
+    for (auto& up : g_secs) Rebuild(*up);
+    for (auto& up : g_secs) Rebuild(*up);
+    UpdateEmptySections();
+}
+
+void Save() {
+    const std::string path = Path();
+    MakeDirs(Dirname(path));
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) return;
+    out << "# DLSS5-NR-VKLayer Enhanced: the window's layout (Rearrange mode). Delete this file to reset.\n";
+    for (auto& up : g_secs) {
+        out << "section " << up->key << "\n";
+        for (const auto& line : up->lines) {
+            out << "  ";
+            for (size_t k = 0; k < line.size(); ++k) out << (k ? "\t" : "") << line[k];
+            if (line.size() == 2) {
+                auto it = g_ratio.find(line[0]);
+                if (it != g_ratio.end()) {
+                    char buf[32];
+                    g_ascii_formatd(buf, sizeof(buf), "%.3f", it->second);
+                    out << "\t@" << buf;
+                }
+            }
+            out << "\n";
+        }
+    }
+}
+
+void Load() {
+    std::ifstream in(Path());
+    if (!in) return;
+    std::unordered_map<std::string, std::vector<std::vector<std::string>>> file;
+    std::vector<std::string> order;
+    std::string cur, line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("section ", 0) == 0) {
+            cur = line.substr(8);
+            if (!file.count(cur)) order.push_back(cur);
+            file[cur];
+            continue;
+        }
+        if (cur.empty() || line.rfind("  ", 0) != 0) continue;
+        std::vector<std::string> ids;
+        size_t b = 2;
+        while (b <= line.size()) {
+            const size_t t = line.find('\t', b);
+            const std::string id = line.substr(b, t == std::string::npos ? std::string::npos : t - b);
+            if (!id.empty() && id[0] == '@') {
+                if (!ids.empty()) {
+                    const double r = g_ascii_strtod(id.c_str() + 1, nullptr);
+                    if (r >= 0.15 && r <= 0.85) g_ratio[ids[0]] = r;
+                }
+            } else if (!id.empty()) {
+                ids.push_back(id);
+            }
+            if (t == std::string::npos) break;
+            b = t + 1;
+        }
+        if (!ids.empty()) file[cur].push_back(ids);
+    }
+    std::set<std::string> used;
+    for (const std::string& key : order) {
+        auto it = g_secByKey.find(key);
+        if (it == g_secByKey.end()) continue;
+        Sec* sec = it->second;
+        sec->lines.clear();
+        for (const auto& l : file[key]) {
+            std::vector<std::string> keep;
+            for (const std::string& id : l)
+                if (g_rows.count(id) && !used.count(id) && keep.size() < 2) {
+                    keep.push_back(id);
+                    used.insert(id);
+                }
+            if (!keep.empty()) sec->lines.push_back(keep);
+        }
+    }
+    // Everything else: in its own section, after what the file placed there.
+    for (auto& up : g_secs) {
+        const bool inFile = file.count(up->key) != 0;
+        if (!inFile) up->lines.clear();
+        for (const std::string& id : up->defaults)
+            if (!used.count(id)) {
+                up->lines.push_back({id});
+                used.insert(id);
+            }
+    }
+    RebuildAll();
+}
+
+void Reset() {
+    g_remove(Path().c_str());
+    g_ratio.clear();
+    for (auto& up : g_secs) {
+        up->lines.clear();
+        for (const std::string& id : up->defaults) up->lines.push_back({id});
+    }
+    RebuildAll();
+}
+
+// The drop zones on a row: its left and right quarter put the dragged row beside it, the rest above or
+// below it.
+enum Zone { Before, After, Left, Right };
+Zone ZoneAt(GtkWidget* row, double x, double y) {
+    const double w = gtk_widget_get_width(row), h = gtk_widget_get_height(row);
+    if (x < w * 0.25) return Left;
+    if (x > w * 0.75) return Right;
+    return y < h * 0.5 ? Before : After;
+}
+
+void ClearHint(GtkWidget* row) {
+    for (const char* c : {"drop-before", "drop-after", "drop-left", "drop-right"}) gtk_widget_remove_css_class(row, c);
+}
+
+GdkContentProvider* OnDragPrepare(GtkDragSource*, double x, double y, gpointer row) {
+    if (!g_editing) return nullptr;
+    auto it = g_idOf.find(GTK_WIDGET(row));
+    if (it == g_idOf.end()) return nullptr;
+    g_dragId = it->second;
+    g_hotX = x;
+    g_hotY = y;
+    return gdk_content_provider_new_typed(G_TYPE_STRING, it->second.c_str());
+}
+
+// The drag image: a small chip with the row's name. A picture of the whole row was nearly the card's
+// width and covered the very place being aimed at.
+GdkTexture* ChipTexture(const std::string& text) {
+    const double pad = 12.0, h = 30.0;
+    cairo_surface_t* probe = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t* pc = cairo_create(probe);
+    cairo_select_font_face(pc, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(pc, 13.0);
+    cairo_text_extents_t te;
+    cairo_text_extents(pc, text.c_str(), &te);
+    cairo_destroy(pc);
+    cairo_surface_destroy(probe);
+    const int w = int(std::min(360.0, te.x_advance + pad * 2.0 + 14.0));
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, int(h));
+    cairo_t* cr = cairo_create(surf);
+    const double r = h / 2.0;
+    cairo_new_path(cr);
+    cairo_arc(cr, r, r, r, G_PI * 0.5, G_PI * 1.5);
+    cairo_arc(cr, w - r, r, r, G_PI * 1.5, G_PI * 2.5);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, 0.21, 0.52, 0.89, 0.92);  // libadwaita's accent blue
+    cairo_fill(cr);
+    // A grip: three dots on the left.
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.8);
+    for (int k = 0; k < 3; ++k) {
+        cairo_new_path(cr);
+        cairo_arc(cr, pad, 9.0 + k * 6.0, 1.6, 0, 2 * G_PI);
+        cairo_fill(cr);
+    }
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 13.0);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_move_to(cr, pad + 10.0, h / 2.0 - te.height / 2.0 - te.y_bearing);
+    cairo_show_text(cr, text.c_str());
+    cairo_destroy(cr);
+    cairo_surface_flush(surf);
+    const int stride = cairo_image_surface_get_stride(surf);
+    GBytes* bytes = g_bytes_new(cairo_image_surface_get_data(surf), gsize(stride) * gsize(h));
+    GdkTexture* tex = gdk_memory_texture_new(w, int(h), GDK_MEMORY_DEFAULT, bytes, gsize(stride));
+    g_bytes_unref(bytes);
+    cairo_surface_destroy(surf);
+    return tex;
+}
+
+void OnDragBegin(GtkDragSource* src, GdkDrag*, gpointer row) {
+    std::string name = g_dragId;
+    const size_t sep = name.rfind("::");
+    if (sep != std::string::npos) name = name.substr(sep + 2);
+    if (!name.empty() && name[0] == '#') name = "Graph";
+    GdkTexture* tex = ChipTexture(name);
+    gtk_drag_source_set_icon(src, GDK_PAINTABLE(tex), 8, 15);
+    g_object_unref(tex);
+    gtk_widget_add_css_class(GTK_WIDGET(row), "dragging");
+    // Everything holds still while a row is in the air.
+    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(row))) gtk_widget_add_css_class(GTK_WIDGET(root), "layout-dragging");
+}
+
+void OnDragEnd(GtkDragSource*, GdkDrag*, gboolean, gpointer row) {
+    gtk_widget_remove_css_class(GTK_WIDGET(row), "dragging");
+    if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(row))) gtk_widget_remove_css_class(GTK_WIDGET(root), "layout-dragging");
+    g_dragId.clear();
+}
+
+GdkDragAction OnDropMotion(GtkDropTarget*, double x, double y, gpointer row) {
+    ClearHint(GTK_WIDGET(row));
+    if (!g_editing) return GdkDragAction(0);
+    static const char* const kHint[] = {"drop-before", "drop-after", "drop-left", "drop-right"};
+    gtk_widget_add_css_class(GTK_WIDGET(row), kHint[ZoneAt(GTK_WIDGET(row), x, y)]);
+    return GDK_ACTION_MOVE;
+}
+
+void OnDropLeave(GtkDropTarget*, gpointer row) { ClearHint(GTK_WIDGET(row)); }
+
+gboolean OnDrop(GtkDropTarget*, const GValue* value, double x, double y, gpointer rowp) {
+    GtkWidget* row = GTK_WIDGET(rowp);
+    ClearHint(row);
+    if (!g_editing || !G_VALUE_HOLDS_STRING(value)) return FALSE;
+    const std::string dragged = g_value_get_string(value);
+    auto tit = g_idOf.find(row);
+    if (tit == g_idOf.end() || dragged == tit->second || !g_rows.count(dragged)) return FALSE;
+    const std::string target = tit->second;
+    const Zone zone = ZoneAt(row, x, y);
+
+    Sec* from = nullptr;
+    size_t fl = 0, fp = 0;
+    if (!Find(dragged, &from, &fl, &fp)) return FALSE;
+    from->lines[fl].erase(from->lines[fl].begin() + long(fp));
+    if (from->lines[fl].empty()) from->lines.erase(from->lines.begin() + long(fl));
+
+    Sec* to = nullptr;
+    size_t tl = 0, tp = 0;
+    if (!Find(target, &to, &tl, &tp)) return FALSE;
+    if ((zone == Left || zone == Right) && to->lines[tl].size() < 2) {
+        auto& l = to->lines[tl];
+        l.insert(zone == Left ? l.begin() : l.end(), dragged);
+    } else {
+        // Beside a row that already has a partner is above or below that line instead.
+        const bool before = zone == Before || zone == Left;
+        to->lines.insert(to->lines.begin() + long(before ? tl : tl + 1), std::vector<std::string>{dragged});
+    }
+    RebuildAll();
+    Save();
+    return TRUE;
+}
+
+// A row dropped on a section's title or description goes to the end of that section.
+gboolean OnSectionDrop(GtkDropTarget*, const GValue* value, double, double, gpointer keyp) {
+    if (!g_editing || !G_VALUE_HOLDS_STRING(value)) return FALSE;
+    const std::string dragged = g_value_get_string(value);
+    auto sit = g_secByKey.find(static_cast<const char*>(keyp));
+    if (sit == g_secByKey.end() || !g_rows.count(dragged)) return FALSE;
+    Sec* from = nullptr;
+    size_t fl = 0, fp = 0;
+    if (!Find(dragged, &from, &fl, &fp)) return FALSE;
+    from->lines[fl].erase(from->lines[fl].begin() + long(fp));
+    if (from->lines[fl].empty()) from->lines.erase(from->lines.begin() + long(fl));
+    sit->second->lines.push_back({dragged});
+    RebuildAll();
+    Save();
+    return TRUE;
+}
+
+GdkDragAction OnSectionMotion(GtkDropTarget*, double, double, gpointer head) {
+    if (!g_editing) return GdkDragAction(0);
+    gtk_widget_add_css_class(GTK_WIDGET(head), "drop-section");
+    return GDK_ACTION_MOVE;
+}
+
+void OnSectionLeave(GtkDropTarget*, gpointer head) { gtk_widget_remove_css_class(GTK_WIDGET(head), "drop-section"); }
+
+// The section's title and description take drops for the end of the section. Called by AddSection.
+void RegisterSectionHead(GtkWidget* head, const std::string& key) {
+    GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+    char* k = g_strdup(key.c_str());
+    g_object_set_data_full(G_OBJECT(head), "dlssnr-section", k, g_free);
+    g_signal_connect(dt, "motion", G_CALLBACK(OnSectionMotion), head);
+    g_signal_connect(dt, "leave", G_CALLBACK(OnSectionLeave), head);
+    g_signal_connect(dt, "drop", G_CALLBACK(OnSectionDrop), k);
+    gtk_widget_add_controller(head, GTK_EVENT_CONTROLLER(dt));
+}
+
+// Called for every row as it is added to a section.
+void Register(const Section& s, GtkWidget* row) {
+    if (s.key.empty()) return;
+    Sec* sec = SecOf(s.key, s.list);
+    std::string local;
+    if (ADW_IS_PREFERENCES_ROW(row)) {
+        const char* t = adw_preferences_row_get_title(ADW_PREFERENCES_ROW(row));
+        if (t && *t) local = t;
+    }
+    if (local.empty()) local = "#" + std::to_string(sec->defaults.size());
+    std::string id = s.key + "::" + local;
+    for (int n = 2; g_rows.count(id); ++n) id = s.key + "::" + local + " (" + std::to_string(n) + ")";
+    g_rows[id] = row;
+    g_idOf[row] = id;
+    sec->defaults.push_back(id);
+    sec->lines.push_back({id});
+
+    GtkDragSource* src = gtk_drag_source_new();
+    gtk_drag_source_set_actions(src, GDK_ACTION_MOVE);
+    g_signal_connect(src, "prepare", G_CALLBACK(OnDragPrepare), row);
+    g_signal_connect(src, "drag-begin", G_CALLBACK(OnDragBegin), row);
+    g_signal_connect(src, "drag-end", G_CALLBACK(OnDragEnd), row);
+    gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(src));
+    GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+    g_signal_connect(dt, "motion", G_CALLBACK(OnDropMotion), row);
+    g_signal_connect(dt, "leave", G_CALLBACK(OnDropLeave), row);
+    g_signal_connect(dt, "drop", G_CALLBACK(OnDrop), row);
+    gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(dt));
+}
+
+}  // namespace layout
+
+GtkWidget* AddPage(GtkWidget* stack, const char* name, const char* title, const char* icon) {
+    GtkWidget* col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 22);
+    gtk_widget_set_margin_start(col, 18);
+    gtk_widget_set_margin_end(col, 18);
+    gtk_widget_set_margin_top(col, 12);
+    gtk_widget_set_margin_bottom(col, 24);
+    GtkWidget* clamp = adw_clamp_new();
+    adw_clamp_set_maximum_size(ADW_CLAMP(clamp), 980);
+    adw_clamp_set_child(ADW_CLAMP(clamp), col);
+    GtkWidget* scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), clamp);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    adw_view_stack_add_titled_with_icon(ADW_VIEW_STACK(stack), scroll, name, title, icon);
+    g_object_set_data_full(G_OBJECT(col), "dlssnr-page", g_strdup(name), g_free);
+    return col;
+}
+
+GtkWidget* Dim(const char* text, bool caption = false) {
+    GtkWidget* l = gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    gtk_widget_add_css_class(l, "dim-label");
+    if (caption) gtk_widget_add_css_class(l, "caption");
+    return l;
+}
+
+Section AddSection(GtkWidget* page, const char* title, const char* color, const char* description = nullptr) {
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_start(head, 4);
+    GtkWidget* dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(dot, "catdot");
+    gtk_widget_add_css_class(dot, (std::string("cat-") + color).c_str());
+    GtkWidget* t = gtk_label_new(title);
+    gtk_label_set_xalign(GTK_LABEL(t), 0.0f);
+    gtk_widget_add_css_class(t, "title-4");
+    GtkWidget* meta = Dim("", true);
+    gtk_widget_set_valign(meta, GTK_ALIGN_END);
+    gtk_widget_set_hexpand(meta, TRUE);
+    gtk_box_append(GTK_BOX(head), dot);
+    gtk_box_append(GTK_BOX(head), t);
+    gtk_box_append(GTK_BOX(head), meta);
+    gtk_box_append(GTK_BOX(box), head);
+    if (description && *description) {
+        GtkWidget* d = Dim(description);
+        gtk_widget_set_margin_start(d, 4);
+        gtk_box_append(GTK_BOX(box), d);
+    }
+    GtkWidget* list = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+    gtk_widget_add_css_class(list, "boxed-list");
+    gtk_box_append(GTK_BOX(box), list);
+    gtk_box_append(GTK_BOX(page), box);
+    const char* pageName = static_cast<const char*>(g_object_get_data(G_OBJECT(page), "dlssnr-page"));
+    const std::string key = std::string(pageName ? pageName : "?") + "/" + title;
+    // In Rearrange mode the title (and the description under it) take a row for the end of the section.
+    layout::RegisterSectionHead(head, key);
+    if (GtkWidget* d = gtk_widget_get_next_sibling(head); d && d != list) layout::RegisterSectionHead(d, key);
+    // And the list itself: an emptied section's dashed area, and the gaps between rows (rows take their
+    // own drops first).
+    layout::RegisterSectionHead(list, key);
+    return Section{list, color, meta, key};
+}
+
+GtkWidget* Append(Section& s, GtkWidget* row) {
+    gtk_widget_add_css_class(row, "secrow");
+    gtk_widget_add_css_class(row, (std::string("cat-") + s.color).c_str());
+    gtk_list_box_append(GTK_LIST_BOX(s.list), row);
+    layout::Register(s, row);
+    return row;
+}
+
+std::string FirstLine(const char* text) {
+    if (!text) return std::string();
+    const char* nl = strchr(text, '\n');
+    return nl ? std::string(text, size_t(nl - text)) : std::string(text);
+}
+
+// Title, the first line of the help as the subtitle, and the whole help as the tooltip when it says more.
+GtkWidget* Titled(GtkWidget* row, const char* title, const char* help) {
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    const std::string sub = FirstLine(help);
+    if (!sub.empty() && ADW_IS_ACTION_ROW(row)) adw_action_row_set_subtitle(ADW_ACTION_ROW(row), sub.c_str());
+    if (help && strchr(help, '\n')) gtk_widget_set_tooltip_text(row, help);
+    return row;
+}
+
+GtkWidget* ActionRow(Section& s, const char* title, const char* help = nullptr) {
+    return Append(s, Titled(adw_action_row_new(), title, help));
+}
+
+Bound* Push(Bound::Kind kind, Field field, Latch latch, bool invert, GtkWidget* row) {
+    A.bound.push_back(Bound{kind, field, latch, invert, row});
+    Bound* b = &A.bound.back();
+    A.reloading = true;
+    ReloadOne(*b);
+    A.reloading = false;
+    return b;
+}
+
+Bound* AddBool(Section& s, const char* title, Field field, const char* help, Latch latch = Live,
+               bool invert = false) {
+    GtkWidget* row = Append(s, Titled(adw_switch_row_new(), title, help));
+    Bound* b = Push(Bound::Bool, field, latch, invert, row);
+    g_signal_connect(row, "notify::active", G_CALLBACK(OnSwitch), b);
+    return b;
+}
+
+Bound* AddSpin(Bound::Kind kind, Section& s, const char* title, Field field, double lo, double hi, double step,
+               const char* help, Latch latch) {
+    GtkWidget* row = adw_spin_row_new_with_range(lo, hi, step);
+    adw_spin_row_set_digits(ADW_SPIN_ROW(row), kind == Bound::Float ? (step < 0.01 ? 3u : 2u) : 0u);
+    Append(s, Titled(row, title, help));
+    Bound* b = Push(kind, field, latch, false, row);
+    g_signal_connect(row, "notify::value", G_CALLBACK(OnSpin), b);
+    return b;
+}
+
+Bound* AddInt(Section& s, const char* title, Field field, int lo, int hi, const char* help, Latch latch = Live) {
+    return AddSpin(Bound::Int, s, title, field, lo, hi, 1, help, latch);
+}
+
+Bound* AddFloat(Section& s, const char* title, Field field, double lo, double hi, double step, const char* help,
+                Latch latch = Live) {
+    return AddSpin(Bound::Float, s, title, field, lo, hi, step, help, latch);
+}
+
+Bound* AddPercent(Section& s, const char* title, Field field, int lo, int hi, const char* help, Latch latch = Live) {
+    return AddSpin(Bound::Percent, s, title, field, lo, hi, 5, help, latch);
+}
+
+GtkStringList* Strings(const std::vector<const char*>& options) {
+    GtkStringList* sl = gtk_string_list_new(nullptr);
+    for (const char* o : options) gtk_string_list_append(sl, o);
+    return sl;
+}
+
+GtkWidget* ComboRow(const std::vector<const char*>& options) {
+    GtkWidget* row = adw_combo_row_new();
+    GtkStringList* sl = Strings(options);
+    adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(sl));
+    g_object_unref(sl);
+    return row;
+}
+
+Bound* AddChoice(Section& s, const char* title, Field field, const std::vector<const char*>& options,
+                 const char* help, Latch latch = Live) {
+    GtkWidget* row = Append(s, Titled(ComboRow(options), title, help));
+    Bound* b = Push(Bound::Choice, field, latch, false, row);
+    g_signal_connect(row, "notify::selected", G_CALLBACK(OnCombo), b);
+    return b;
+}
+
+GtkWidget* Button(const char* label, const char* cssClass = nullptr) {
+    GtkWidget* b = gtk_button_new_with_label(label);
+    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    if (cssClass) gtk_widget_add_css_class(b, cssClass);
+    return b;
+}
+
+void UpdateCompositionVisibility() {
+    if (!A.hdr) return;
+    const bool bypass = A.hdr->compositionBypass.load() != 0;
+    for (Bound* b : A.compositionRows) gtk_widget_set_visible(b->row, !bypass);
+    if (A.bypassBound) {
+        // While the model runs alongside the frame the layer decides what is presented (the current
+        // frame with the model's edit moved onto it, or the raw answer with DLSSNR_PIPE_RAW=1).
+        const bool alongside = A.hdr->pipeline.load() != 0;
+        gtk_widget_set_sensitive(A.bypassBound->row, !alongside);
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(A.bypassBound->row),
+                                    alongside ? "Not used while the model runs alongside the frame: the layer then "
+                                                "shows the current frame with the model's edit moved onto it."
+                                              : "Off: the model's raw answer is the picture. On: the answer is "
+                                                "blended onto the frame under the limits below.");
+    }
+}
+
+// The project logo for the top of the Info page, white or dark lettering to suit the style. Generated from
+// packaging/logo/ (drawn at twice its size so it stays sharp on a HiDPI screen).
+const char* const kLogoOnDark = R"logo(<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="640" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="word" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c9cfcb"/>
+    </linearGradient>
+    <linearGradient id="enh" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a6e22e"/><stop offset="1" stop-color="#76b900"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(32 32)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2721"/><stop offset="1" stop-color="#060907"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.52" cy="0.5" r="0.58">
+      <stop offset="0" stop-color="#76b900" stop-opacity="0.42"/><stop offset="1" stop-color="#76b900" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d6ff6b"/><stop offset="0.5" stop-color="#76b900"/><stop offset="1" stop-color="#3d7500"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#cfd4d1"/><stop offset="1" stop-color="#7d837f"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="0.42" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow)"/>
+    <g fill="none" stroke="#76b900" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 30 120 H 66"/>
+      <path d="M 30 174 H 48 L 62 188"/>
+      <path d="M 40 70 L 60 70 L 72 58"/>
+      <path d="M 226 98 H 206 L 194 86"/>
+      <path d="M 226 204 H 204 L 190 218"/>
+      <path d="M 208 44 L 194 58"/>
+    </g>
+    <g fill="#a6e22e">
+      <circle cx="30" cy="120" r="7"/><circle cx="30" cy="174" r="7"/><circle cx="40" cy="70" r="6"/>
+      <circle cx="226" cy="98" r="7"/><circle cx="226" cy="204" r="7"/><circle cx="208" cy="44" r="6"/>
+    </g>
+    <g fill="#060907" stroke="#a6e22e" stroke-width="3">
+      <circle cx="66" cy="120" r="4.5"/><circle cx="62" cy="188" r="4.5"/><circle cx="72" cy="58" r="4"/>
+      <circle cx="194" cy="86" r="4.5"/><circle cx="190" cy="218" r="4.5"/><circle cx="194" cy="58" r="4"/>
+    </g>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="#000000" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="url(#fill)" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="none" stroke="#0b0f0c" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#shine)"/>
+  </g>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+  </g>
+  <text x="330" y="150" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="92" font-weight="800"
+        letter-spacing="-1" fill="url(#word)">DLSS5-<tspan fill="#76b900">NR</tspan>-VKLayer</text>
+  <text x="334" y="214" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="46" font-weight="700"
+        letter-spacing="14" fill="url(#enh)">ENHANCED</text>
+  <rect x="334" y="240" width="96" height="5" rx="2.5" fill="#76b900"/>
+  <text x="446" y="248" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="26" font-weight="500"
+        fill="#9aa39d">Neural rendering for Vulkan games on Linux</text>
+</svg>
+)logo";
+const char* const kLogoOnLight = R"logo(<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="640" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="word" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f2621"/><stop offset="1" stop-color="#3a433d"/>
+    </linearGradient>
+    <linearGradient id="enh" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5a9a00"/><stop offset="1" stop-color="#3f7a00"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(32 32)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2721"/><stop offset="1" stop-color="#060907"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.52" cy="0.5" r="0.58">
+      <stop offset="0" stop-color="#76b900" stop-opacity="0.42"/><stop offset="1" stop-color="#76b900" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d6ff6b"/><stop offset="0.5" stop-color="#76b900"/><stop offset="1" stop-color="#3d7500"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#cfd4d1"/><stop offset="1" stop-color="#7d837f"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="0.42" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow)"/>
+    <g fill="none" stroke="#76b900" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 30 120 H 66"/>
+      <path d="M 30 174 H 48 L 62 188"/>
+      <path d="M 40 70 L 60 70 L 72 58"/>
+      <path d="M 226 98 H 206 L 194 86"/>
+      <path d="M 226 204 H 204 L 190 218"/>
+      <path d="M 208 44 L 194 58"/>
+    </g>
+    <g fill="#a6e22e">
+      <circle cx="30" cy="120" r="7"/><circle cx="30" cy="174" r="7"/><circle cx="40" cy="70" r="6"/>
+      <circle cx="226" cy="98" r="7"/><circle cx="226" cy="204" r="7"/><circle cx="208" cy="44" r="6"/>
+    </g>
+    <g fill="#060907" stroke="#a6e22e" stroke-width="3">
+      <circle cx="66" cy="120" r="4.5"/><circle cx="62" cy="188" r="4.5"/><circle cx="72" cy="58" r="4"/>
+      <circle cx="194" cy="86" r="4.5"/><circle cx="190" cy="218" r="4.5"/><circle cx="194" cy="58" r="4"/>
+    </g>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="#000000" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="url(#fill)" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="none" stroke="#0b0f0c" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#shine)"/>
+  </g>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+  </g>
+  <text x="330" y="150" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="92" font-weight="800"
+        letter-spacing="-1" fill="url(#word)">DLSS5-<tspan fill="#76b900">NR</tspan>-VKLayer</text>
+  <text x="334" y="214" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="46" font-weight="700"
+        letter-spacing="14" fill="url(#enh)">ENHANCED</text>
+  <rect x="334" y="240" width="96" height="5" rx="2.5" fill="#76b900"/>
+  <text x="446" y="248" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="26" font-weight="500"
+        fill="#5c665f">Neural rendering for Vulkan games on Linux</text>
+</svg>
+)logo";
+
+// ── Info (the main page) ────────────────────────────────────────────────────────────────────────
+GtkWidget* InfoRow(Section& s, const char* key) {
+    GtkWidget* row = ActionRow(s, key);
+    // One line: a long value (a path, the layer's message) is shortened in the middle and shown whole
+    // on hover.
+    GtkWidget* v = gtk_label_new("—");
+    gtk_label_set_xalign(GTK_LABEL(v), 1.0f);
+    gtk_label_set_single_line_mode(GTK_LABEL(v), TRUE);
+    gtk_label_set_ellipsize(GTK_LABEL(v), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_width_chars(GTK_LABEL(v), 12);
+    gtk_label_set_max_width_chars(GTK_LABEL(v), 70);
+    gtk_widget_add_css_class(v, "info-value");
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), v);
+    return v;
+}
+
+void SetText(GtkWidget* label, const std::string& text) {
+    if (text == gtk_label_get_text(GTK_LABEL(label))) return;
+    gtk_label_set_text(GTK_LABEL(label), text.c_str());
+    gtk_widget_set_tooltip_text(label, text.size() > 30 ? text.c_str() : nullptr);
+}
+
+// ── the FPS counter ─────────────────────────────────────────────────────────────────────────────
+void DrawPerfGraph(GtkDrawingArea* area, cairo_t* cr, int w, int h, gpointer) {
+    const Perf& P = A.perf;
+    GdkRGBA fg{0.8f, 0.8f, 0.8f, 1.0f};
+    gtk_widget_get_color(GTK_WIDGET(area), &fg);
+
+    double peak = 0.0;
+    for (double v : P.history) peak = std::max(peak, v);
+    // A round top: the next multiple of 30 above the peak, at least 60.
+    const double top = std::max(60.0, std::ceil(peak * 1.1 / 30.0) * 30.0);
+    const double padTop = 6.0, padBottom = 4.0, padLeft = 40.0, padRight = 6.0;
+    const double gw = w - padLeft - padRight, gh = h - padTop - padBottom;
+    if (gw <= 10 || gh <= 10) return;
+
+    // Grid: 0, half, top, labelled on the left.
+    cairo_set_line_width(cr, 1.0);
+    cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10.0);
+    for (int i = 0; i <= 2; ++i) {
+        const double v = top * i / 2.0;
+        const double y = std::floor(padTop + gh - gh * v / top) + 0.5;
+        cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, i == 0 ? 0.30 : 0.12);
+        cairo_move_to(cr, padLeft, y);
+        cairo_line_to(cr, padLeft + gw, y);
+        cairo_stroke(cr);
+        cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.55);
+        const std::string t = Fmt("%.0f", v);
+        cairo_move_to(cr, 4.0, y + 3.5);
+        cairo_show_text(cr, t.c_str());
+    }
+    if (P.history.size() < 2) return;
+
+    // Newest on the right; the full minute spans the width. Between samples the whole curve slides left
+    // by the time that has passed, so it scrolls smoothly at the display's rate instead of stepping.
+    const double step = gw / double(kPerfHistory - 1);
+    const size_t n = P.history.size();
+    double frac = 0.0;
+    if (P.lastSampleUs) {
+        frac = double(g_get_monotonic_time() - P.lastSampleUs) / (kPerfSampleMs * 1000.0);
+        frac = frac < 0.0 ? 0.0 : (frac > 1.0 ? 1.0 : frac);
+    }
+    const auto X = [&](size_t i) { return padLeft + gw - (double(n - 1 - i) + frac) * step; };
+    const auto Y = [&](double v) { return padTop + gh - gh * std::min(v, top) / top; };
+
+    cairo_save(cr);
+    cairo_rectangle(cr, padLeft, 0, gw, h);
+    cairo_clip(cr);
+
+    // A smooth line through the points (Catmull-Rom as Bezier curves), not straight segments.
+    const auto curve = [&](const std::vector<std::pair<double, double>>& pts, bool startPath) {
+        if (startPath) cairo_move_to(cr, pts[0].first, pts[0].second);
+        else cairo_line_to(cr, pts[0].first, pts[0].second);
+        for (size_t k = 0; k + 1 < pts.size(); ++k) {
+            const auto& p0 = pts[k ? k - 1 : 0];
+            const auto& p1 = pts[k];
+            const auto& p2 = pts[k + 1];
+            const auto& p3 = pts[k + 2 < pts.size() ? k + 2 : k + 1];
+            cairo_curve_to(cr, p1.first + (p2.first - p0.first) / 6.0, p1.second + (p2.second - p0.second) / 6.0,
+                           p2.first - (p3.first - p1.first) / 6.0, p2.second - (p3.second - p1.second) / 6.0,
+                           p2.first, p2.second);
+        }
+    };
+
+    // Only the stretches where the game was presenting; a 0 (no game, paused) is a gap, not a line.
+    cairo_set_line_width(cr, 2.0);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && P.history[i] <= 0.0) ++i;
+        const size_t a = i;
+        while (i < n && P.history[i] > 0.0) ++i;
+        const size_t b = i;  // [a, b) is one stretch
+        if (b <= a) continue;
+        std::vector<std::pair<double, double>> pts;
+        for (size_t k = a; k < b; ++k) pts.emplace_back(X(k), Y(P.history[k]));
+        // The newest stretch reaches the right edge at its latest value, so nothing gapes while it slides.
+        if (b == n) pts.emplace_back(padLeft + gw, Y(P.history[n - 1]));
+        if (pts.size() == 1) pts.emplace_back(pts[0].first + step, pts[0].second);
+        cairo_new_path(cr);
+        cairo_move_to(cr, pts.front().first, padTop + gh);
+        curve(pts, false);
+        cairo_line_to(cr, pts.back().first, padTop + gh);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, 0.20, 0.82, 0.48, 0.18);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+        curve(pts, true);
+        cairo_set_source_rgba(cr, 0.20, 0.82, 0.48, 1.0);
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+// Redraw the graph on every frame the display shows while a game is presenting, so the slide is smooth.
+gboolean OnGraphFrame(GtkWidget* graph, GdkFrameClock*, gpointer) {
+    if (A.perf.live || !A.perf.history.empty()) gtk_widget_queue_draw(graph);
+    return G_SOURCE_CONTINUE;
+}
+
+// ── frame generation: what this card and this monitor can show ──
+GtkWidget* g_fgFitRow = nullptr;
+
+// The most generated frames per real one the card's frame generation supports: RTX 50 (Blackwell,
+// device ids 0x2B00-0x2FFF) multi-frame generation goes to 4x, RTX 40 (Ada, 0x2600-0x2AFF) to 2x.
+// -1 when the card is not known (no device id saved).
+int CardMaxFrameGen() {
+    if (A.dxvkVendor.empty() || A.dxvkDevice.empty()) return -1;
+    if (A.dxvkVendor != "10de") return 0;
+    const unsigned id = unsigned(strtoul(A.dxvkDevice.c_str(), nullptr, 16));
+    if (id >= 0x2B00 && id < 0x3000) return 4;
+    if (id >= 0x2600 && id < 0x2B00) return 2;
+    return 0;
+}
+
+// The fastest monitor connected, as the desktop runs it now.
+bool FastestMonitor(std::string* name, double* hz) {
+    GdkDisplay* d = gdk_display_get_default();
+    if (!d) return false;
+    GListModel* list = gdk_display_get_monitors(d);
+    const guint n = g_list_model_get_n_items(list);
+    bool found = false;
+    for (guint i = 0; i < n; ++i) {
+        GdkMonitor* m = GDK_MONITOR(g_list_model_get_item(list, i));
+        const double rate = gdk_monitor_get_refresh_rate(m) / 1000.0;
+        if (rate > *hz || !found) {
+            *hz = rate;
+            const char* model = gdk_monitor_get_model(m);
+            const char* maker = gdk_monitor_get_manufacturer(m);
+            *name = model && *model ? model : (maker && *maker ? maker : "your monitor");
+            found = true;
+        }
+        g_object_unref(m);
+    }
+    return found && *hz > 1.0;
+}
+
+void UpdateFrameGenFit() {
+    if (!g_fgFitRow) return;
+    const int card = CardMaxFrameGen();
+    std::string monitor;
+    double hz = 0.0;
+    const bool haveMonitor = FastestMonitor(&monitor, &hz);
+    // The rate the frames come at: measured while a game runs, 60 (a PS5 stream) otherwise.
+    const double fps = A.perf.live && A.perf.gameFps > 5.0 ? A.perf.gameFps : 60.0;
+    const int fit = haveMonitor ? int(hz / fps + 0.02) : 0;
+    std::string text;
+    if (card < 0)
+        text = haveMonitor ? Fmt("Your monitor (%s, %.0f Hz) fits up to %dx at %.0f fps.", monitor.c_str(), hz,
+                                 fit, fps)
+                           : std::string("The card and the monitor could not be read.");
+    else if (card == 0)
+        text = "Frame generation needs an NVIDIA RTX 40 or RTX 50 series card.";
+    else if (!haveMonitor)
+        text = Fmt("Your card accepts up to %dx.", card);
+    else if (fit < 2)
+        text = Fmt("Your card accepts up to %dx, but %s runs at %.0f Hz: not even 2x fits at %.0f fps. "
+                   "Go and buy an Alienware AW3426DW (280 Hz) ;o)", card, monitor.c_str(), hz, fps);
+    else if (fit < card)
+        text = Fmt("Your card accepts up to %dx, but your monitor (%s, %.0f Hz) is only %dx compatible at "
+                   "%.0f fps. Go and buy an Alienware AW3426DW (280 Hz) ;o)", card, monitor.c_str(), hz, fit, fps);
+    else
+        text = Fmt("Your card accepts up to %dx and your monitor (%s, %.0f Hz) shows it all at %.0f fps. "
+                   "Nice setup!", card, monitor.c_str(), hz, fps);
+    static std::string last;
+    if (text == last) return;
+    last = text;
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(g_fgFitRow), text.c_str());
+}
+
+void BuildPerf(GtkWidget* page) {
+    Perf& P = A.perf;
+    Section s = AddSection(page, "Performance", "green",
+                           "Frames on screen, measured by the layer: the game's, plus generated ones with frame "
+                           "generation on.");
+    GtkWidget* fpsRow = ActionRow(s, "FPS");
+    P.fpsRow = fpsRow;
+    P.fpsLabel = gtk_label_new("—");
+    gtk_widget_add_css_class(P.fpsLabel, "perf-big");
+    gtk_label_set_xalign(GTK_LABEL(P.fpsLabel), 1.0f);
+    // Under the number: "FG 2x" while frame generation is on.
+    P.fgLabel = gtk_label_new("");
+    gtk_widget_add_css_class(P.fgLabel, "perf-fg");
+    gtk_label_set_xalign(GTK_LABEL(P.fgLabel), 1.0f);
+    gtk_widget_set_visible(P.fgLabel, FALSE);
+    GtkWidget* fpsBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_valign(fpsBox, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(fpsBox), P.fpsLabel);
+    gtk_box_append(GTK_BOX(fpsBox), P.fgLabel);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(fpsRow), fpsBox);
+
+    GtkWidget* ftRow = ActionRow(s, "Frame time", "The average time between frames on screen.");
+    P.frameTimeLabel = gtk_label_new("—");
+    gtk_widget_add_css_class(P.frameTimeLabel, "perf-mid");
+    adw_action_row_add_suffix(ADW_ACTION_ROW(ftRow), P.frameTimeLabel);
+
+    GtkWidget* statsRow = ActionRow(s, "Last minute", "Lowest, average and highest FPS while the game was presenting.");
+    P.statsLabel = gtk_label_new("—");
+    gtk_widget_add_css_class(P.statsLabel, "info-value");
+    adw_action_row_add_suffix(ADW_ACTION_ROW(statsRow), P.statsLabel);
+
+    P.graph = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(P.graph), 110);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(P.graph), DrawPerfGraph, nullptr, nullptr);
+    gtk_widget_add_tick_callback(P.graph, OnGraphFrame, nullptr, nullptr);
+    gtk_widget_set_hexpand(P.graph, TRUE);
+    gtk_widget_set_margin_start(P.graph, 10);
+    gtk_widget_set_margin_end(P.graph, 14);
+    gtk_widget_set_margin_top(P.graph, 10);
+    gtk_widget_set_margin_bottom(P.graph, 10);
+    GtkWidget* graphRow = gtk_list_box_row_new();
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(graphRow), FALSE);
+    gtk_widget_set_focusable(graphRow, FALSE);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(graphRow), P.graph);
+    gtk_widget_set_tooltip_text(graphRow, "FPS over the last minute, newest on the right.");
+    Append(s, graphRow);
+}
+
+void UpdatePacing();  // the pacing card, refreshed with the FPS counter
+
+void SamplePerf() {
+    Perf& P = A.perf;
+    const ShmHeader* h = A.hdr;
+    const gint64 now = g_get_monotonic_time();
+    bool alive = false;
+    uint64_t frames = 0, gen = 0;
+    if (ShmHeaderValid(h)) {
+        const uint32_t pid = h->layerPid.load();
+        alive = pid != 0 && kill(pid_t(pid), 0) == 0 && h->layerCompositionUp.load();
+        frames = ShmLoad64(h->layerFramesLo, h->layerFramesHi);
+        gen = h->layerGenFrames.load();
+    }
+    // Gone, or restarted (either counter going backwards).
+    if (!alive || (!P.window.empty() && (frames < P.window.back().frames || gen < P.window.back().gen)))
+        P.window.clear();
+    if (alive) {
+        P.window.push_back(PerfSample{now, frames, gen});
+        // Keep just over half a second: drop the oldest while the next one still spans it.
+        while (P.window.size() > 2 && now - P.window[1].t >= 500000) P.window.pop_front();
+    }
+    P.live = false;
+    P.fps = P.gameFps = P.genFps = 0.0;
+    if (P.window.size() >= 2) {
+        const double dt = double(now - P.window.front().t) / 1e6;
+        const double df = double(frames - P.window.front().frames);
+        const double dg = double(gen - P.window.front().gen);
+        if (dt > 0.15) {
+            P.gameFps = df / dt;
+            P.genFps = dg / dt;
+            P.fps = P.gameFps + P.genFps;
+            P.live = df > 0.0;
+        }
+    }
+    P.history.push_back(P.live ? P.fps : 0.0);
+    while (P.history.size() > kPerfHistory) P.history.pop_front();
+    P.lastSampleUs = now;
+    // The graph every sample; the numbers and the rest of the cards every third, so they stay readable.
+    if (++P.tick % 3 != 0) return;
+    {
+        const uint32_t fg = ShmHeaderValid(h) ? h->fgMode.load() : 0u;
+        const bool showing = P.live && P.genFps >= 0.5;
+        if (fg && alive) {
+            SetText(P.fgLabel, showing ? std::string("FG 2x") : std::string("FG 2x · waiting"));
+            gtk_widget_set_visible(P.fgLabel, TRUE);
+        } else {
+            gtk_widget_set_visible(P.fgLabel, FALSE);
+        }
+    }
+    if (P.fpsRow)
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(P.fpsRow),
+                                    P.live && P.genFps >= 0.5
+                                        ? Fmt("%.0f from the game + %.0f generated", P.gameFps, P.genFps).c_str()
+                                        : "");
+
+    if (P.live) {
+        SetText(P.fpsLabel, Fmt("%.0f", P.fps));
+        SetText(P.frameTimeLabel, Fmt("%.2f ms", 1000.0 / P.fps));
+        gtk_widget_remove_css_class(P.fpsLabel, "perf-idle");
+        gtk_widget_remove_css_class(P.frameTimeLabel, "perf-idle");
+    } else {
+        SetText(P.fpsLabel, "—");
+        SetText(P.frameTimeLabel, alive ? std::string("not presenting") : std::string("no game"));
+        gtk_widget_add_css_class(P.fpsLabel, "perf-idle");
+        gtk_widget_add_css_class(P.frameTimeLabel, "perf-idle");
+    }
+    double lo = 0.0, hi = 0.0, sum = 0.0;
+    size_t count = 0;
+    for (double v : P.history) {
+        if (v <= 0.0) continue;
+        lo = count ? std::min(lo, v) : v;
+        hi = std::max(hi, v);
+        sum += v;
+        ++count;
+    }
+    SetText(P.statsLabel, count ? Fmt("min %.0f   avg %.0f   max %.0f", lo, sum / double(count), hi) : std::string("—"));
+    gtk_widget_queue_draw(P.graph);
+    UpdateFrameGenFit();
+    UpdatePacing();
+}
+
+// ── frame rate and pacing: the card under Performance ──────────────────────────────────────────
+// The GPU's own utilisation, from NVIDIA's management library, loaded when first asked for so the
+// window runs where there is none.
+namespace nvml {
+struct Util { unsigned int gpu, memory; };
+struct Memory { unsigned long long total, free, used; };
+using FnInit = int (*)();
+using FnHandle = int (*)(unsigned int, void**);
+using FnUtil = int (*)(void*, Util*);
+using FnUint = int (*)(void*, unsigned int*);           // power (mW), power limit (mW)
+using FnTemp = int (*)(void*, int, unsigned int*);      // sensor 0 = the GPU
+using FnClock = int (*)(void*, int, unsigned int*);     // clock 0 = graphics (MHz)
+using FnMem = int (*)(void*, Memory*);
+void* g_dev = nullptr;
+FnUtil g_util = nullptr;
+FnUint g_power = nullptr, g_limit = nullptr;
+FnTemp g_temp = nullptr;
+FnClock g_clock = nullptr;
+FnMem g_mem = nullptr;
+bool g_tried = false;
+
+// GPU busy %, or -1 when it cannot be read.
+int GpuPercent() {
+    if (!g_tried) {
+        g_tried = true;
+        void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return -1;
+        auto init = reinterpret_cast<FnInit>(dlsym(lib, "nvmlInit_v2"));
+        auto handle = reinterpret_cast<FnHandle>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
+        g_util = reinterpret_cast<FnUtil>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
+        g_power = reinterpret_cast<FnUint>(dlsym(lib, "nvmlDeviceGetPowerUsage"));
+        g_limit = reinterpret_cast<FnUint>(dlsym(lib, "nvmlDeviceGetEnforcedPowerLimit"));
+        g_temp = reinterpret_cast<FnTemp>(dlsym(lib, "nvmlDeviceGetTemperature"));
+        g_clock = reinterpret_cast<FnClock>(dlsym(lib, "nvmlDeviceGetClockInfo"));
+        g_mem = reinterpret_cast<FnMem>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
+        if (!init || !handle || !g_util || init() != 0 || handle(0, &g_dev) != 0) {
+            g_dev = nullptr;
+            return -1;
+        }
+    }
+    if (!g_dev || !g_util) return -1;
+    Util u{};
+    return g_util(g_dev, &u) == 0 ? int(u.gpu) : -1;
+}
+
+// The rest of the card's readings; each -1 when it cannot be read. Call after GpuPercent.
+struct Extra { double watts = -1, limitW = -1, tempC = -1, clockMHz = -1, vramUsedGB = -1, vramTotalGB = -1; };
+Extra Read() {
+    Extra e;
+    if (!g_dev) return e;
+    unsigned int v = 0;
+    if (g_power && g_power(g_dev, &v) == 0) e.watts = v / 1000.0;
+    if (g_limit && g_limit(g_dev, &v) == 0) e.limitW = v / 1000.0;
+    if (g_temp && g_temp(g_dev, 0, &v) == 0) e.tempC = v;
+    if (g_clock && g_clock(g_dev, 0, &v) == 0) e.clockMHz = v;
+    Memory m{};
+    if (g_mem && g_mem(g_dev, &m) == 0) {
+        e.vramUsedGB = double(m.used) / 1073741824.0;
+        e.vramTotalGB = double(m.total) / 1073741824.0;
+    }
+    return e;
+}
+}  // namespace nvml
+
+// The processor: busy share from /proc/stat, package power from the RAPL energy counter (powercap,
+// "package-0"; AMD Zen exposes it too), temperature from k10temp (AMD, Tctl) or coretemp (Intel).
+// Busy and power are measured over at least a second, so the numbers settle instead of flickering.
+namespace cpu {
+double g_busyPct = -1, g_watts = -1;
+unsigned long long g_lastIdle = 0, g_lastTotal = 0;
+unsigned long long g_lastEnergy = 0, g_energyRange = 0;
+gint64 g_lastUs = 0;
+std::string g_energyPath, g_tempPath;
+bool g_looked = false;
+
+std::string ReadLine(const std::string& path) {
+    std::ifstream in(path);
+    std::string l;
+    std::getline(in, l);
+    return l;
+}
+
+void Find() {
+    g_looked = true;
+    for (int i = 0; i < 4; ++i) {
+        const std::string zone = "/sys/class/powercap/intel-rapl:" + std::to_string(i);
+        if (ReadLine(zone + "/name") == "package-0" && !ReadLine(zone + "/energy_uj").empty()) {
+            g_energyPath = zone + "/energy_uj";
+            g_energyRange = std::strtoull(ReadLine(zone + "/max_energy_range_uj").c_str(), nullptr, 10);
+            break;
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        const std::string hw = "/sys/class/hwmon/hwmon" + std::to_string(i);
+        const std::string name = ReadLine(hw + "/name");
+        if ((name == "k10temp" || name == "coretemp" || name == "zenpower") && Exists(hw + "/temp1_input")) {
+            g_tempPath = hw + "/temp1_input";
+            break;
+        }
+    }
+}
+
+void Sample() {
+    if (!g_looked) Find();
+    const gint64 now = g_get_monotonic_time();
+    if (g_lastUs && now - g_lastUs < 1000000) return;
+    // cpu  user nice system idle iowait irq softirq steal
+    unsigned long long v[8] = {};
+    {
+        std::ifstream st("/proc/stat");
+        std::string label;
+        st >> label;
+        for (auto& x : v) st >> x;
+    }
+    const unsigned long long idle = v[3] + v[4];
+    unsigned long long total = 0;
+    for (auto x : v) total += x;
+    unsigned long long energy = 0;
+    if (!g_energyPath.empty()) energy = std::strtoull(ReadLine(g_energyPath).c_str(), nullptr, 10);
+    if (g_lastUs) {
+        const double dt = double(now - g_lastUs) / 1e6;
+        if (total > g_lastTotal)
+            g_busyPct = 100.0 * (1.0 - double(idle - g_lastIdle) / double(total - g_lastTotal));
+        if (!g_energyPath.empty() && dt > 0.0) {
+            unsigned long long d = energy >= g_lastEnergy ? energy - g_lastEnergy
+                                                          : (g_energyRange ? g_energyRange - g_lastEnergy + energy : 0);
+            g_watts = d ? double(d) / 1e6 / dt : g_watts;
+        }
+    }
+    g_lastIdle = idle;
+    g_lastTotal = total;
+    g_lastEnergy = energy;
+    g_lastUs = now;
+}
+
+double TempC() {
+    if (!g_looked) Find();
+    if (g_tempPath.empty()) return -1;
+    const std::string t = ReadLine(g_tempPath);
+    return t.empty() ? -1 : std::strtod(t.c_str(), nullptr) / 1000.0;
+}
+}  // namespace cpu
+
+struct Pacing {
+    GtkWidget *fpsLabel = nullptr, *lowLabel = nullptr, *holdLabel = nullptr, *skipLabel = nullptr,
+              *enabledLabel = nullptr, *gauges = nullptr, *powerLabel = nullptr, *tempLabel = nullptr,
+              *cardLabel = nullptr;
+    // The four gauges' readings; < 0 = no reading.
+    double procMs = -1, gpuPct = -1, cpuPct = -1, loadPct = -1;
+};
+Pacing g_pace;
+
+void DrawGauge(cairo_t* cr, double cx, double cy, double r, double fill, const std::string& value,
+               const char* label, const GdkRGBA& fg) {
+    const double start = G_PI * 0.75, sweep = G_PI * 1.5;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_width(cr, 7.0);
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.15);
+    // A fresh path for each ring: text leaves the pen where it ended, and an arc started from there
+    // draws a line to its first point (the stray lines between the gauges).
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, r, start, start + sweep);
+    cairo_stroke(cr);
+    if (fill >= 0.0) {
+        const double f = fill > 1.0 ? 1.0 : fill;
+        // Green while there is room, orange past 75 %, red past 95 %.
+        if (f < 0.75) cairo_set_source_rgb(cr, 0.20, 0.82, 0.48);
+        else if (f < 0.95) cairo_set_source_rgb(cr, 1.00, 0.64, 0.18);
+        else cairo_set_source_rgb(cr, 0.93, 0.27, 0.27);
+        if (f > 0.001) {
+            cairo_new_path(cr);
+            cairo_arc(cr, cx, cy, r, start, start + sweep * f);
+            cairo_stroke(cr);
+        }
+    }
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, fill >= 0.0 ? 0.95 : 0.45);
+    cairo_select_font_face(cr, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 13.0);
+    cairo_text_extents_t te;
+    cairo_text_extents(cr, value.c_str(), &te);
+    cairo_move_to(cr, cx - te.width / 2 - te.x_bearing, cy - te.height / 2 - te.y_bearing);
+    cairo_show_text(cr, value.c_str());
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10.5);
+    cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, 0.65);
+    cairo_text_extents(cr, label, &te);
+    cairo_move_to(cr, cx - te.width / 2 - te.x_bearing, cy + r + 14.0);
+    cairo_show_text(cr, label);
+}
+
+void DrawGauges(GtkDrawingArea* area, cairo_t* cr, int w, int h, gpointer) {
+    GdkRGBA fg{0.85f, 0.85f, 0.85f, 1.0f};
+    gtk_widget_get_color(GTK_WIDGET(area), &fg);
+    const double r = std::min(30.0, (h - 26.0) / 2.0);
+    const double cy = r + 6.0;
+    const double step = w / 4.0;
+    const Pacing& P = g_pace;
+    const auto pct = [](double v) { return v >= 0 ? Fmt("%.0f%%", v) : std::string("—"); };
+    DrawGauge(cr, step * 0.5, cy, r, P.procMs >= 0 ? P.procMs / 16.7 : -1,
+              P.procMs >= 0 ? Fmt("%.1f", P.procMs) : std::string("—"), "Processing (ms)", fg);
+    DrawGauge(cr, step * 1.5, cy, r, P.gpuPct >= 0 ? P.gpuPct / 100.0 : -1, pct(P.gpuPct), "GPU usage", fg);
+    DrawGauge(cr, step * 2.5, cy, r, P.cpuPct >= 0 ? P.cpuPct / 100.0 : -1, pct(P.cpuPct), "CPU usage", fg);
+    DrawGauge(cr, step * 3.5, cy, r, P.loadPct >= 0 ? P.loadPct / 100.0 : -1, pct(P.loadPct), "Load budget", fg);
+}
+
+void BuildPacing(GtkWidget* page) {
+    Pacing& P = g_pace;
+    Section s = AddSection(page, "Frame rate and pacing", "blue",
+                           "How evenly the frames reach the screen, and how much of each frame's time the work takes.");
+    GtkWidget* fpsRow = ActionRow(s, "Game fps", "The game's own frames per second, and its slowest 1%.");
+    P.fpsLabel = gtk_label_new("—");
+    gtk_widget_add_css_class(P.fpsLabel, "perf-mid");
+    P.lowLabel = gtk_label_new("");
+    gtk_widget_add_css_class(P.lowLabel, "info-value");
+    adw_action_row_add_suffix(ADW_ACTION_ROW(fpsRow), P.fpsLabel);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(fpsRow), P.lowLabel);
+
+    P.gauges = gtk_drawing_area_new();
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(P.gauges), 96);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(P.gauges), DrawGauges, nullptr, nullptr);
+    gtk_widget_set_hexpand(P.gauges, TRUE);
+    gtk_widget_set_margin_top(P.gauges, 10);
+    gtk_widget_set_margin_bottom(P.gauges, 8);
+    GtkWidget* gaugeRow = gtk_list_box_row_new();
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(gaugeRow), FALSE);
+    gtk_widget_set_focusable(gaugeRow, FALSE);
+    gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(gaugeRow), P.gauges);
+    gtk_widget_set_tooltip_text(gaugeRow,
+                                "Processing: the layer's time per frame, the model's round trip included.\n"
+                                "GPU usage: how busy the graphics card is (NVIDIA's own reading).\n"
+                                "CPU usage: how busy the processor is, all cores together.\n"
+                                "Load budget: processing time as a share of the time between the game's frames; "
+                                "past 100% the work is slowing the game down.");
+    Append(s, gaugeRow);
+
+    P.powerLabel = InfoRow(s, "Power");
+    P.tempLabel = InfoRow(s, "Temperatures");
+    P.cardLabel = InfoRow(s, "Graphics card");
+    P.holdLabel = InfoRow(s, "Waiting to present");
+    P.skipLabel = InfoRow(s, "Skipped frames");
+    P.enabledLabel = InfoRow(s, "Enabled");
+}
+
+void UpdatePacing() {
+    Pacing& P = g_pace;
+    if (!P.fpsLabel) return;
+    const ShmHeader* h = A.hdr;
+    const bool live = A.perf.live && ShmHeaderValid(h);
+    const std::string dash = "—";
+    if (!live) {
+        SetText(P.fpsLabel, dash);
+        SetText(P.lowLabel, "");
+        SetText(P.holdLabel, dash);
+        P.procMs = P.loadPct = -1;
+    } else {
+        SetText(P.fpsLabel, Fmt("%.1f", A.perf.gameFps));
+        const float p99 = BitsToFloat(h->layerFrameP99Bits.load());
+        SetText(P.lowLabel, p99 > 0.0f ? Fmt("·  1%% low %.0f", 1000.0 / double(p99)) : std::string(""));
+        const float hold = BitsToFloat(h->layerHoldMsBits.load());
+        SetText(P.holdLabel, h->fgMode.load() && A.perf.genFps >= 0.5
+                                 ? Fmt("%.2f ms before each real frame (pacing)", double(hold))
+                                 : std::string("none (only with frame generation)"));
+        P.procMs = double(BitsToFloat(h->layerMsBits.load()));
+        P.loadPct = A.perf.gameFps > 1.0 ? P.procMs / (1000.0 / A.perf.gameFps) * 100.0 : -1;
+    }
+    P.gpuPct = double(nvml::GpuPercent());
+    cpu::Sample();
+    P.cpuPct = cpu::g_busyPct;
+    {
+        const nvml::Extra g = nvml::Read();
+        std::string power;
+        if (g.watts >= 0) power = g.limitW > 0 ? Fmt("GPU %.0f W of %.0f W", g.watts, g.limitW) : Fmt("GPU %.0f W", g.watts);
+        if (cpu::g_watts >= 0) power += (power.empty() ? "" : "  ·  ") + Fmt("CPU %.0f W", cpu::g_watts);
+        if (g.watts >= 0 && cpu::g_watts >= 0) power += Fmt("  ·  together %.0f W", g.watts + cpu::g_watts);
+        SetText(P.powerLabel, power.empty() ? dash : power);
+        std::string temps;
+        if (g.tempC >= 0) temps = Fmt("GPU %.0f °C", g.tempC);
+        const double ct = cpu::TempC();
+        if (ct >= 0) temps += (temps.empty() ? "" : "  ·  ") + Fmt("CPU %.0f °C", ct);
+        SetText(P.tempLabel, temps.empty() ? dash : temps);
+        std::string card;
+        if (g.clockMHz >= 0) card = Fmt("%.0f MHz", g.clockMHz);
+        if (g.vramTotalGB > 0)
+            card += (card.empty() ? "" : "  ·  ") + Fmt("VRAM %.1f of %.0f GB", g.vramUsedGB, g.vramTotalGB);
+        SetText(P.cardLabel, card.empty() ? dash : card);
+    }
+    if (ShmHeaderValid(h)) {
+        SetText(P.skipLabel, Fmt("%u without the model · %u generated skipped", h->layerPassedThrough.load(),
+                                 h->layerGenSkipped.load()));
+        std::string on;
+        const auto add = [&](const std::string& t) { on += (on.empty() ? "" : " · ") + t; };
+        if (h->enabled.load()) add("Neural rendering");
+        if (h->fgMode.load()) add("Frame generation 2x");
+        add(h->pipeline.load() ? "Alongside the frame" : "In sync");
+        if (h->hdrActive.load()) add("HDR");
+        if (h->compareMode.load()) add("Compare");
+        SetText(P.enabledLabel, on);
+    } else {
+        SetText(P.skipLabel, dash);
+        SetText(P.enabledLabel, dash);
+    }
+    gtk_widget_queue_draw(P.gauges);
+}
+
+gboolean OnPerfTick(gpointer) {
+    if (!A.win) return G_SOURCE_REMOVE;
+    SamplePerf();
+    return G_SOURCE_CONTINUE;
+}
+
+GtkWidget* g_logo = nullptr;
+
+// Draws whichever logo suits the current style; called again when the style switches light/dark.
+void UpdateLogo() {
+    if (!g_logo) return;
+    const bool dark = adw_style_manager_get_dark(adw_style_manager_get_default());
+    const char* svg = dark ? kLogoOnDark : kLogoOnLight;
+    GBytes* bytes = g_bytes_new_static(svg, strlen(svg));
+    GError* err = nullptr;
+    GdkTexture* tex = gdk_texture_new_from_bytes(bytes, &err);  // SVG through gdk-pixbuf's librsvg loader
+    g_bytes_unref(bytes);
+    if (!tex) {
+        if (err) g_error_free(err);
+        gtk_widget_set_visible(g_logo, FALSE);  // no SVG loader: the page simply starts at the status card
+        return;
+    }
+    gtk_picture_set_paintable(GTK_PICTURE(g_logo), GDK_PAINTABLE(tex));
+    gtk_widget_set_visible(g_logo, TRUE);
+    g_object_unref(tex);
+}
+
+void OnStyleDark(GObject*, GParamSpec*, gpointer) { UpdateLogo(); }
+
+void BuildInfo(GtkWidget* stack) {
+    GtkWidget* page = AddPage(stack, "info", "Info", "dialog-information-symbolic");
+    InfoLabels& I = A.info;
+
+    // The logo, across the top of the main page.
+    g_logo = gtk_picture_new();
+    gtk_picture_set_content_fit(GTK_PICTURE(g_logo), GTK_CONTENT_FIT_CONTAIN);
+    gtk_picture_set_can_shrink(GTK_PICTURE(g_logo), TRUE);
+    gtk_widget_set_size_request(g_logo, -1, 150);
+    gtk_widget_set_hexpand(g_logo, TRUE);
+    gtk_widget_set_margin_top(g_logo, 4);
+    gtk_widget_add_css_class(g_logo, "logo-banner");
+    gtk_box_append(GTK_BOX(page), g_logo);
+    UpdateLogo();
+    g_signal_connect(adw_style_manager_get_default(), "notify::dark", G_CALLBACK(OnStyleDark), nullptr);
+    {
+        // The status card: a large dot and one line, the helper's own words under it.
+        GtkWidget* list = gtk_list_box_new();
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_NONE);
+        gtk_widget_add_css_class(list, "boxed-list");
+        GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+        gtk_widget_set_margin_start(box, 18);
+        gtk_widget_set_margin_end(box, 18);
+        gtk_widget_set_margin_top(box, 16);
+        gtk_widget_set_margin_bottom(box, 16);
+        I.statusDot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_valign(I.statusDot, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(I.statusDot, "bigdot");
+        GtkWidget* text = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        I.statusBig = gtk_label_new(nullptr);
+        gtk_label_set_xalign(GTK_LABEL(I.statusBig), 0.0f);
+        gtk_widget_add_css_class(I.statusBig, "title-2");
+        I.statusDetail = Dim("");
+        gtk_box_append(GTK_BOX(text), I.statusBig);
+        gtk_box_append(GTK_BOX(text), I.statusDetail);
+        gtk_box_append(GTK_BOX(box), I.statusDot);
+        gtk_box_append(GTK_BOX(box), text);
+        GtkWidget* row = gtk_list_box_row_new();
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+        gtk_list_box_append(GTK_LIST_BOX(list), row);
+        gtk_box_append(GTK_BOX(page), list);
+    }
+    BuildPerf(page);
+    BuildPacing(page);
+    {
+        Section s = AddSection(page, "Game", "blue");
+        I.game = InfoRow(s, "Game");
+        I.process = InfoRow(s, "Process");
+        I.resolution = InfoRow(s, "Resolution");
+        I.format = InfoRow(s, "Swapchain format");
+        I.hdr = InfoRow(s, "HDR");
+        I.layerMs = InfoRow(s, "Layer time per frame");
+        I.transport = InfoRow(s, "Frame transport");
+        I.composition = InfoRow(s, "Composition");
+        I.layerSays = InfoRow(s, "Layer says");
+    }
+    {
+        Section s = AddSection(page, "Neural rendering", "purple");
+        I.nr = InfoRow(s, "Neural rendering");
+        I.compare = InfoRow(s, "Compare");
+        I.frameGen = InfoRow(s, "Frame generation");
+        I.model = InfoRow(s, "Model");
+        I.mode = InfoRow(s, "Mode");
+        I.passes = InfoRow(s, "Passes");
+        I.evalMs = InfoRow(s, "Model time");
+        I.uploadMs = InfoRow(s, "Upload / readback");
+        I.answers = InfoRow(s, "Answers per second");
+        I.vram = InfoRow(s, "Helper VRAM");
+        I.whitePoint = InfoRow(s, "Measured white");
+    }
+    {
+        Section s = AddSection(page, "Setup", "gray");
+        I.runner = InfoRow(s, "Runner");
+        I.binaries = InfoRow(s, "NGX binaries");
+        I.shm = InfoRow(s, "Shared memory");
+        I.log = InfoRow(s, "Helper log");
+        SetText(InfoRow(s, "Version"), DLSSNR_PRODUCT " " DLSSNR_VERSION);
+        I.version = InfoRow(s, "Protocol");
+    }
+}
+
+void SetDot(GtkWidget* dot, const char* state) {
+    for (const char* c : {"st-active", "st-idle", "st-off", "st-bad"}) gtk_widget_remove_css_class(dot, c);
+    gtk_widget_add_css_class(dot, state);
+}
+
+void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const std::string& state, double fps,
+                double answersPerSec) {
+    InfoLabels& I = A.info;
+    const ShmHeader* h = A.hdr;
+    const char* dash = "—";
+
+    // The status card, mirrored as the small dot in the header bar.
+    const char* cls = "st-off";
+    std::string big, small;
+    if (!h) {
+        big = "Shared memory not attached";
+        small = "Not attached";
+    } else if (mismatch) {
+        cls = "st-bad";
+        big = Fmt("Version mismatch: shared memory v%u, this build v%u", h->version.load(), kShmVersion);
+        small = "Mismatch";
+    } else if (active) {
+        cls = "st-active";
+        big = "Active";
+        small = "Active";
+    } else if (idle) {
+        cls = "st-idle";
+        big = "Idle — the game is not presenting frames";
+        small = "Idle";
+    } else {
+        big = "Inactive — no game with the layer is running";
+        small = "Inactive";
+    }
+    SetDot(I.statusDot, cls);
+    SetText(I.statusBig, big);
+    const char* color = active ? "#33d17a" : idle ? "#ffa348" : mismatch ? "#f66151" : "#9a9996";
+    gtk_label_set_markup(GTK_LABEL(A.headerDot),
+                         Fmt("<span foreground=\"%s\">●</span> %s", color, Escape(small).c_str()).c_str());
+    SetText(I.statusDetail, mismatch ? std::string("The layer or the helper is out of date. Update them together.")
+                                     : "Helper: " + state);
+
+    SetText(I.runner, A.runnerPath.empty() ? std::string("not set — choose one under Settings") : A.runnerPath);
+    SetText(I.binaries, BinariesMissing() ? "missing — nvngx_dlssnr.dll is not in " + EffectiveBinariesDir()
+                                          : "found in " + EffectiveBinariesDir());
+    SetText(I.shm, A.shmPath);
+    SetText(I.log, A.logPath);
+    SetText(I.version, h ? Fmt("shared memory v%u, this build v%u", h->version.load(), kShmVersion) : dash);
+    if (!h || mismatch) return;
+
+    if (layerAlive) {
+        const std::string game = ShmLoadString(h->gameNameSeq, h->gameName, kNameBytes);
+        SetText(I.game, game.empty() ? std::string("(unnamed)") : game);
+        SetText(I.process, Fmt("pid %u", h->layerPid.load()));
+        const uint32_t w = h->layerWidth.load(), ht = h->layerHeight.load();
+        SetText(I.resolution, w && ht ? Fmt("%u × %u", w, ht) : dash);
+        const uint32_t fmt = h->layerFormat.load();
+        const char* fname = VkFormatName(fmt);
+        SetText(I.format, fmt ? (fname ? Fmt("%s (%u)", fname, fmt) : Fmt("VkFormat %u", fmt)) : dash);
+        SetText(I.hdr, Fmt("%s, model input %s", h->hdrDetected.load() ? "HDR swapchain" : "SDR swapchain",
+                           h->hdrActive.load() ? "float16 (real light)" : "8-bit"));
+        const float layerMs = BitsToFloat(h->layerMsBits.load());
+        SetText(I.layerMs, layerMs > 0.0f ? Fmt("%.2f ms", double(layerMs))
+                                          : std::string("not measured (launch with DLSSNR_TIME=1)"));
+        const uint32_t proxySeq = h->layerProxySeq.load();
+        SetText(I.transport, proxySeq != 0 && proxySeq == h->proxyExportSeq.load() ? "dma-buf (GPU to GPU, no copy)"
+                                                                                   : "shared memory copy");
+        SetText(I.composition, h->layerCompositionUp.load() ? "up" : "not built");
+        const std::string says = ShmLoadString(h->layerReasonSeq, h->layerReason, kReasonBytes);
+        SetText(I.layerSays, says.empty() ? dash : says);
+    } else {
+        for (GtkWidget* l : {I.game, I.process, I.resolution, I.format, I.hdr, I.layerMs, I.transport,
+                             I.composition, I.layerSays})
+            SetText(l, dash);
+    }
+
+    const uint32_t key = h->toggleKey.load();
+    const char* keyName = key ? dlssnr::KeyNameFromCode(key) : nullptr;
+    const uint32_t ckey = h->compareKey.load();
+    const char* ckeyName = ckey ? dlssnr::KeyNameFromCode(ckey) : nullptr;
+    SetText(I.nr, std::string(h->enabled.load() ? "on" : "off") +
+                      (keyName && *keyName ? Fmt(" (toggle key %s)", keyName) : std::string(" (no toggle key)")));
+    static const char* const kCompare[] = {"off", "side by side", "wipe"};
+    const uint32_t cm = h->compareMode.load();
+    SetText(I.compare, std::string(cm < 3 ? kCompare[cm] : "off") +
+                           (ckeyName && *ckeyName ? Fmt(" (compare key %s)", ckeyName) : std::string(" (no compare key)")));
+    {
+        const uint32_t fg = h->fgMode.load();
+        std::string t;
+        if (!fg) t = "off";
+        else if (h->pipeline.load()) t = "2x — not shown while the model runs alongside the frame";
+        else if (A.genPerSec >= 0.5) t = Fmt("2x — %.0f generated frames per second", A.genPerSec);
+        else t = "2x — waiting for frames";
+        SetText(I.frameGen, t);
+    }
+    SetText(I.model, h->modelUp.load() ? Fmt("loaded, %u feature(s) built", h->helperFeatures.load())
+                                       : std::string("not loaded"));
+    SetText(I.mode, h->pipeline.load() ? "alongside the frame (pipelined)" : "the game waits for the model (in sync)");
+    SetText(I.passes, Fmt("%u", ShmPasses(h)));
+    SetText(I.evalMs, Fmt("%.2f ms", double(BitsToFloat(h->helperEvalMsBits.load()))));
+    SetText(I.uploadMs, Fmt("%.2f / %.2f ms", double(BitsToFloat(h->helperUploadMsBits.load())),
+                            double(BitsToFloat(h->helperReadbackMsBits.load()))));
+    SetText(I.answers, A.helperRunning ? Fmt("%.1f", answersPerSec) : dash);
+    SetText(I.vram, h->helperVramMB.load() ? Fmt("%u MB", h->helperVramMB.load()) : dash);
+    const float white = BitsToFloat(h->layerMeasuredWhiteBits.load());
+    SetText(I.whitePoint, white > 0.0f ? Fmt("%.3f", double(white)) : dash);
+}
+
+// ── Rendering ───────────────────────────────────────────────────────────────────────────────────
+void BuildRendering(GtkWidget* stack) {
+    GtkWidget* page = AddPage(stack, "rendering", "Rendering", "video-display-symbolic");
+    {
+        Section s = AddSection(page, "Neural rendering", "green", "What the model is told to do.");
+        AddBool(s, "Enabled", &ShmHeader::enabled, "Run the model at all. Off leaves the game's own frame untouched.");
+        AddChoice(s, "Style", &ShmHeader::style, {"Default", "Natural", "Cinematic"}, "The model's own processing profiles.",
+                  AtCreate);
+        AddInt(s, "Preset", &ShmHeader::preset, 0, 15, "The model's own render preset.", AtCreate);
+        AddFloat(s, "Intensity", &ShmHeader::intensityBits, 0.0, 4.0, 0.05, "How hard the model works.", AtCreate);
+        AddFloat(s, "Local structure", &ShmHeader::localStructureBits, 0.0, 4.0, 0.05, "Fine structure the model adds.",
+                 AtCreate);
+        AddFloat(s, "Local tone", &ShmHeader::localToneBits, 0.0, 4.0, 0.05, "Local contrast the model adds.", AtCreate);
+        AddFloat(s, "Skin structure", &ShmHeader::skinStructureBits, -1.0, 4.0, 0.05,
+                 "-1 follows local structure (the model's default). It is not a strength of zero.", AtCreate);
+        AddBool(s, "Auto skin mask", &ShmHeader::autoMask, "The model's automatic skin mask.", AtCreate);
+        AddFloat(s, "Sharpness", &ShmHeader::sharpnessBits, 0.0, 1.0, 0.05,
+                 "The one strength the model reads every frame, so it takes effect at once.");
+    }
+    {
+        Section s = AddSection(page, "Frame generation", "blue",
+                               "NVIDIA's frame generation model makes a frame between every two, and the layer shows "
+                               "it half a frame before the real one: 60 fps becomes 120.");
+        AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x"},
+                  "2x: one generated frame per real frame. Needs a display of twice the frame rate.\n"
+                  "Works on the in-sync path (\"Run the model alongside the frame\" off) and 8-bit SDR frames.\n"
+                  "Switching it on while a game runs works, but the game gets its spare swapchain image only when "
+                  "it starts: restart the game if frames are skipped.");
+        g_fgFitRow = ActionRow(s, "What fits");
+        gtk_widget_set_tooltip_text(g_fgFitRow,
+                                    "Frames on screen = the game's fps x the mode. More than the monitor's refresh "
+                                    "rate is never seen and makes motion uneven.");
+        UpdateFrameGenFit();
+    }
+    {
+        Section s = AddSection(page, "Cost", "orange", "How much the model costs, and how its time is spent.");
+        AddBool(s, "Run the model alongside the frame", &ShmHeader::pipeline,
+                "Experimental, and the biggest lever on frame rate: the game no longer waits for the model.\n"
+                "Off (default): the game waits for the model every frame, so the model's time adds to the game's.\n"
+                "On: the game presents without waiting. The model's edit is a few frames old, so the layer measures "
+                "how far the picture moved and moves the edit to match.\n"
+                "DLSSNR_PIPELINE=0/1 overrides this from a launch option.");
+        AddInt(s, "Settle the edit (%)", &ShmHeader::settlePercent, 0, 100,
+               "Alongside only: how far toward a new answer the picture moves each frame (100 = at once).\n"
+               "Lower values ramp between answers: smoother, also weaker. 8-bit proxy only.");
+        AddInt(s, "Steady the motion estimate (%)", &ShmHeader::motionSmoothPercent, 0, 100,
+               "Alongside only: filters the measured camera motion so the moved edit does not shake.\n"
+               "0 uses it raw; 100 (default) is the full filter. Lower it if the picture lags a fast turn.");
+        AddInt(s, "Gap between answers (frames)", &ShmHeader::publishStride, 0, 64,
+               "Alongside only: sends a frame to the model every N frames, so answers arrive evenly.\n"
+               "0 (default) sends as soon as the last answer is back. Also lowers the model's cost.");
+        AddInt(s, "Passes", &ShmHeader::passes, 1, int(kMaxPasses),
+               "How many times the model runs over one frame; the cost is close to linear.\n"
+               "Each pass is shown the last one's answer. Per-pass overrides are on the Passes page.",
+               AtCreate);
+        AddPercent(s, "Model resolution (%)", &ShmHeader::workingScaleBits, 25, 200,
+                   "The fraction of the frame the model works at. The frame itself is never reduced.\n"
+                   "Below 100% also cuts what crosses shared memory, quadratically. Above 100% supersamples: "
+                   "expensive.");
+        AddChoice(s, "Down-leg filter", &ShmHeader::scalingDownscaler,
+                  {"(fsr1, unsupported)", "Bicubic", "Catmull-Rom", "Lanczos2", "Lanczos3", "Kaiser2", "Kaiser3", "Magic"},
+                  "How a supersampled answer is brought back to the frame's size. Only used above 100%.");
+    }
+    {
+        Section s = AddSection(page, "Motion", "blue", "Motion vectors for the model, estimated on the GPU.");
+        AddBool(s, "Estimate motion vectors", &ShmHeader::mvecEnabled,
+                "Lets the model reason about what moved between frames.\n"
+                "Estimated on the GPU's optical-flow engine. Off hands the model a zero field.");
+        AddChoice(s, "Motion quality", &ShmHeader::mvecQuality, {"Fast", "Balanced", "Quality"},
+                  "How much of the frame's budget the flow estimate may take.");
+        AddChoice(s, "Motion units", &ShmHeader::mvecScaleMode, {"Normalised", "Pixels", "UV 0..1"},
+                  "What the numbers in the field mean to the model. Pixels is what the estimate produces.");
+        AddChoice(s, "Motion pixel size", &ShmHeader::mvecPixelSize, {"1 px", "2 px", "4 px", "8 px"},
+                  "The optical-flow grid spacing. Unsupported grids fall back to the nearest the GPU can use.");
+    }
+    {
+        Section s = AddSection(page, "Input and precision", "yellow");
+        AddChoice(s, "HDR input", &ShmHeader::hdrMode, {"Auto", "Off", "Force float16"},
+                  "Let the model see the frame's real light instead of a tone-mapped copy.\n"
+                  "Auto turns it on for HDR swapchains. Off keeps the 8-bit proxy. Force is an A/B tool for SDR.\n"
+                  "If the model refuses float input it falls back to 8-bit on its own.");
+        AddBool(s, "16-bit SDR intermediates", &ShmHeader::sdr16Multipass,
+                "Keep the images between SDR passes at 16-bit. Off saves VRAM and bandwidth; HDR is always float16.",
+                AtCreate);
+    }
+}
+
+// ── Composition ─────────────────────────────────────────────────────────────────────────────────
+// Part of the Tuning page (Composition, Passes and Profiles share one tab).
+void BuildComposition(GtkWidget* page) {
+    {
+        Section s = AddSection(page, "Composition", "purple", "How much of the model's answer lands on the frame.");
+        A.bypassBound = AddBool(s, "Enabled", &ShmHeader::compositionBypass, "", Live, /*invert=*/true);
+        A.compositionRows.push_back(AddFloat(s, "Detail strength", &ShmHeader::transferStrengthBits, 0.0, 4.0, 0.05,
+                                             "How much of the model's edit reaches the frame. At zero the frame is "
+                                             "the game's own."));
+        A.compositionRows.push_back(AddFloat(s, "Color strength", &ShmHeader::colourStrengthBits, 0.0, 4.0, 0.05,
+                                             "How much of the model's color comes with its light. At zero the game's "
+                                             "hue is kept exactly."));
+        A.compositionRows.push_back(AddInt(s, "Color bound (%)", &ShmHeader::colourTrustPercent, 0, 800,
+                                           "How far the model may move a pixel's color away from the game's own.\n"
+                                           "A normal correction passes whole; a much larger one is capped, keeping "
+                                           "its direction.\n200 is the default. Lower it if colored fringes appear "
+                                           "along high-contrast edges."));
+        A.compositionRows.push_back(AddInt(s, "Smooth the relighting (%)", &ShmHeader::ratioSmoothPercent, 0, 100,
+                                           "Takes the relighting from the pixel's neighbourhood, so a high Highlight "
+                                           "guard does not speckle.\n0 is the old per-pixel behaviour."));
+        A.compositionRows.push_back(AddFloat(s, "Highlight guard", &ShmHeader::maxRatioBits, 1.0, 30.0, 0.5,
+                                             "How far the pass may move the light over a pixel's neighbourhood.\n"
+                                             "Detail differs from its neighbours by tens of percent, a blowout by "
+                                             "multiples; only the second is refused."));
+        A.compositionRows.push_back(AddChoice(s, "How the answer is applied", &ShmHeader::transfer,
+                                              {"Classic", "Matched residual", "Native + edit"},
+                                              "How an answer made at a different size from the frame is brought back.\n"
+                                              "Classic and Matched residual scale the frame's pixel by a luminance "
+                                              "ratio.\nNative + edit adds only the model's difference: no ratio, no "
+                                              "blowups. Use it if a high Highlight guard makes surfaces patchy."));
+    }
+    {
+        Section s = AddSection(page, "Color", "yellow", "The color the composition works in.");
+        AddChoice(s, "Frame holds", &ShmHeader::colourMode, {"Auto", "A finished picture", "Linear light"},
+                  "Whether the game presents a tone-mapped picture or open-ended light. Auto is right almost always.");
+        AddChoice(s, "White point from", &ShmHeader::whitePointSource, {"The slider below", "Measured off the frame"},
+                  "Only meaningful on a linear frame.");
+        AddFloat(s, "Paper white", &ShmHeader::whitePointBits, 0.01, 2000.0, 0.1,
+                 "What the model should treat as white, when it is not being measured.");
+        AddFloat(s, "White point scale", &ShmHeader::whitePointScaleBits, 0.01, 100.0, 0.05,
+                 "Multiplies whichever white point is in use. Higher puts highlights lower on the curve.");
+        AddFloat(s, "Trim (measured)", &ShmHeader::whitePointTrimBits, 0.01, 100.0, 0.05,
+                 "Multiplies a measured white point only.");
+    }
+}
+
+// ── Inspect ─────────────────────────────────────────────────────────────────────────────────────
+// The key rows hold "None" then kToggleKeys; the header holds a Linux KEY_ code.
+void ReloadKeyRow(GtkWidget* row, uint32_t key) {
+    if (!row) return;
+    guint idx = 0;
+    for (guint i = 0; i < G_N_ELEMENTS(kToggleKeys); ++i)
+        if (dlssnr::KeyCodeFromName(kToggleKeys[i]) == key) idx = i + 1;
+    if (adw_combo_row_get_selected(ADW_COMBO_ROW(row)) != idx) {
+        A.reloading = true;
+        adw_combo_row_set_selected(ADW_COMBO_ROW(row), idx);
+        A.reloading = false;
+    }
+}
+
+void ReloadToggleKey() {
+    if (!A.hdr) return;
+    ReloadKeyRow(A.keyRow, A.hdr->toggleKey.load());
+    ReloadKeyRow(A.compareKeyRow, A.hdr->compareKey.load());
+    ReloadKeyRow(A.osdKeyRow, A.hdr->osdKey.load());
+}
+
+void OnKeyRow(GObject* o, GParamSpec*, gpointer data) {
+    if (!A.hdr || A.reloading) return;
+    const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
+    if (s == GTK_INVALID_LIST_POSITION) return;
+    const intptr_t which = reinterpret_cast<intptr_t>(data);
+    const Field field = which == 2 ? &ShmHeader::osdKey : which == 1 ? &ShmHeader::compareKey : &ShmHeader::toggleKey;
+    (A.hdr->*field).store(s == 0 ? 0u : dlssnr::KeyCodeFromName(kToggleKeys[s - 1]));
+    A.hdr->controlSeq.fetch_add(1);
+}
+
+void OnCapture(GtkButton*, gpointer) {
+    if (!A.hdr) return;
+    const int n = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(A.captureSpin));
+    A.hdr->captureRequest.store(uint32_t(n));
+    A.hdr->controlSeq.fetch_add(1);
+    Toast(Fmt("Capturing %d frame pair(s)", n));
+}
+
+void BuildInspect(GtkWidget* stack) {
+    GtkWidget* page = AddPage(stack, "inspect", "Inspect", "system-search-symbolic");
+    {
+        Section s = AddSection(page, "In-game OSD", "purple",
+                               "A small panel in the game's top-left corner: frames per second (with generated ones), "
+                               "frame time and 1% low, GPU and CPU load, power and temperatures, VRAM, and what is on.");
+        AddBool(s, "Show the OSD", &ShmHeader::osdShown,
+                "The OSD key below does the same in game.\n"
+                "Drawn on every frame, generated ones included. Not on HDR swapchains.");
+        std::vector<const char*> keys{"None"};
+        for (const char* k : kToggleKeys) keys.push_back(k);
+        A.osdKeyRow = Append(s, Titled(ComboRow(keys), "OSD key",
+                                       "Shows and hides the OSD in game. F10 unless you pick another.\n"
+                                       "Same rules as the toggle key (Inspect -> In-game key). Use a different key "
+                                       "for each."));
+        ReloadKeyRow(A.osdKeyRow, A.hdr ? A.hdr->osdKey.load() : 0u);
+        g_signal_connect(A.osdKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(2));
+    }
+    {
+        Section s = AddSection(page, "Inspect", "blue", "Tools for looking at what the model does.");
+        AddBool(s, "Apply the model's edit", &ShmHeader::applyModel,
+                "Off keeps the pass running but shows the clean frame: same cost, only the picture differs.");
+        AddBool(s, "Hold frame", &ShmHeader::holdFrame,
+                "Freeze the frame the pass works on, so a setting change re-runs the model on the same picture.\n"
+                "The only clean way to compare two settings.");
+        AddChoice(s, "Proxy", &ShmHeader::reversibleMode,
+                  {"Soft knee", "Neutwo", "Neutwo, replace", "Hybrid", "Hybrid, replace"},
+                  "Which picture the model is shown, and whether its answer is composed or substituted.\n"
+                  "Soft knee is the default; the replace modes are known to flash on bright lights.");
+        AddChoice(s, "Debug view", &ShmHeader::debugView,
+                  {"Off", "The picture the model saw", "Its raw answer", "What it changed", "Where the color bound engages",
+                   "The color before the bound"},
+                  "Shows an intermediate picture instead of the result.\n"
+                  "\"What it changed\" is amplified and centred on grey. \"Where the color bound engages\" is green "
+                  "where the model's color passes whole and red where it is held back.");
+        AddFloat(s, "Debug scale", &ShmHeader::debugScaleBits, 0.01, 100.0, 0.1,
+                 "What the debug views are multiplied by on their way out.");
+    }
+    {
+        Section s = AddSection(page, "Compare", "green", "The pass against itself, in game.");
+        AddChoice(s, "Compare", &ShmHeader::compareMode, {"Off", "Side by side", "Wipe"},
+                  "The wipe cuts one frame and resamples nothing, so it is the one to play with.");
+        AddFloat(s, "Split", &ShmHeader::compareSplitBits, 0.0, 1.0, 0.01, "Where the line between the two sides sits.");
+        AddFloat(s, "Zoom", &ShmHeader::compareZoomBits, 1.0, 2.0, 0.05,
+                 "Side by side only: 1 fits the whole frame, 2 fills the half and crops.");
+        AddBool(s, "Swap sides", &ShmHeader::compareSwap, "Which side the edited frame sits on.");
+    }
+    {
+        Section s = AddSection(page, "In-game key", "orange");
+        std::vector<const char*> keys{"None"};
+        for (const char* k : kToggleKeys) keys.push_back(k);
+        A.keyRow = Append(s, Titled(ComboRow(keys), "Toggle key",
+                                    "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
+                                    "Works on an X11 or XWayland session, and anywhere you are in the 'input' group. "
+                                    "Not for games presenting through winewayland."));
+        A.compareKeyRow = Append(s, Titled(ComboRow(keys), "Compare key",
+                                           "Switches the compare view: off, or back to the last compare mode used "
+                                           "(wipe until one has been), with a COMPARE label.\n"
+                                           "Same rules as the toggle key. Use a different key for each."));
+        ReloadToggleKey();
+        g_signal_connect(A.keyRow, "notify::selected", G_CALLBACK(OnKeyRow), nullptr);
+        g_signal_connect(A.compareKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(1));
+        GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
+                                   "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
+        GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());
+        gtk_label_set_selectable(GTK_LABEL(code), TRUE);
+        gtk_label_set_wrap(GTK_LABEL(code), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(code), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(code), 40);
+        gtk_widget_add_css_class(code, "info-value");
+        adw_action_row_add_suffix(ADW_ACTION_ROW(cmd), code);
+    }
+    {
+        Section s = AddSection(page, "Capture", "gray");
+        GtkWidget* row = ActionRow(s, "Capture frames",
+                                   "Writes that many matched before/after pairs to the state directory.");
+        A.captureSpin = gtk_spin_button_new_with_range(1, 64, 1);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(A.captureSpin), 8);
+        gtk_widget_set_valign(A.captureSpin, GTK_ALIGN_CENTER);
+        GtkWidget* btn = Button("Capture");
+        g_signal_connect(btn, "clicked", G_CALLBACK(OnCapture), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), A.captureSpin);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), btn);
+    }
+}
+
+// ── Passes ──────────────────────────────────────────────────────────────────────────────────────
+void WritePass(uint32_t pass) {
+    if (!A.hdr || A.reloading || pass >= kMaxPasses) return;
+    PassControl& pc = A.hdr->pass[pass];
+    uint32_t mask = 0;
+    for (const PassRow& r : A.passRows) {
+        const bool on = gtk_check_button_get_active(GTK_CHECK_BUTTON(r.on));
+        gtk_widget_set_sensitive(r.value, on);
+        if (!on) continue;
+        mask |= r.bit;
+        uint32_t v = 0;
+        switch (r.kind) {
+            case PassRow::Float: v = FloatToBits(float(gtk_spin_button_get_value(GTK_SPIN_BUTTON(r.value)))); break;
+            case PassRow::Int: v = uint32_t(std::max(0, gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r.value)))); break;
+            case PassRow::Choice: v = gtk_drop_down_get_selected(GTK_DROP_DOWN(r.value)); break;
+            case PassRow::Bool: v = gtk_switch_get_active(GTK_SWITCH(r.value)) ? 1u : 0u; break;
+        }
+        (pc.*r.field).store(v);
+    }
+    pc.overrideMask.store(mask);
+    A.hdr->controlSeq.fetch_add(1);
+    A.hdr->tuningSeq.fetch_add(1);  // read when the pass's feature is built
+}
+
+void LoadPass(uint32_t pass) {
+    if (!A.hdr || pass >= kMaxPasses || A.passRows.empty()) return;
+    const PassControl& pc = A.hdr->pass[pass];
+    const uint32_t mask = pc.overrideMask.load();
+    A.reloading = true;
+    for (PassRow& r : A.passRows) {
+        const bool on = (mask & r.bit) != 0;
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(r.on), on);
+        gtk_widget_set_sensitive(r.value, on);
+        const uint32_t raw = (pc.*r.field).load();
+        switch (r.kind) {
+            case PassRow::Float: gtk_spin_button_set_value(GTK_SPIN_BUTTON(r.value), double(BitsToFloat(raw))); break;
+            case PassRow::Int: gtk_spin_button_set_value(GTK_SPIN_BUTTON(r.value), double(raw)); break;
+            case PassRow::Choice: gtk_drop_down_set_selected(GTK_DROP_DOWN(r.value), raw < 3 ? raw : 0); break;
+            case PassRow::Bool: gtk_switch_set_active(GTK_SWITCH(r.value), raw != 0); break;
+        }
+    }
+    A.reloading = false;
+}
+
+void OnPassValue() { WritePass(A.curPass); }
+void OnPassToggled(GtkCheckButton*, gpointer) { OnPassValue(); }
+void OnPassSpin(GtkSpinButton*, gpointer) { OnPassValue(); }
+void OnPassNotify(GObject*, GParamSpec*, gpointer) { OnPassValue(); }
+
+void OnPassSelected(GObject* o, GParamSpec*, gpointer) {
+    const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
+    if (s == GTK_INVALID_LIST_POSITION) return;
+    A.curPass = s;
+    LoadPass(A.curPass);
+}
+
+// Part of the Tuning page (Composition, Passes and Profiles share one tab).
+void BuildPasses(GtkWidget* page) {
+    {
+        Section s = AddSection(page, "Pass", "blue",
+                               "A pass follows the Rendering page for anything it does not tick. These are read when "
+                               "the pass's model feature is built, so a change takes a moment to show.");
+        std::vector<std::string> names;
+        for (uint32_t i = 0; i < ShmPassCeiling(A.hdr); ++i) names.push_back(Fmt("Pass %u", i + 1));
+        std::vector<const char*> ptrs;
+        for (const std::string& n : names) ptrs.push_back(n.c_str());
+        GtkWidget* sel = Append(s, Titled(ComboRow(ptrs), "Settings for", "Which pass the overrides below belong to."));
+        g_signal_connect(sel, "notify::selected", G_CALLBACK(OnPassSelected), nullptr);
+    }
+    Section s = AddSection(page, "Overrides", "purple", "Tick a setting to override it for this pass.");
+    const auto add = [&](const char* title, PassRow::Kind kind, uint32_t bit, PassField field, GtkWidget* value) {
+        GtkWidget* row = ActionRow(s, title);
+        GtkWidget* on = gtk_check_button_new();
+        gtk_widget_set_valign(on, GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(on, "Override this setting for this pass");
+        gtk_widget_set_valign(value, GTK_ALIGN_CENTER);
+        adw_action_row_add_prefix(ADW_ACTION_ROW(row), on);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), value);
+        A.passRows.push_back(PassRow{kind, bit, field, on, value});
+        g_signal_connect(on, "toggled", G_CALLBACK(OnPassToggled), nullptr);
+        if (kind == PassRow::Float || kind == PassRow::Int)
+            g_signal_connect(value, "value-changed", G_CALLBACK(OnPassSpin), nullptr);
+        else if (kind == PassRow::Choice)
+            g_signal_connect(value, "notify::selected", G_CALLBACK(OnPassNotify), nullptr);
+        else
+            g_signal_connect(value, "notify::active", G_CALLBACK(OnPassNotify), nullptr);
+    };
+    const auto spin = [](double lo, double hi, double step, guint digits) {
+        GtkWidget* w = gtk_spin_button_new_with_range(lo, hi, step);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(w), digits);
+        return w;
+    };
+    const char* const styles[] = {"Default", "Natural", "Cinematic", nullptr};
+    add("Intensity", PassRow::Float, kOverrideIntensity, &PassControl::intensityBits, spin(0, 4, 0.05, 2));
+    add("Local structure", PassRow::Float, kOverrideLocalStructure, &PassControl::localStructureBits, spin(0, 4, 0.05, 2));
+    add("Local tone", PassRow::Float, kOverrideLocalTone, &PassControl::localToneBits, spin(0, 4, 0.05, 2));
+    add("Skin structure", PassRow::Float, kOverrideSkinStructure, &PassControl::skinStructureBits, spin(-1, 4, 0.05, 2));
+    add("Sharpness", PassRow::Float, kOverrideSharpness, &PassControl::sharpnessBits, spin(0, 1, 0.05, 2));
+    add("Style", PassRow::Choice, kOverrideStyle, &PassControl::style, gtk_drop_down_new_from_strings(styles));
+    add("Preset", PassRow::Int, kOverridePreset, &PassControl::preset, spin(0, 15, 1, 0));
+    add("Auto skin mask", PassRow::Bool, kOverrideAutoMask, &PassControl::autoMask, gtk_switch_new());
+    LoadPass(0);
+}
+
+// ── Profiles ────────────────────────────────────────────────────────────────────────────────────
+std::string ProfileName(const std::string& path) {
+    gchar* base = g_path_get_basename(path.c_str());
+    std::string name = base;
+    g_free(base);
+    if (EndsWithNoCase(name, ".ini")) name.resize(name.size() - 4);
+    return name;
+}
+
+void UpdateProfileState() {
+    if (!A.profileState) return;
+    const bool onProfile = !A.lastProfilePath.empty();
+    const std::string& baseline = onProfile ? A.profileBlob : A.defaultsBlob;
+    const bool changed = A.hdr && !baseline.empty() && SettingsBlob() != baseline;
+    std::string m = onProfile ? "Current profile: <b>" + Escape(ProfileName(A.lastProfilePath)) + "</b>"
+                              : std::string("Current profile: <b>defaults</b>");
+    if (changed) m += "   <span foreground=\"#ffa348\">changed since it was loaded</span>";
+    gtk_label_set_markup(GTK_LABEL(A.profileState), m.c_str());
+}
+
+void AfterSettingsReplaced() {
+    ReloadAll();
+    LoadPass(A.curPass);
+    ReloadToggleKey();
+    UpdateCompositionVisibility();
+    A.lastSettingsBlob = SettingsBlob();
+}
+
+void ApplyDefaults() {
+    if (!A.hdr) return;
+    ShmResetSettings(A.hdr);  // settings only; the transport's sequence numbers and status stay
+    AfterSettingsReplaced();
+    A.profileBlob.clear();
+    A.defaultsBlob = A.lastSettingsBlob;
+    A.lastProfilePath.clear();
+    UpdateProfileState();
+    SaveConfig();
+    Toast("Default settings loaded");
+}
+
+void RefreshProfileList();
+
+void LoadProfile(const std::string& path) {
+    if (!A.hdr) {
+        Alert("Shared memory is not attached yet.");
+        return;
+    }
+    bool ok = false;
+    const auto entries = ReadIni(path, &ok);
+    if (!ok) {
+        Alert("Could not read the profile", path);
+        return;
+    }
+    for (const auto& kv : entries) {
+        bool found = false;
+        for (const SettingEntry& e : kSettings) {
+            if (kv.first != e.key) continue;
+            (A.hdr->*e.field).store(SettingRaw(e, kv.second));
+            found = true;
+            break;
+        }
+        if (!found) ApplyPassSetting(A.hdr, kv.first, kv.second);
+    }
+    A.hdr->controlSeq.fetch_add(1);
+    A.hdr->tuningSeq.fetch_add(1);
+    AfterSettingsReplaced();
+    A.lastProfilePath = path;
+    A.profileBlob = A.lastSettingsBlob;
+    gtk_editable_set_text(GTK_EDITABLE(A.profileEntry), ProfileName(path).c_str());
+    UpdateProfileState();
+    SaveConfig();
+    RefreshProfileList();
+    Toast("Loaded profile " + ProfileName(path));
+}
+
+void SaveProfile() {
+    if (!A.hdr) {
+        Alert("Shared memory is not attached yet.");
+        return;
+    }
+    std::string name = Trim(gtk_editable_get_text(GTK_EDITABLE(A.profileEntry)));
+    if (EndsWithNoCase(name, ".ini")) name.resize(name.size() - 4);
+    if (name.empty()) {
+        Alert("Type a name for the profile first.");
+        return;
+    }
+    if (name.find('/') != std::string::npos) {
+        Alert("A profile name cannot contain '/'.");
+        return;
+    }
+    const std::string path = ProfilesDir() + "/" + name + ".ini";
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) {
+        Alert("Could not write the profile", path);
+        return;
+    }
+    out << "# DLSS5-NR-VKLayer Enhanced settings\n# Generated by dlssnr_gui_gtk\n\n";
+    WriteSettings(out);
+    out.close();
+    A.lastProfilePath = path;
+    A.profileBlob = SettingsBlob();
+    RefreshProfileList();
+    UpdateProfileState();
+    SaveConfig();
+    Toast("Saved profile " + name);
+}
+
+std::string PathOf(GtkWidget* w) { return static_cast<const char*>(g_object_get_data(G_OBJECT(w), "path")); }
+
+void OnProfileLoad(GtkButton* b, gpointer) { LoadProfile(PathOf(GTK_WIDGET(b))); }
+
+void OnProfileDelete(GtkButton* b, gpointer) {
+    const std::string p = PathOf(GTK_WIDGET(b));
+    Confirm("Delete profile \"" + ProfileName(p) + "\"?", "The file is removed from " + Dirname(p) + ".", "Delete",
+            [p] {
+                if (g_remove(p.c_str()) != 0) {
+                    Alert("Could not delete the profile", p);
+                    return;
+                }
+                if (A.lastProfilePath == p) {
+                    A.lastProfilePath.clear();
+                    A.profileBlob.clear();
+                    A.defaultsBlob = SettingsBlob();
+                    SaveConfig();
+                }
+                RefreshProfileList();
+                UpdateProfileState();
+                Toast("Deleted profile " + ProfileName(p));
+            });
+}
+
+void RefreshProfileList() {
+    GtkWidget* child = nullptr;
+    while ((child = gtk_widget_get_first_child(A.profileList)) != nullptr)
+        gtk_list_box_remove(GTK_LIST_BOX(A.profileList), child);
+
+    std::vector<std::string> files;
+    const std::string dir = ProfilesDir();
+    if (GDir* d = g_dir_open(dir.c_str(), 0, nullptr)) {
+        while (const gchar* n = g_dir_read_name(d))
+            if (EndsWithNoCase(n, ".ini")) files.push_back(dir + "/" + n);
+        g_dir_close(d);
+    }
+    std::sort(files.begin(), files.end());
+
+    Section s{A.profileList, "purple", nullptr};
+    if (files.empty()) {
+        ActionRow(s, "No saved profiles yet", "Type a name below and press Save.");
+        return;
+    }
+    for (const std::string& path : files) {
+        const bool current = path == A.lastProfilePath;
+        GtkWidget* row = ActionRow(s, ProfileName(path).c_str(), current ? "Loaded" : nullptr);
+        GtkWidget* load = Button("Load");
+        GtkWidget* del = gtk_button_new_from_icon_name("user-trash-symbolic");
+        gtk_widget_set_valign(del, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(del, "flat");
+        gtk_widget_add_css_class(del, "error");
+        gtk_widget_set_tooltip_text(del, "Delete this profile");
+        g_object_set_data_full(G_OBJECT(load), "path", g_strdup(path.c_str()), g_free);
+        g_object_set_data_full(G_OBJECT(del), "path", g_strdup(path.c_str()), g_free);
+        g_signal_connect(load, "clicked", G_CALLBACK(OnProfileLoad), nullptr);
+        g_signal_connect(del, "clicked", G_CALLBACK(OnProfileDelete), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), load);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), del);
+    }
+}
+
+void OnSaveProfile(GtkWidget*, gpointer) { SaveProfile(); }
+
+void OnLoadDefaults(GtkButton*, gpointer) {
+    Confirm("Load the default settings?", "Every setting goes back to its default. The helper rebuilds the model.",
+            "Load defaults", [] { ApplyDefaults(); });
+}
+
+// Part of the Tuning page (Composition, Passes and Profiles share one tab).
+void BuildProfiles(GtkWidget* page) {
+    A.profileState = gtk_label_new(nullptr);
+    gtk_label_set_xalign(GTK_LABEL(A.profileState), 0.0f);
+    gtk_widget_set_margin_start(A.profileState, 4);
+    gtk_box_append(GTK_BOX(page), A.profileState);
+
+    Section list = AddSection(page, "Saved profiles", "purple",
+                              "Profiles live in ~/.config/dlssnr/profiles and are shared with the Qt window.");
+    A.profileList = list.list;
+
+    Section save = AddSection(page, "Save the current settings", "green");
+    A.profileEntry = adw_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(A.profileEntry), "Profile name");
+    GtkWidget* saveBtn = Button("Save", "suggested-action");
+    gtk_widget_set_tooltip_text(saveBtn, "Save every setting under this name. A profile with the same name is replaced.");
+    adw_entry_row_add_suffix(ADW_ENTRY_ROW(A.profileEntry), saveBtn);
+    g_signal_connect(saveBtn, "clicked", G_CALLBACK(OnSaveProfile), nullptr);
+    g_signal_connect(A.profileEntry, "entry-activated", G_CALLBACK(OnSaveProfile), nullptr);
+    Append(save, A.profileEntry);
+    if (!A.lastProfilePath.empty())
+        gtk_editable_set_text(GTK_EDITABLE(A.profileEntry), ProfileName(A.lastProfilePath).c_str());
+
+    Section defs = AddSection(page, "Defaults", "gray");
+    GtkWidget* row = ActionRow(defs, "Default settings", "Every setting back to how a fresh install starts.");
+    GtkWidget* reset = Button("Load defaults…");
+    g_signal_connect(reset, "clicked", G_CALLBACK(OnLoadDefaults), nullptr);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), reset);
+
+    // The baseline the "changed" note compares against.
+    if (!A.lastProfilePath.empty() && Exists(A.lastProfilePath)) A.profileBlob = SettingsBlob();
+    else {
+        A.lastProfilePath.clear();
+        A.defaultsBlob = SettingsBlob();
+    }
+    RefreshProfileList();
+    UpdateProfileState();
+}
+
+// ── system tray, startup ────────────────────────────────────────────────────────────────────────
+// The tray icon is a StatusNotifierItem with a com.canonical.dbusmenu menu, spoken over D-Bus with GIO
+// alone -- ENV_MOD's approach, so it needs no extra library and works on KDE Plasma and any desktop with an
+// SNI host. `available` is true only when a host really took the icon.
+void StartHelper();
+void StopHelper();
+bool RunHelperCli(const char* verb);
+
+constexpr const char* kAppId = "io.github.dlss5vklayer.gui";
+constexpr const char* kWatcher = "org.kde.StatusNotifierWatcher";
+constexpr const char* kWatcherPath = "/StatusNotifierWatcher";
+constexpr const char* kItemPath = "/StatusNotifierItem";
+constexpr const char* kMenuPath = "/StatusNotifierItem/Menu";
+constexpr const char* kSniIface = "org.kde.StatusNotifierItem";
+constexpr const char* kMenuIface = "com.canonical.dbusmenu";
+
+const char* const kSniXml = R"xml(<node><interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="WindowId" type="u" access="read"/>
+  <property name="IconThemePath" type="s" access="read"/>
+  <property name="IconName" type="s" access="read"/>
+  <property name="IconPixmap" type="a(iiay)" access="read"/>
+  <property name="OverlayIconName" type="s" access="read"/>
+  <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+  <property name="AttentionIconName" type="s" access="read"/>
+  <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+  <property name="AttentionMovieName" type="s" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <method name="ContextMenu"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="Activate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="SecondaryActivate"><arg type="i" name="x" direction="in"/><arg type="i" name="y" direction="in"/></method>
+  <method name="Scroll"><arg type="i" name="delta" direction="in"/><arg type="s" name="orientation" direction="in"/></method>
+  <signal name="NewTitle"/><signal name="NewIcon"/><signal name="NewToolTip"/>
+  <signal name="NewStatus"><arg type="s" name="status"/></signal>
+</interface></node>)xml";
+
+const char* const kMenuXml = R"xml(<node><interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <property name="TextDirection" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout">
+    <arg type="i" name="parentId" direction="in"/><arg type="i" name="recursionDepth" direction="in"/>
+    <arg type="as" name="propertyNames" direction="in"/>
+    <arg type="u" name="revision" direction="out"/><arg type="(ia{sv}av)" name="layout" direction="out"/>
+  </method>
+  <method name="GetGroupProperties">
+    <arg type="ai" name="ids" direction="in"/><arg type="as" name="propertyNames" direction="in"/>
+    <arg type="a(ia{sv})" name="properties" direction="out"/>
+  </method>
+  <method name="GetProperty">
+    <arg type="i" name="id" direction="in"/><arg type="s" name="name" direction="in"/>
+    <arg type="v" name="value" direction="out"/>
+  </method>
+  <method name="Event">
+    <arg type="i" name="id" direction="in"/><arg type="s" name="eventId" direction="in"/>
+    <arg type="v" name="data" direction="in"/><arg type="u" name="timestamp" direction="in"/>
+  </method>
+  <method name="EventGroup">
+    <arg type="a(isvu)" name="events" direction="in"/><arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <method name="AboutToShow">
+    <arg type="i" name="id" direction="in"/><arg type="b" name="needUpdate" direction="out"/>
+  </method>
+  <method name="AboutToShowGroup">
+    <arg type="ai" name="ids" direction="in"/>
+    <arg type="ai" name="updatesNeeded" direction="out"/><arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <signal name="ItemsPropertiesUpdated">
+    <arg type="a(ia{sv})" name="updatedProps"/><arg type="a(ias)" name="removedProps"/>
+  </signal>
+  <signal name="LayoutUpdated"><arg type="u" name="revision"/><arg type="i" name="parent"/></signal>
+  <signal name="ItemActivationRequested"><arg type="i" name="id"/><arg type="u" name="timestamp"/></signal>
+</interface></node>)xml";
+
+struct Tray {
+    GDBusConnection* conn = nullptr;
+    GDBusNodeInfo* itemInfo = nullptr;
+    GDBusNodeInfo* menuInfo = nullptr;
+    guint regItem = 0, regMenu = 0, ownerId = 0, watchId = 0, subId = 0;
+    bool acquired = false, watcherUp = false, available = false;
+    std::string busName;
+    uint32_t revision = 1;
+    // What the icon and menu currently say; a change emits the matching signal.
+    bool shownRunning = false, shownNr = false;
+    std::string tip;
+};
+Tray T;
+
+bool g_startHidden = false;  // --minimized
+bool g_held = false;         // the application is held while the window is hidden
+bool g_quitting = false;
+
+// ── the app icon ──
+// Written into ~/.local/share/icons so the tray, the window and the menu entry all find it by name. Two
+// states: green while the helper runs, grey when it does not.
+std::string IconRoot() { return Env("XDG_DATA_HOME", Home() + "/.local/share") + "/icons"; }
+
+// Generated from packaging/icons/ (tools: the art script); the same files local_install.sh installs.
+std::string IconSvg(bool on) {
+    static const char* const kOn = R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2721"/><stop offset="1" stop-color="#060907"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.52" cy="0.5" r="0.58">
+      <stop offset="0" stop-color="#76b900" stop-opacity="0.42"/><stop offset="1" stop-color="#76b900" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d6ff6b"/><stop offset="0.5" stop-color="#76b900"/><stop offset="1" stop-color="#3d7500"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#cfd4d1"/><stop offset="1" stop-color="#7d837f"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="0.42" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow)"/>
+    <g fill="none" stroke="#76b900" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 30 120 H 66"/>
+      <path d="M 30 174 H 48 L 62 188"/>
+      <path d="M 40 70 L 60 70 L 72 58"/>
+      <path d="M 226 98 H 206 L 194 86"/>
+      <path d="M 226 204 H 204 L 190 218"/>
+      <path d="M 208 44 L 194 58"/>
+    </g>
+    <g fill="#a6e22e">
+      <circle cx="30" cy="120" r="7"/><circle cx="30" cy="174" r="7"/><circle cx="40" cy="70" r="6"/>
+      <circle cx="226" cy="98" r="7"/><circle cx="226" cy="204" r="7"/><circle cx="208" cy="44" r="6"/>
+    </g>
+    <g fill="#060907" stroke="#a6e22e" stroke-width="3">
+      <circle cx="66" cy="120" r="4.5"/><circle cx="62" cy="188" r="4.5"/><circle cx="72" cy="58" r="4"/>
+      <circle cx="194" cy="86" r="4.5"/><circle cx="190" cy="218" r="4.5"/><circle cx="194" cy="58" r="4"/>
+    </g>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="#000000" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="url(#fill)" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="none" stroke="#0b0f0c" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#shine)"/>
+  </g>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+</svg>
+)svg";
+    static const char* const kOff = R"svg(<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2721"/><stop offset="1" stop-color="#060907"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.52" cy="0.5" r="0.58">
+      <stop offset="0" stop-color="#9a9996" stop-opacity="0.18"/><stop offset="1" stop-color="#9a9996" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f0f0ee"/><stop offset="0.5" stop-color="#a5a5a2"/><stop offset="1" stop-color="#5e5e5b"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#cfd4d1"/><stop offset="1" stop-color="#7d837f"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="0.42" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow)"/>
+    <g fill="none" stroke="#9a9996" stroke-opacity="0.40" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 30 120 H 66"/>
+      <path d="M 30 174 H 48 L 62 188"/>
+      <path d="M 40 70 L 60 70 L 72 58"/>
+      <path d="M 226 98 H 206 L 194 86"/>
+      <path d="M 226 204 H 204 L 190 218"/>
+      <path d="M 208 44 L 194 58"/>
+    </g>
+    <g fill="#c0bfbc">
+      <circle cx="30" cy="120" r="7"/><circle cx="30" cy="174" r="7"/><circle cx="40" cy="70" r="6"/>
+      <circle cx="226" cy="98" r="7"/><circle cx="226" cy="204" r="7"/><circle cx="208" cy="44" r="6"/>
+    </g>
+    <g fill="#060907" stroke="#c0bfbc" stroke-width="3">
+      <circle cx="66" cy="120" r="4.5"/><circle cx="62" cy="188" r="4.5"/><circle cx="72" cy="58" r="4"/>
+      <circle cx="194" cy="86" r="4.5"/><circle cx="190" cy="218" r="4.5"/><circle cx="194" cy="58" r="4"/>
+    </g>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="#000000" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="url(#fill)" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="none" stroke="#0b0f0c" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#shine)"/>
+  </g>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+</svg>
+)svg";
+    return on ? kOn : kOff;
+}
+
+void EnsureIcons() {
+    const std::string dir = IconRoot() + "/hicolor/scalable/apps";
+    MakeDirs(dir);
+    const struct { const char* suffix; bool on; } icons[] = {{"", true}, {"-off", false}};
+    for (const auto& ic : icons) {
+        const std::string path = dir + "/" + kAppId + ic.suffix + ".svg";
+        const std::string want = IconSvg(ic.on);
+        std::ifstream in(path);
+        const std::string have((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (have == want) continue;
+        std::ofstream out(path, std::ios::trunc);
+        out << want;
+    }
+}
+
+// ── autostart ──
+std::string AutostartPath() {
+    return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/autostart/" + kAppId + ".desktop";
+}
+
+bool AutostartEnabled() { return Exists(AutostartPath()); }
+
+// One argument quoted for a Desktop Entry Exec= line.
+std::string DesktopQuote(const std::string& arg) {
+    std::string out = "\"";
+    for (char ch : arg) {
+        if (ch == '\\') out += "\\\\\\\\";
+        else if (ch == '"' || ch == '`' || ch == '$') out += std::string("\\\\") + ch;
+        else if (ch == '%') out += "%%";
+        else out += ch;
+    }
+    return out + "\"";
+}
+
+std::string SelfExe() {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return "dlssnr-gui-gtk";
+    buf[n] = '\0';
+    return buf;
+}
+
+bool SetAutostart(bool on) {
+    const std::string path = AutostartPath();
+    if (!on) {
+        g_remove(path.c_str());
+        return true;
+    }
+    MakeDirs(Dirname(path));
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return false;
+        out << "[Desktop Entry]\nType=Application\nVersion=1.5\nName=DLSS5-NR-VKLayer Enhanced\n"
+               "Comment=Start DLSS5-NR-VKLayer Enhanced minimized in the system tray\n"
+            << "Exec=" << DesktopQuote(SelfExe()) << " --minimized\n"
+            << "Icon=" << kAppId << "\nTerminal=false\nStartupNotify=false\n"
+               "X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=5\nX-KDE-autostart-after=panel\n";
+    }
+    return g_rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+// ── showing and hiding the window ──
+bool WindowShown() { return A.win && gtk_widget_get_visible(A.win); }
+
+void HideToTray() {
+    if (!A.win) return;
+    if (!g_held) {
+        g_application_hold(G_APPLICATION(A.app));  // a hidden window alone would let the app exit
+        g_held = true;
+    }
+    SaveGtkIni();
+    gtk_widget_set_visible(A.win, FALSE);
+}
+
+void ShowFromTray() {
+    if (!A.win) return;
+    gtk_widget_set_visible(A.win, TRUE);
+    gtk_window_present(GTK_WINDOW(A.win));
+    if (g_held) {
+        g_application_release(G_APPLICATION(A.app));
+        g_held = false;
+    }
+}
+
+void ToggleFromTray() {
+    if (WindowShown() && gtk_window_is_active(GTK_WINDOW(A.win)) && T.available) HideToTray();
+    else ShowFromTray();
+}
+
+// Quit for real: what closing the window did before the tray existed (the helper stops with it).
+void QuitApp() {
+    g_quitting = true;
+    if (A.hdr) A.hdr->quit.store(1);
+    SaveConfig();
+    SaveGtkIni();
+    RunHelperCli("stop");
+    if (g_held) {
+        g_application_release(G_APPLICATION(A.app));
+        g_held = false;
+    }
+    A.win = nullptr;
+    g_application_quit(G_APPLICATION(A.app));
+}
+
+// ── the menu ──
+struct MenuEntry {
+    int id;
+    std::string label;  // empty: a separator
+    bool enabled;
+};
+
+std::vector<MenuEntry> MenuEntries() {
+    const bool nr = A.hdr && A.hdr->enabled.load() != 0;
+    return {
+        {1, "Open DLSS5-NR-VKLayer Enhanced", true},
+        {2, A.helperRunning ? "Stop helper" : "Start helper", true},
+        {3, nr ? "Turn neural rendering off" : "Turn neural rendering on", A.hdr != nullptr},
+        {4, "", true},
+        {5, "Quit", true},
+    };
+}
+
+GVariant* MenuProps(const MenuEntry& e) {
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
+    if (e.label.empty()) {
+        g_variant_builder_add(&b, "{sv}", "type", g_variant_new_string("separator"));
+    } else {
+        g_variant_builder_add(&b, "{sv}", "label", g_variant_new_string(e.label.c_str()));
+        g_variant_builder_add(&b, "{sv}", "enabled", g_variant_new_boolean(e.enabled));
+        g_variant_builder_add(&b, "{sv}", "visible", g_variant_new_boolean(TRUE));
+    }
+    return g_variant_builder_end(&b);
+}
+
+gboolean RunMenuItem(gpointer data) {
+    switch (GPOINTER_TO_INT(data)) {
+        case 1: ShowFromTray(); break;
+        case 2:
+            if (A.helperRunning) StopHelper();
+            else StartHelper();
+            break;
+        case 3:
+            if (A.hdr) {
+                const bool on = A.hdr->enabled.load() != 0;
+                A.hdr->enabled.store(on ? 0u : 1u);
+                A.hdr->controlSeq.fetch_add(1);
+                ReloadAll();
+            }
+            break;
+        case 5: QuitApp(); break;
+        default: break;
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void MenuClick(int id) { g_idle_add(RunMenuItem, GINT_TO_POINTER(id)); }
+
+void MenuMethod(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant* params,
+                GDBusMethodInvocation* inv, gpointer) {
+    const std::vector<MenuEntry> entries = MenuEntries();
+    if (g_strcmp0(method, "GetLayout") == 0) {
+        GVariantBuilder kids;
+        g_variant_builder_init(&kids, G_VARIANT_TYPE("av"));
+        for (const MenuEntry& e : entries) {
+            GVariant* child = g_variant_new("(i@a{sv}@av)", e.id, MenuProps(e), g_variant_new_array(G_VARIANT_TYPE_VARIANT, nullptr, 0));
+            g_variant_builder_add(&kids, "v", child);
+        }
+        GVariantBuilder rootProps;
+        g_variant_builder_init(&rootProps, G_VARIANT_TYPE_VARDICT);
+        g_variant_builder_add(&rootProps, "{sv}", "children-display", g_variant_new_string("submenu"));
+        GVariant* root = g_variant_new("(i@a{sv}@av)", 0, g_variant_builder_end(&rootProps), g_variant_builder_end(&kids));
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(u@(ia{sv}av))", T.revision, root));
+    } else if (g_strcmp0(method, "GetGroupProperties") == 0) {
+        GVariant* ids = nullptr;
+        GVariant* names = nullptr;
+        g_variant_get(params, "(@ai@as)", &ids, &names);
+        gsize n = 0;
+        const gint32* want = static_cast<const gint32*>(g_variant_get_fixed_array(ids, &n, sizeof(gint32)));
+        GVariantBuilder rows;
+        g_variant_builder_init(&rows, G_VARIANT_TYPE("a(ia{sv})"));
+        for (const MenuEntry& e : entries) {
+            bool wanted = n == 0;
+            for (gsize i = 0; i < n && !wanted; ++i) wanted = want[i] == e.id;
+            if (wanted) g_variant_builder_add(&rows, "(i@a{sv})", e.id, MenuProps(e));
+        }
+        g_variant_unref(ids);
+        g_variant_unref(names);
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(@a(ia{sv}))", g_variant_builder_end(&rows)));
+    } else if (g_strcmp0(method, "GetProperty") == 0) {
+        gint32 id = 0;
+        const gchar* name = nullptr;
+        g_variant_get(params, "(i&s)", &id, &name);
+        GVariant* value = nullptr;
+        for (const MenuEntry& e : entries) {
+            if (e.id != id) continue;
+            GVariant* props = MenuProps(e);
+            value = g_variant_lookup_value(props, name, nullptr);
+            g_variant_unref(g_variant_ref_sink(props));
+        }
+        if (!value) value = g_variant_new_string("");
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(v)", value));
+    } else if (g_strcmp0(method, "Event") == 0) {
+        gint32 id = 0;
+        const gchar* event = nullptr;
+        GVariant* data = nullptr;
+        guint32 ts = 0;
+        g_variant_get(params, "(i&svu)", &id, &event, &data, &ts);
+        if (g_strcmp0(event, "clicked") == 0) MenuClick(id);
+        if (data) g_variant_unref(data);
+        g_dbus_method_invocation_return_value(inv, nullptr);
+    } else if (g_strcmp0(method, "EventGroup") == 0) {
+        GVariantIter* it = nullptr;
+        g_variant_get(params, "(a(isvu))", &it);
+        gint32 id = 0;
+        const gchar* event = nullptr;
+        GVariant* data = nullptr;
+        guint32 ts = 0;
+        while (g_variant_iter_loop(it, "(i&svu)", &id, &event, &data, &ts))
+            if (g_strcmp0(event, "clicked") == 0) MenuClick(id);
+        g_variant_iter_free(it);
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(@ai)", g_variant_new_array(G_VARIANT_TYPE_INT32, nullptr, 0)));
+    } else if (g_strcmp0(method, "AboutToShow") == 0) {
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", FALSE));
+    } else if (g_strcmp0(method, "AboutToShowGroup") == 0) {
+        g_dbus_method_invocation_return_value(
+            inv, g_variant_new("(@ai@ai)", g_variant_new_array(G_VARIANT_TYPE_INT32, nullptr, 0),
+                               g_variant_new_array(G_VARIANT_TYPE_INT32, nullptr, 0)));
+    } else {
+        g_dbus_method_invocation_return_value(inv, nullptr);
+    }
+}
+
+GVariant* MenuGet(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* name, GError**, gpointer) {
+    if (g_strcmp0(name, "Version") == 0) return g_variant_new_uint32(3);
+    if (g_strcmp0(name, "TextDirection") == 0) return g_variant_new_string("ltr");
+    if (g_strcmp0(name, "Status") == 0) return g_variant_new_string("normal");
+    return g_variant_new_strv(nullptr, 0);  // IconThemePath
+}
+
+// ── the icon ──
+std::string TrayIconName() { return std::string(kAppId) + (A.helperRunning ? "" : "-off"); }
+
+GVariant* EmptyPixmaps() { return g_variant_new_array(G_VARIANT_TYPE("(iiay)"), nullptr, 0); }
+
+GVariant* ItemGet(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* name, GError**, gpointer) {
+    const std::string n = name;
+    if (n == "Category") return g_variant_new_string("ApplicationStatus");
+    if (n == "Id") return g_variant_new_string(kAppId);
+    if (n == "Title") return g_variant_new_string("DLSS5-NR-VKLayer Enhanced");
+    if (n == "Status") return g_variant_new_string("Active");
+    if (n == "WindowId") return g_variant_new_uint32(0);
+    if (n == "IconThemePath") return g_variant_new_string(IconRoot().c_str());
+    if (n == "IconName") return g_variant_new_string(TrayIconName().c_str());
+    if (n == "ToolTip")
+        return g_variant_new("(s@a(iiay)ss)", TrayIconName().c_str(), EmptyPixmaps(), "DLSS5-NR-VKLayer Enhanced", T.tip.c_str());
+    if (n == "ItemIsMenu") return g_variant_new_boolean(FALSE);
+    if (n == "Menu") return g_variant_new_object_path(kMenuPath);
+    if (n == "IconPixmap" || n == "OverlayIconPixmap" || n == "AttentionIconPixmap") return EmptyPixmaps();
+    return g_variant_new_string("");  // OverlayIconName, AttentionIconName, AttentionMovieName
+}
+
+gboolean ToggleIdle(gpointer) {
+    ToggleFromTray();
+    return G_SOURCE_REMOVE;
+}
+
+void ItemMethod(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant*,
+                GDBusMethodInvocation* inv, gpointer) {
+    if (g_strcmp0(method, "Activate") == 0 || g_strcmp0(method, "SecondaryActivate") == 0) g_idle_add(ToggleIdle, nullptr);
+    g_dbus_method_invocation_return_value(inv, nullptr);
+}
+
+const GDBusInterfaceVTable kItemVTable = {ItemMethod, ItemGet, nullptr, {nullptr}};
+const GDBusInterfaceVTable kMenuVTable = {MenuMethod, MenuGet, nullptr, {nullptr}};
+
+// ── talking to the tray host ──
+void UpdateTrayRow();
+
+void SetTrayAvailable(bool on) {
+    if (on == T.available) return;
+    T.available = on;
+    UpdateTrayRow();
+    // No tray any more: a hidden window would be unreachable.
+    if (!on && A.win && !WindowShown() && !g_quitting) ShowFromTray();
+}
+
+void HostChecked(GObject* src, GAsyncResult* res, gpointer) {
+    GError* err = nullptr;
+    GVariant* r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    bool ok = false;
+    if (r) {
+        GVariant* inner = nullptr;
+        g_variant_get(r, "(v)", &inner);
+        if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_BOOLEAN)) ok = g_variant_get_boolean(inner);
+        if (inner) g_variant_unref(inner);
+        g_variant_unref(r);
+    }
+    if (err) g_error_free(err);
+    SetTrayAvailable(ok);
+}
+
+void Registered(GObject* src, GAsyncResult* res, gpointer) {
+    GError* err = nullptr;
+    GVariant* r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (!r) {
+        if (err) g_error_free(err);
+        SetTrayAvailable(false);
+        return;
+    }
+    g_variant_unref(r);
+    if (!T.conn) return;
+    g_dbus_connection_call(T.conn, kWatcher, kWatcherPath, "org.freedesktop.DBus.Properties", "Get",
+                           g_variant_new("(ss)", kWatcher, "IsStatusNotifierHostRegistered"), G_VARIANT_TYPE("(v)"),
+                           G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, HostChecked, nullptr);
+}
+
+void TryRegister() {
+    if (!T.conn || !T.acquired || !T.watcherUp) return;
+    g_dbus_connection_call(T.conn, kWatcher, kWatcherPath, kWatcher, "RegisterStatusNotifierItem",
+                           g_variant_new("(s)", T.busName.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr,
+                           Registered, nullptr);
+}
+
+void NameAcquired(GDBusConnection*, const gchar*, gpointer) {
+    T.acquired = true;
+    TryRegister();
+}
+
+void WatcherAppeared(GDBusConnection*, const gchar*, const gchar*, gpointer) {
+    T.watcherUp = true;
+    TryRegister();
+}
+
+void WatcherVanished(GDBusConnection*, const gchar*, gpointer) {
+    T.watcherUp = false;
+    SetTrayAvailable(false);
+}
+
+void HostRegistered(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant*, gpointer) {
+    TryRegister();
+}
+
+void TrayStop() {
+    if (!T.conn) return;
+    if (T.regItem) g_dbus_connection_unregister_object(T.conn, T.regItem);
+    if (T.regMenu) g_dbus_connection_unregister_object(T.conn, T.regMenu);
+    if (T.subId) g_dbus_connection_signal_unsubscribe(T.conn, T.subId);
+    if (T.watchId) g_bus_unwatch_name(T.watchId);
+    if (T.ownerId) g_bus_unown_name(T.ownerId);
+    T.regItem = T.regMenu = T.subId = T.watchId = T.ownerId = 0;
+    T.acquired = T.watcherUp = false;
+    g_object_unref(T.conn);
+    T.conn = nullptr;
+    SetTrayAvailable(false);
+}
+
+void TrayStart() {
+    if (T.conn) return;
+    GError* err = nullptr;
+    T.conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (!T.conn) {
+        if (err) g_error_free(err);
+        return;
+    }
+    if (!T.itemInfo) T.itemInfo = g_dbus_node_info_new_for_xml(kSniXml, nullptr);
+    if (!T.menuInfo) T.menuInfo = g_dbus_node_info_new_for_xml(kMenuXml, nullptr);
+    if (!T.itemInfo || !T.menuInfo) {
+        g_object_unref(T.conn);
+        T.conn = nullptr;
+        return;
+    }
+    T.regItem = g_dbus_connection_register_object(T.conn, kItemPath, T.itemInfo->interfaces[0], &kItemVTable,
+                                                  nullptr, nullptr, nullptr);
+    T.regMenu = g_dbus_connection_register_object(T.conn, kMenuPath, T.menuInfo->interfaces[0], &kMenuVTable,
+                                                  nullptr, nullptr, nullptr);
+    T.busName = Fmt("org.kde.StatusNotifierItem-%d-1", int(getpid()));
+    T.shownRunning = A.helperRunning;
+    T.shownNr = A.hdr && A.hdr->enabled.load() != 0;
+    T.ownerId = g_bus_own_name_on_connection(T.conn, T.busName.c_str(), G_BUS_NAME_OWNER_FLAGS_NONE, NameAcquired,
+                                             nullptr, nullptr, nullptr);
+    T.watchId = g_bus_watch_name_on_connection(T.conn, kWatcher, G_BUS_NAME_WATCHER_FLAGS_NONE, WatcherAppeared,
+                                               WatcherVanished, nullptr, nullptr);
+    T.subId = g_dbus_connection_signal_subscribe(T.conn, kWatcher, kWatcher, "StatusNotifierHostRegistered",
+                                                 kWatcherPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, HostRegistered,
+                                                 nullptr, nullptr);
+}
+
+void SyncTray() {
+    if (A.trayOn) TrayStart();
+    else TrayStop();
+}
+
+// Called from the poll: keeps the icon, the tooltip and the menu's labels current.
+void TrayRefresh(const std::string& tip) {
+    if (!T.conn || !T.regItem) return;
+    const bool nr = A.hdr && A.hdr->enabled.load() != 0;
+    if (A.helperRunning != T.shownRunning) {
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewIcon", nullptr, nullptr);
+    }
+    if (A.helperRunning != T.shownRunning || nr != T.shownNr) {
+        T.shownRunning = A.helperRunning;
+        T.shownNr = nr;
+        ++T.revision;
+        g_dbus_connection_emit_signal(T.conn, nullptr, kMenuPath, kMenuIface, "LayoutUpdated",
+                                      g_variant_new("(ui)", T.revision, 0), nullptr);
+    }
+    if (tip != T.tip) {
+        T.tip = tip;
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewToolTip", nullptr, nullptr);
+    }
+}
+
+// Started with --minimized and no tray turned up: show the window after all, rather than run unseen.
+gboolean TrayWaitDone(gpointer) {
+    if (A.win && !WindowShown() && !T.available && !g_quitting) ShowFromTray();
+    return G_SOURCE_REMOVE;
+}
+
+// ── Settings ────────────────────────────────────────────────────────────────────────────────────
+void PopulateRunners() {
+    A.runners.clear();
+    std::vector<std::string> names;
+    for (const auto& r : dlssnr::discoverCustomRunners()) {
+        A.runners.emplace_back("proton", r.path);
+        names.push_back(dlssnr::runnerDisplayName(r));
+    }
+    if (gchar* wine = g_find_program_in_path("wine")) {
+        A.runners.emplace_back("wine", wine);
+        names.push_back("System Wine");
+        g_free(wine);
+    }
+    int selected = -1;
+    for (size_t i = 0; i < A.runners.size(); ++i)
+        if (A.runners[i].second == A.runnerPath) selected = int(i);
+    if (selected < 0 && !A.runnerPath.empty()) {
+        A.runners.emplace_back(ContainsNoCase(A.runnerPath, "proton") ? "proton" : "wine", A.runnerPath);
+        names.push_back("Custom: " + A.runnerPath);
+        selected = int(A.runners.size()) - 1;
+    }
+    GtkStringList* sl = gtk_string_list_new(nullptr);
+    for (const std::string& n : names) gtk_string_list_append(sl, n.c_str());
+    A.reloading = true;
+    adw_combo_row_set_model(ADW_COMBO_ROW(A.runnerRow), G_LIST_MODEL(sl));
+    g_object_unref(sl);
+    if (selected < 0 && !A.runners.empty()) {
+        // Nothing chosen yet: take the first one found.
+        selected = 0;
+        A.runnerType = A.runners[0].first;
+        A.runnerPath = A.runners[0].second;
+        SaveConfig();
+    }
+    if (selected >= 0) adw_combo_row_set_selected(ADW_COMBO_ROW(A.runnerRow), guint(selected));
+    gtk_editable_set_text(GTK_EDITABLE(A.runnerEntry), A.runnerPath.c_str());
+    A.reloading = false;
+}
+
+void SetRunnerPath(const std::string& path) {
+    if (path.empty()) return;
+    A.runnerPath = path;
+    A.runnerType = ContainsNoCase(path, "proton") ? "proton" : "wine";
+    SaveConfig();
+    PopulateRunners();
+    Toast("Runner set");
+}
+
+void OnRunnerSelected(GObject* o, GParamSpec*, gpointer) {
+    if (A.reloading) return;
+    const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
+    if (s == GTK_INVALID_LIST_POSITION || s >= A.runners.size()) return;
+    A.runnerType = A.runners[s].first;
+    A.runnerPath = A.runners[s].second;
+    A.reloading = true;
+    gtk_editable_set_text(GTK_EDITABLE(A.runnerEntry), A.runnerPath.c_str());
+    A.reloading = false;
+    SaveConfig();
+}
+
+void OnRunnerApply(GtkWidget*, gpointer) { SetRunnerPath(Trim(gtk_editable_get_text(GTK_EDITABLE(A.runnerEntry)))); }
+
+void OnRunnerBrowse(GtkButton*, gpointer) {
+    PickPath(false, "Select runner", Home(), [](const std::string& p) { SetRunnerPath(p); });
+}
+
+void ImportBinaries() {
+    const std::string current = EffectiveBinariesDir();
+    PickPath(true, "Select the folder holding the NVIDIA NGX DLLs", Exists(current) ? current : Home(),
+             [](const std::string& src) {
+                 const std::string dest = DefaultBinariesDir();
+                 MakeDirs(dest);
+                 // The same set the CLI copies. nvngx_dlssnr.dll is the only one the helper insists on.
+                 static const char* const patterns[] = {"nvngx_dlssnr.dll", "nvngx.dll", "nvapi64.dll", "sl.*.dll",
+                                                        "*.license.txt"};
+                 std::vector<std::string> copied, failed;
+                 if (GDir* d = g_dir_open(src.c_str(), 0, nullptr)) {
+                     while (const gchar* n = g_dir_read_name(d)) {
+                         bool match = false;
+                         for (const char* p : patterns) match = match || g_pattern_match_simple(p, n);
+                         if (!match) continue;
+                         GFile* from = g_file_new_for_path((src + "/" + n).c_str());
+                         GFile* to = g_file_new_for_path((dest + "/" + n).c_str());
+                         GError* err = nullptr;
+                         if (g_file_copy(from, to, G_FILE_COPY_OVERWRITE, nullptr, nullptr, nullptr, &err))
+                             copied.push_back(n);
+                         else
+                             failed.push_back(n);
+                         if (err) g_error_free(err);
+                         g_object_unref(from);
+                         g_object_unref(to);
+                     }
+                     g_dir_close(d);
+                 }
+                 if (copied.empty()) {
+                     Alert("No NVIDIA NGX DLLs were found",
+                           "Nothing to import in " + src + ".\nPick the folder that contains nvngx_dlssnr.dll.");
+                     return;
+                 }
+                 A.binariesPath = dest;
+                 if (A.binariesRow) adw_action_row_set_subtitle(ADW_ACTION_ROW(A.binariesRow), dest.c_str());
+                 SaveConfig();
+                 std::string detail = "Imported into " + dest + ":\n";
+                 for (const std::string& c : copied) detail += "  " + c + "\n";
+                 if (!failed.empty()) {
+                     detail += "\nCould not copy:\n";
+                     for (const std::string& c : failed) detail += "  " + c + "\n";
+                 }
+                 if (!Exists(dest + "/nvngx_dlssnr.dll"))
+                     detail += "\nnvngx_dlssnr.dll was not among them, so neural processing stays off.";
+                 else if (A.helperRunning)
+                     detail += "\nThe helper is running: restart it to load the new files.";
+                 else
+                     detail += "\nStart the helper to use them.";
+                 Alert("NGX binaries imported", detail);
+             });
+}
+
+void OpenBinariesFolder() {
+    MakeDirs(EffectiveBinariesDir());
+    OpenPath(EffectiveBinariesDir());
+}
+
+void OnImport(GtkButton*, gpointer) { ImportBinaries(); }
+void OnOpenBinaries(GtkButton*, gpointer) { OpenBinariesFolder(); }
+void OnOpenLog(GtkButton*, gpointer) { OpenPath(A.logPath); }
+
+void OnResetAll(GtkButton*, gpointer) {
+    Confirm("Reset every setting to its default?", "The helper rebuilds its features from the defaults.", "Reset",
+            [] { ApplyDefaults(); });
+}
+
+void OnOpacity(GtkRange* r, gpointer) {
+    const double v = gtk_range_get_value(r);
+    A.opacity = v / 100.0;
+    gtk_label_set_text(GTK_LABEL(A.opacityLabel), Fmt("%.0f%%", v).c_str());
+    ApplyOpacity(A.opacity);
+    SaveGtkIni();
+}
+
+void OnSolid(GtkButton*, gpointer) { gtk_range_set_value(GTK_RANGE(A.opacityScale), 100); }
+
+void OnScheme(GObject* o, GParamSpec*, gpointer) {
+    const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
+    if (s > 2) return;
+    A.colorScheme = int(s);
+    ApplyColorScheme();
+    SaveGtkIni();
+}
+
+void UpdateTrayRow() {
+    if (!A.trayStatusRow) return;
+    const char* text = !A.trayOn ? "The tray icon is off."
+                       : T.available ? "Connected: the icon is in your system tray."
+                                     : "No system tray found yet. Until one is available, closing the window quits.";
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(A.trayStatusRow), text);
+    if (A.closeToTrayRow) gtk_widget_set_sensitive(A.closeToTrayRow, A.trayOn);
+}
+
+void OnTraySwitch(GObject* o, GParamSpec*, gpointer) {
+    A.trayOn = adw_switch_row_get_active(ADW_SWITCH_ROW(o));
+    SaveGtkIni();
+    SyncTray();
+    UpdateTrayRow();
+}
+
+void OnCloseToTraySwitch(GObject* o, GParamSpec*, gpointer) {
+    A.closeToTray = adw_switch_row_get_active(ADW_SWITCH_ROW(o));
+    SaveGtkIni();
+}
+
+void OnStartHelperSwitch(GObject* o, GParamSpec*, gpointer) {
+    A.startHelperOnOpen = adw_switch_row_get_active(ADW_SWITCH_ROW(o));
+    SaveGtkIni();
+}
+
+void OnAutostartSwitch(GObject* o, GParamSpec*, gpointer) {
+    if (A.reloading) return;
+    const bool on = adw_switch_row_get_active(ADW_SWITCH_ROW(o));
+    if (!SetAutostart(on)) {
+        Toast("Could not write the autostart entry");
+        A.reloading = true;
+        adw_switch_row_set_active(ADW_SWITCH_ROW(o), AutostartEnabled());
+        A.reloading = false;
+        return;
+    }
+    Toast(on ? "DLSS5-NR-VKLayer Enhanced starts at login" : "Autostart removed");
+}
+
+void BuildTraySection(GtkWidget* page) {
+    Section s = AddSection(page, "System tray and startup", "brown",
+                           "Keep DLSS5-NR-VKLayer Enhanced one click away in the system tray. Left-click the icon to show or hide "
+                           "the window; right-click for the helper and neural rendering.");
+    GtkWidget* tray = Append(s, Titled(adw_switch_row_new(), "Show a tray icon",
+                                       "Green while the helper runs, grey when it does not."));
+    adw_switch_row_set_active(ADW_SWITCH_ROW(tray), A.trayOn);
+    g_signal_connect(tray, "notify::active", G_CALLBACK(OnTraySwitch), nullptr);
+
+    A.closeToTrayRow = Append(s, Titled(adw_switch_row_new(), "Closing the window keeps it in the tray",
+                                        "The helper keeps running. Quit from the tray menu to stop everything."));
+    adw_switch_row_set_active(ADW_SWITCH_ROW(A.closeToTrayRow), A.closeToTray);
+    g_signal_connect(A.closeToTrayRow, "notify::active", G_CALLBACK(OnCloseToTraySwitch), nullptr);
+
+    GtkWidget* login = Append(s, Titled(adw_switch_row_new(), "Start at login, minimized to the tray",
+                                        "Adds an autostart entry. With the tray icon on, the window stays hidden "
+                                        "until you open it."));
+    adw_switch_row_set_active(ADW_SWITCH_ROW(login), AutostartEnabled());
+    g_signal_connect(login, "notify::active", G_CALLBACK(OnAutostartSwitch), nullptr);
+
+    GtkWidget* helper = Append(s, Titled(adw_switch_row_new(), "Start the helper when the app starts",
+                                         "With autostart on, the helper is ready before you launch a game."));
+    adw_switch_row_set_active(ADW_SWITCH_ROW(helper), A.startHelperOnOpen);
+    g_signal_connect(helper, "notify::active", G_CALLBACK(OnStartHelperSwitch), nullptr);
+
+    A.trayStatusRow = ActionRow(s, "Tray status");
+    UpdateTrayRow();
+}
+
+// ── streaming window: a KWin rule that keeps chiaki-ng at one size ──
+//
+// chiaki-ng's menu window is 1920x1172 and its stream 1920x1080, so every connect and disconnect is a
+// size change for the helper. A KWin window rule pins the window to one size. It is written with KDE's
+// own kreadconfig6/kwriteconfig6 (so kwinrulesrc keeps KDE's format) under a group this app owns, and
+// KWin is asked to reload. The rule also drops the title bar, so the size is the picture, not the frame.
+namespace kwinrule {
+
+const char* kGroup = "dlssnr-chiaki-ng-size";
+const char* kKeys[] = {"Description", "wmclass", "wmclassmatch", "wmclasscomplete", "types", "size", "sizerule",
+                       "noborder", "noborderrule", "decorationpolicy", "decorationpolicyrule", "position", "positionrule"};
+
+bool OnKde() {
+    const std::string d = Env("XDG_CURRENT_DESKTOP");
+    return d.find("KDE") != std::string::npos;
+}
+
+std::string Tool(const char* base) {
+    for (const char* v : {"6", "5"}) {
+        char* p = g_find_program_in_path((std::string(base) + v).c_str());
+        if (p) {
+            std::string r = p;
+            g_free(p);
+            return r;
+        }
+    }
+    return std::string();
+}
+
+bool Run(const std::vector<std::string>& args, std::string* out = nullptr) {
+    std::vector<char*> argv;
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    gchar* so = nullptr;
+    gint status = 0;
+    const gboolean ok = g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_STDERR_TO_DEV_NULL, nullptr, nullptr,
+                                     &so, nullptr, &status, nullptr);
+    if (out) *out = so ? Trim(so) : std::string();
+    g_free(so);
+    return ok && g_spawn_check_wait_status(status, nullptr);
+}
+
+std::string Read(const char* group, const char* key) {
+    const std::string tool = Tool("kreadconfig");
+    std::string v;
+    if (tool.empty() || !Run({tool, "--file", "kwinrulesrc", "--group", group, "--key", key}, &v)) return {};
+    return v;
+}
+
+bool Write(const char* group, const char* key, const std::string& value) {
+    const std::string tool = Tool("kwriteconfig");
+    return !tool.empty() && Run({tool, "--file", "kwinrulesrc", "--group", group, "--key", key, value});
+}
+
+bool Delete(const char* group, const char* key) {
+    const std::string tool = Tool("kwriteconfig");
+    return !tool.empty() && Run({tool, "--file", "kwinrulesrc", "--group", group, "--key", key, "--delete"});
+}
+
+// Plasma keeps the list of rules in [General] as rules= plus count= (older) or Order= (newer; KWin
+// rewrites the file to it on load). Whichever the file has is the one read and written.
+// An empty Order falls back to rules=/count=, which KWin converts again on its next load.
+bool NewFormat() { return !Read("General", "Order").empty(); }
+
+std::vector<std::string> RuleList() {
+    std::vector<std::string> out;
+    const std::string v = Read("General", NewFormat() ? "Order" : "rules");
+    size_t start = 0;
+    while (start <= v.size()) {
+        const size_t comma = v.find(',', start);
+        const std::string item = Trim(v.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (!item.empty()) out.push_back(item);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return out;
+}
+
+bool SaveRuleList(const std::vector<std::string>& rules) {
+    std::string joined;
+    for (const auto& r : rules) joined += (joined.empty() ? "" : ",") + r;
+    if (NewFormat()) return Write("General", "Order", joined);
+    return Write("General", "rules", joined) && Write("General", "count", std::to_string(rules.size()));
+}
+
+bool Enabled() {
+    const auto rules = RuleList();
+    return std::find(rules.begin(), rules.end(), kGroup) != rules.end();
+}
+
+// "1920x1080" from the rule, or the default.
+std::string CurrentSize() {
+    std::string v = Read(kGroup, "size");
+    std::replace(v.begin(), v.end(), ',', 'x');
+    return v.empty() ? std::string("1920x1080") : v;
+}
+
+void ReloadKwin() {
+    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    if (!bus) return;
+    g_dbus_connection_call(bus, "org.kde.KWin", "/KWin", "org.kde.KWin", "reconfigure", nullptr, nullptr,
+                           G_DBUS_CALL_FLAGS_NO_AUTO_START, 2000, nullptr, nullptr, nullptr);
+    g_object_unref(bus);
+}
+
+bool ParseSize(const std::string& text, unsigned* w, unsigned* h) {
+    return sscanf(text.c_str(), "%u%*[x, ]%u", w, h) == 2 && *w >= 320 && *h >= 200 && *w <= 16384 && *h <= 16384;
+}
+
+bool Set(bool on, unsigned w, unsigned h) {
+    if (Tool("kwriteconfig").empty()) return false;
+    auto rules = RuleList();
+    rules.erase(std::remove(rules.begin(), rules.end(), std::string(kGroup)), rules.end());
+    bool ok = true;
+    if (on) {
+        ok = Write(kGroup, "Description", Fmt("DLSS5-NR-VKLayer Enhanced: chiaki-ng at %ux%u", w, h)) &&
+             Write(kGroup, "wmclass", "chiaki") && Write(kGroup, "wmclassmatch", "2") &&  // 2 = substring
+             Write(kGroup, "wmclasscomplete", "false") && Write(kGroup, "types", "1") &&  // normal windows
+             Write(kGroup, "size", Fmt("%u,%u", w, h)) && Write(kGroup, "sizerule", "2") &&  // 2 = force
+             // No title bar, said both ways: newer KWin reads decorationpolicy, older noborder.
+             Write(kGroup, "noborder", "true") && Write(kGroup, "noborderrule", "2") &&
+             Write(kGroup, "decorationpolicy", "none") && Write(kGroup, "decorationpolicyrule", "2") &&
+             // With no title bar it is moved with Super + drag; KWin remembers where it was left.
+             Write(kGroup, "positionrule", "4");  // 4 = remember
+        rules.push_back(kGroup);
+    } else {
+        for (const char* k : kKeys) Delete(kGroup, k);
+    }
+    ok = SaveRuleList(rules) && ok;
+    ReloadKwin();
+    return ok;
+}
+
+GtkWidget* g_switch = nullptr;
+GtkWidget* g_size = nullptr;
+
+}  // namespace kwinrule
+
+void OnKwinRuleApply(bool on) {
+    unsigned w = 1920, h = 1080;
+    const std::string text = gtk_editable_get_text(GTK_EDITABLE(kwinrule::g_size));
+    if (!kwinrule::ParseSize(text, &w, &h)) {
+        Toast("Size should look like 1920x1080");
+        return;
+    }
+    if (!kwinrule::Set(on, w, h)) {
+        Toast("Could not write the KWin rule (is kwriteconfig6 installed?)");
+        A.reloading = true;
+        adw_switch_row_set_active(ADW_SWITCH_ROW(kwinrule::g_switch), kwinrule::Enabled());
+        A.reloading = false;
+        return;
+    }
+    Toast(on ? Fmt("chiaki-ng is kept at %ux%u", w, h) : std::string("chiaki-ng window rule removed"));
+}
+
+void OnKwinRuleSwitch(GObject* o, GParamSpec*, gpointer) {
+    if (A.reloading) return;
+    OnKwinRuleApply(adw_switch_row_get_active(ADW_SWITCH_ROW(o)));
+}
+
+void OnKwinRuleSize(AdwEntryRow*, gpointer) {
+    if (adw_switch_row_get_active(ADW_SWITCH_ROW(kwinrule::g_switch))) OnKwinRuleApply(true);
+}
+
+void BuildStreamSection(GtkWidget* page) {
+    Section s = AddSection(page, "Streaming window", "yellow",
+                           "chiaki-ng's menu is 1920x1172 and its stream 1920x1080, so every connect is a resize. "
+                           "This adds a KDE window rule that keeps every chiaki-ng window at one size, without a "
+                           "title bar, where you last left it. Move it with Super + drag. Remove it here at any time.");
+    const bool kde = kwinrule::OnKde() && !kwinrule::Tool("kwriteconfig").empty();
+    kwinrule::g_switch = Append(s, Titled(adw_switch_row_new(), "Keep chiaki-ng at a fixed size",
+                                          kde ? "KWin window rule \"DLSS5-NR-VKLayer Enhanced: chiaki-ng\"."
+                                              : "Needs KDE Plasma (KWin and kwriteconfig6)."));
+    kwinrule::g_size = adw_entry_row_new();
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(kwinrule::g_size), "Size (press Enter to apply)");
+    gtk_editable_set_text(GTK_EDITABLE(kwinrule::g_size), kde ? kwinrule::CurrentSize().c_str() : "1920x1080");
+    Append(s, kwinrule::g_size);
+    if (!kde) {
+        gtk_widget_set_sensitive(kwinrule::g_switch, FALSE);
+        gtk_widget_set_sensitive(kwinrule::g_size, FALSE);
+        return;
+    }
+    A.reloading = true;
+    adw_switch_row_set_active(ADW_SWITCH_ROW(kwinrule::g_switch), kwinrule::Enabled());
+    A.reloading = false;
+    g_signal_connect(kwinrule::g_switch, "notify::active", G_CALLBACK(OnKwinRuleSwitch), nullptr);
+    g_signal_connect(kwinrule::g_size, "entry-activated", G_CALLBACK(OnKwinRuleSize), nullptr);
+}
+
+void BuildSettings(GtkWidget* stack) {
+    GtkWidget* page = AddPage(stack, "settings", "Settings", "emblem-system-symbolic");
+    {
+        Section s = AddSection(page, "Runner", "blue",
+                               "Proton or Wine for the helper, which is a Windows program because the model is a "
+                               "Windows DLL. Not what the game runs under: native Linux games work with this set too.");
+        A.runnerRow = Append(s, Titled(adw_combo_row_new(), "Runner", "Found Proton builds and system Wine."));
+        A.runnerEntry = adw_entry_row_new();
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(A.runnerEntry), "Path (press Enter to use a typed path)");
+        GtkWidget* browse = Button("Browse…");
+        gtk_widget_add_css_class(browse, "flat");
+        adw_entry_row_add_suffix(ADW_ENTRY_ROW(A.runnerEntry), browse);
+        Append(s, A.runnerEntry);
+        PopulateRunners();
+        g_signal_connect(A.runnerRow, "notify::selected", G_CALLBACK(OnRunnerSelected), nullptr);
+        g_signal_connect(A.runnerEntry, "entry-activated", G_CALLBACK(OnRunnerApply), nullptr);
+        g_signal_connect(browse, "clicked", G_CALLBACK(OnRunnerBrowse), nullptr);
+    }
+    {
+        Section s = AddSection(page, "NVIDIA NGX binaries", "green",
+                               "NVIDIA's files are not shipped with this package: import your own copy. Restart the "
+                               "helper afterwards.");
+        A.binariesRow = ActionRow(s, "Folder", EffectiveBinariesDir().c_str());
+        GtkWidget* open = Button("Open");
+        gtk_widget_add_css_class(open, "flat");
+        g_signal_connect(open, "clicked", G_CALLBACK(OnOpenBinaries), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(A.binariesRow), open);
+        GtkWidget* row = ActionRow(s, "Import binaries",
+                                   "Copies nvngx_dlssnr.dll, and nvngx.dll, nvapi64.dll and sl.*.dll if present.");
+        GtkWidget* imp = Button("Import…");
+        g_signal_connect(imp, "clicked", G_CALLBACK(OnImport), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), imp);
+    }
+    {
+        Section s = AddSection(page, "Behaviour", "orange");
+        AddInt(s, "Rebuild spacing (ms)", &ShmHeader::rebuildSettleMs, 0, 5000,
+               "How long the helper waits after a model setting changes before it rebuilds.\n"
+               "Also the gap between one rebuild and the next. Raise it if the model ever stops answering after a "
+               "settings change.");
+    }
+    {
+        Section s = AddSection(page, "Appearance", "purple",
+                               "Lower opacity lets your desktop show through, for an acrylic look. The blur behind "
+                               "the window is done by your compositor: on KDE, turn on the Blur effect (or Better "
+                               "Blur's \"force blur\" for io.github.dlss5vklayer.gui).");
+        GtkWidget* scheme = Append(s, Titled(ComboRow({"Follow the system", "Light", "Dark"}), "Style",
+                                             "Light or dark, or whatever the desktop uses."));
+        adw_combo_row_set_selected(ADW_COMBO_ROW(scheme), guint(A.colorScheme));
+        g_signal_connect(scheme, "notify::selected", G_CALLBACK(OnScheme), nullptr);
+
+        GtkWidget* title = ActionRow(s, "Background opacity");
+        A.opacityLabel = gtk_label_new(nullptr);
+        gtk_widget_add_css_class(A.opacityLabel, "numeric");
+        adw_action_row_add_suffix(ADW_ACTION_ROW(title), A.opacityLabel);
+        A.opacityScale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, kMinOpacity * 100.0, 100.0, 1.0);
+        gtk_scale_set_draw_value(GTK_SCALE(A.opacityScale), FALSE);
+        gtk_widget_set_hexpand(A.opacityScale, TRUE);
+        gtk_range_set_value(GTK_RANGE(A.opacityScale), std::round(A.opacity * 100.0));
+        gtk_label_set_text(GTK_LABEL(A.opacityLabel), Fmt("%.0f%%", std::round(A.opacity * 100.0)).c_str());
+        GtkWidget* holder = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_margin_start(holder, 14);
+        gtk_widget_set_margin_end(holder, 14);
+        gtk_widget_set_margin_top(holder, 6);
+        gtk_widget_set_margin_bottom(holder, 10);
+        gtk_box_append(GTK_BOX(holder), A.opacityScale);
+        GtkWidget* scaleRow = gtk_list_box_row_new();
+        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(scaleRow), FALSE);
+        gtk_widget_set_focusable(scaleRow, FALSE);
+        gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(scaleRow), holder);
+        Append(s, scaleRow);
+        g_signal_connect(A.opacityScale, "value-changed", G_CALLBACK(OnOpacity), nullptr);
+
+        GtkWidget* solid = ActionRow(s, "Solid window", "Back to the normal opaque look.");
+        GtkWidget* reset = Button("Reset");
+        g_signal_connect(reset, "clicked", G_CALLBACK(OnSolid), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(solid), reset);
+    }
+    {
+        BuildTraySection(page);
+    }
+    {
+        BuildStreamSection(page);
+    }
+    {
+        Section s = AddSection(page, "Maintenance", "red");
+        GtkWidget* log = ActionRow(s, "Helper log", A.logPath.c_str());
+        GtkWidget* open = Button("Open");
+        g_signal_connect(open, "clicked", G_CALLBACK(OnOpenLog), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(log), open);
+        const std::string stateDir = Dirname(DefaultLogPath());
+        static const char* const kLogs[][3] = {
+            {"Window log", "gui.log", "This window's warnings, and a backtrace if it crashes. The last run's is gui.log.old."},
+            {"Layer log", "layer.log", "Every program the layer runs in, one line each, with its pid and name."},
+        };
+        {
+            // What changed in each version: CHANGELOG.md beside the logo in the documentation folder.
+            const std::string changelog =
+                Env("XDG_DATA_HOME", Home() + "/.local/share") + "/doc/dlssnr/CHANGELOG.md";
+            GtkWidget* row = ActionRow(s, "Changelog", "What changed in each version.");
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row), (std::string("Version ") + DLSSNR_VERSION).c_str());
+            GtkWidget* b = Button("Open");
+            g_object_set_data_full(G_OBJECT(b), "dlssnr-path", g_strdup(changelog.c_str()), g_free);
+            g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer) {
+                                 // The user's install first, then a system-wide one.
+                                 std::string path = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "dlssnr-path"));
+                                 if (!Exists(path)) path = "/usr/share/doc/dlssnr/CHANGELOG.md";
+                                 OpenPath(path);
+                             }), nullptr);
+            adw_action_row_add_suffix(ADW_ACTION_ROW(row), b);
+        }
+        for (const auto& item : kLogs) {
+            const std::string path = stateDir + "/" + item[1];
+            GtkWidget* row = ActionRow(s, item[0], item[2]);
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row), path.c_str());
+            gtk_widget_set_tooltip_text(row, item[2]);
+            GtkWidget* b = Button("Open");
+            g_object_set_data_full(G_OBJECT(b), "dlssnr-path", g_strdup(path.c_str()), g_free);
+            g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer) {
+                                 OpenPath(static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "dlssnr-path")));
+                             }), nullptr);
+            adw_action_row_add_suffix(ADW_ACTION_ROW(row), b);
+        }
+        GtkWidget* reset = ActionRow(s, "Reset all settings", "Every setting back to its default.");
+        GtkWidget* btn = Button("Reset…", "destructive-action");
+        g_signal_connect(btn, "clicked", G_CALLBACK(OnResetAll), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(reset), btn);
+    }
+}
+
+// ── helper process ──────────────────────────────────────────────────────────────────────────────
+bool RunHelperCli(const char* verb) {
+    if (A.helperCli.empty()) A.helperCli = FindHelperCli();
+    if (A.helperCli.empty()) return false;
+    gchar* argv[] = {const_cast<gchar*>(A.helperCli.c_str()), const_cast<gchar*>(verb), nullptr};
+    GError* err = nullptr;
+    const bool ok = g_spawn_async(nullptr, argv, nullptr, G_SPAWN_DEFAULT, nullptr, nullptr, nullptr, &err);
+    if (err) g_error_free(err);
+    return ok;
+}
+
+void StartHelper() {
+    if (!EnsureShm()) {
+        Alert("Could not open the shared memory file", A.shmPath);
+        return;
+    }
+    if (A.hdr) A.hdr->quit.store(0);
+    SaveConfig();
+    if (!RunHelperCli("start")) {
+        Alert("dlssnr-helper was not found", "Run ./local_install.sh, or set DLSSNR_HELPER_CLI.");
+        return;
+    }
+    gtk_widget_set_sensitive(A.helperBtn, FALSE);
+    Toast("Starting the helper…");
+}
+
+void StopHelper() {
+    if (A.hdr) A.hdr->quit.store(1);
+    RunHelperCli("stop");
+    gtk_widget_set_sensitive(A.helperBtn, FALSE);
+    Toast("Stopping the helper…");
+}
+
+void OnHelperBtn(GtkButton*, gpointer) {
+    if (A.helperRunning) StopHelper();
+    else StartHelper();
+}
+
+void UpdateHelperBtn() {
+    if (A.headerIcon)
+        gtk_image_set_from_icon_name(GTK_IMAGE(A.headerIcon),
+                                     (std::string(kAppId) + (A.helperRunning ? "" : "-off")).c_str());
+    gtk_widget_set_sensitive(A.helperBtn, TRUE);
+    gtk_button_set_label(GTK_BUTTON(A.helperBtn), A.helperRunning ? "Stop helper" : "Start helper");
+    if (A.helperRunning) {
+        gtk_widget_remove_css_class(A.helperBtn, "suggested-action");
+        gtk_widget_add_css_class(A.helperBtn, "destructive-action");
+    } else {
+        gtk_widget_remove_css_class(A.helperBtn, "destructive-action");
+        gtk_widget_add_css_class(A.helperBtn, "suggested-action");
+    }
+}
+
+void MaybePromptImport() {
+    if (!BinariesMissing()) return;
+    Choose("NVIDIA NGX binaries not found",
+           "The model's DLL (nvngx_dlssnr.dll) is not in " + EffectiveBinariesDir() +
+               ", so neural processing stays off and games present their own frames.\n\n"
+               "Import it from a folder you own, or open the folder to place the files yourself. These are NVIDIA's "
+               "files and are not shipped with this package.",
+           {"Later", "Open folder", "Import…"}, 0, 2, [](int which) {
+               if (which == 1) OpenBinariesFolder();
+               else if (which == 2) ImportBinaries();
+           });
+}
+
+// ── the poll ────────────────────────────────────────────────────────────────────────────────────
+void UpdateStatus() {
+    ReloadAll();
+    ReloadToggleKey();
+    UpdateCompositionVisibility();
+
+    const bool wasRunning = A.helperRunning;
+    A.helperRunning = HelperRunningNow();
+    if (wasRunning != A.helperRunning || !gtk_widget_get_sensitive(A.helperBtn) || A.firstPoll) UpdateHelperBtn();
+
+    ShmHeader* h = A.hdr;
+    const bool mismatch = h && (h->magic.load() != kShmMagic || h->version.load() != kShmVersion);
+
+    std::string state = "shared memory not attached";
+    bool active = false, idle = false, layerAlive = false;
+    double fps = 0.0, answers = 0.0;
+    const gint64 now = g_get_monotonic_time();
+    const double dt = A.lastPollUs ? double(now - A.lastPollUs) / 1e6 : 0.0;
+    A.lastPollUs = now;
+    if (h && !mismatch) {
+        static const char* const kStates[] = {"starting", "no Vulkan device", "no NGX binaries",
+                                              "the model would not start", "running", "stopped"};
+        const uint32_t hs = h->helperState.load();
+        state = hs < 6 ? kStates[hs] : "unknown";
+        if (!A.helperRunning) state = "not running";
+        const std::string why = ShmLoadString(h->helperReasonSeq, h->helperReason, kReasonBytes);
+        if (!why.empty() && A.helperRunning) state += " — " + why;
+
+        // Active: frames moving right now. Idle: a live layer with its composition up but no new frames
+        // (paused, occluded, alt-tabbed). The pid is checked: nothing clears it when a game crashes.
+        const uint64_t frames = ShmLoad64(h->layerFramesLo, h->layerFramesHi);
+        const uint64_t helperFrames = ShmLoad64(h->helperFramesLo, h->helperFramesHi);
+        const uint32_t pid = h->layerPid.load();
+        layerAlive = pid != 0 && kill(pid_t(pid), 0) == 0;
+        idle = layerAlive && h->layerCompositionUp.load();
+        active = !A.firstPoll && idle && frames != A.lastLayerFrames;
+        if (!A.firstPoll && dt > 0.0) {
+            if (frames >= A.lastLayerFrames) fps = double(frames - A.lastLayerFrames) / dt;
+            if (helperFrames >= A.lastHelperFrames) answers = double(helperFrames - A.lastHelperFrames) / dt;
+        }
+        {
+            const uint32_t gen = h->layerGenFrames.load();
+            A.genPerSec = (!A.firstPoll && dt > 0.0 && gen >= A.lastGenFrames) ? double(gen - A.lastGenFrames) / dt
+                                                                                : 0.0;
+            A.lastGenFrames = gen;
+        }
+        A.lastLayerFrames = frames;
+        A.lastHelperFrames = helperFrames;
+    }
+    A.firstPoll = false;
+
+    UpdateInfo(mismatch, layerAlive, idle, active, state, fps, answers);
+    {
+        std::string tip = mismatch ? std::string("Version mismatch") : active ? std::string("Active") : idle ? std::string("Idle") : std::string("Inactive");
+        if (active && A.perf.live) tip += Fmt(" · %.0f FPS", A.perf.fps);
+        tip += A.helperRunning ? " · helper running" : " · helper stopped";
+        if (h && !mismatch) tip += h->enabled.load() ? " · NR on" : " · NR off";
+        TrayRefresh(tip);
+    }
+    if (mismatch) return;  // never save into a mapping the other side keeps resetting
+
+    // Persist a change made by anything (this window, shmctl, a script) without waiting for the close.
+    if (ShmHeaderValid(h)) {
+        const std::string b = SettingsBlob();
+        if (b != A.lastSettingsBlob) {
+            A.lastSettingsBlob = b;
+            SaveConfig();
+        }
+    }
+    UpdateProfileState();
+}
+
+gboolean OnTick(gpointer) {
+    if (!A.win) return G_SOURCE_REMOVE;
+    UpdateStatus();
+    return G_SOURCE_CONTINUE;
+}
+
+gboolean OnFirstIdle(gpointer) {
+    if (WindowShown()) MaybePromptImport();
+    return G_SOURCE_REMOVE;
+}
+
+// ── the window ──────────────────────────────────────────────────────────────────────────────────
+std::string BuildCss() {
+    // ENV_MOD's palette: libadwaita's named colours.
+    static const char* const palette[][2] = {
+        {"blue", "@blue_3"},     {"green", "@green_4"}, {"orange", "@orange_3"},  {"purple", "@purple_3"},
+        {"red", "@red_3"},       {"yellow", "@yellow_4"}, {"brown", "@brown_3"}, {"gray", "alpha(currentColor, .5)"},
+    };
+    std::string css =
+        ".catdot { border-radius: 7px; min-width: 14px; min-height: 14px; }\n"
+        ".bigdot { border-radius: 11px; min-width: 22px; min-height: 22px; background-color: alpha(currentColor, .4); }\n"
+        ".bigdot.st-active { background-color: @green_4; box-shadow: 0 0 12px alpha(@green_4, .7); }\n"
+        ".bigdot.st-idle { background-color: @orange_3; }\n"
+        ".bigdot.st-bad { background-color: @red_3; }\n"
+        ".info-value { font-family: monospace; }\n"
+        ".perf-big { font-family: monospace; font-size: 22pt; font-weight: 800; color: @green_4; }\n"
+        ".perf-mid { font-family: monospace; font-size: 13pt; font-weight: 700; }\n"
+        ".perf-fg { font-family: monospace; font-size: 9pt; font-weight: 800; color: @blue_3; }\n"
+        ".perf-big.perf-idle, .perf-mid.perf-idle { color: alpha(currentColor, .45); font-size: 11pt; font-weight: 600; }\n"
+        "row.secrow .title { font-weight: 600; }\n"
+        // Two rows on one line (the layout editor): the holder is the list's row, the two inside it are
+        // plain halves with a divider between them.
+        ".pairrow { padding: 0; }\n"
+        ".pairrow row.secrow { background: none; box-shadow: none; }\n"
+        "list.pairlist { background: none; }\n"
+        "list.pairlist row.secrow { border-left: none; }\n"
+        "paned.pairpane > separator { min-width: 1px; background: none; }\n"
+        ".layout-editing paned.pairpane > separator { min-width: 8px; background: alpha(@accent_bg_color, .55); }\n"
+        ".layout-editing paned.pairpane > separator:hover { background: @accent_bg_color; }\n"
+        // Rearrange mode.
+        ".layout-editing row.secrow { outline: 1px dashed alpha(currentColor, .35); outline-offset: -3px; }\n"
+        ".layout-editing row.secrow.dragging { opacity: .35; }\n"
+        // The jiggle: every movable row wobbles while Rearrange mode is on, neighbours out of step so it
+        // looks alive rather than mechanical. The row under the pointer holds still, so it is easy to grab
+        // and to aim at. The desktop's "reduce animations" setting turns all of it off.
+        "@keyframes dlssnr-jiggle-a { 0% { transform: rotate(-0.35deg) translateY(0px); } "
+        "50% { transform: rotate(0.25deg) translateY(-0.5px); } 100% { transform: rotate(0.35deg) translateY(0px); } }\n"
+        "@keyframes dlssnr-jiggle-b { 0% { transform: rotate(0.3deg) translateX(0.5px); } "
+        "50% { transform: rotate(-0.2deg) translateX(0px); } 100% { transform: rotate(-0.35deg) translateX(-0.5px); } }\n"
+        "@keyframes dlssnr-pulse { from { background-color: alpha(@accent_bg_color, .35); } "
+        "to { background-color: alpha(@accent_bg_color, .85); } }\n"
+        ".layout-editing row.secrow { animation: dlssnr-jiggle-a 260ms ease-in-out infinite alternate; }\n"
+        ".layout-editing row.secrow:nth-child(even) { animation: dlssnr-jiggle-b 300ms ease-in-out infinite alternate; }\n"
+        ".layout-editing row.secrow:nth-child(3n) { animation-duration: 230ms; animation-delay: 90ms; }\n"
+        ".layout-editing row.secrow.pair-right { animation: dlssnr-jiggle-b 280ms ease-in-out 60ms infinite alternate; }\n"
+        ".layout-editing row.secrow:hover, .layout-editing row.secrow.dragging { animation: none; }\n"
+        ".layout-editing paned.pairpane > separator { animation: dlssnr-pulse 700ms ease-in-out infinite alternate; }\n"
+        ".layout-editing paned.pairpane > separator:hover { animation: none; }\n"
+        // Still while a row is in the air, so the target can be aimed at.
+        ".layout-editing.layout-dragging row.secrow:nth-child(n), .layout-editing.layout-dragging paned.pairpane > separator { animation: none; }\n"
+        // Where a dragged row will land: that part of the target lights up, with a firm edge.
+        "row.secrow.drop-before { box-shadow: inset 0 3px @accent_bg_color; background-image: linear-gradient(to bottom, alpha(@accent_bg_color, .30) 0%, alpha(@accent_bg_color, .30) 50%, transparent 50%); }\n"
+        "row.secrow.drop-after { box-shadow: inset 0 -3px @accent_bg_color; background-image: linear-gradient(to top, alpha(@accent_bg_color, .30) 0%, alpha(@accent_bg_color, .30) 50%, transparent 50%); }\n"
+        "row.secrow.drop-left { box-shadow: inset 4px 0 @accent_bg_color; background-image: linear-gradient(to right, alpha(@accent_bg_color, .30) 0%, alpha(@accent_bg_color, .30) 50%, transparent 50%); }\n"
+        "row.secrow.drop-right { box-shadow: inset -4px 0 @accent_bg_color; background-image: linear-gradient(to left, alpha(@accent_bg_color, .30) 0%, alpha(@accent_bg_color, .30) 50%, transparent 50%); }\n"
+        ".drop-section { background-color: alpha(@accent_bg_color, .25); border-radius: 8px; }\n"
+        ".layout-editing .section-empty > list { min-height: 44px; border: 2px dashed alpha(currentColor, .25); border-radius: 12px; background: none; }\n";
+    for (const auto& p : palette) {
+        css += std::string(".catdot.cat-") + p[0] + " { background-color: " + p[1] + "; }\n";
+        css += std::string("row.secrow.cat-") + p[0] + " { border-left: 4px solid " + p[1] + "; }\n";
+        css += std::string("list.pairlist.cat-") + p[0] + " { border-left: 4px solid " + p[1] + "; }\n";
+    }
+    return css;
+}
+
+gboolean OnClose(GtkWindow*, gpointer) {
+    if (!g_quitting && A.trayOn && A.closeToTray && T.available) {
+        HideToTray();  // the helper keeps running; Quit in the tray menu stops it
+        return TRUE;
+    }
+    g_quitting = true;
+    TrayStop();
+    if (A.hdr) A.hdr->quit.store(1);
+    SaveConfig();
+    SaveGtkIni();
+    RunHelperCli("stop");  // closing the window stops the helper, as the Qt window does
+    A.win = nullptr;       // the poll stops itself from here on
+    return FALSE;
+}
+
+// ── the window's own log, its crash report, and a safe start ────────────────────────────────────
+// gui.log beside the helper's log: every GTK / libadwaita warning and critical (the early signs of the
+// layout crash were exactly those, and they only reached the system journal), and on a crash the
+// signal and a backtrace. The previous run's log is kept as gui.log.old. A crash leaves a marker, so
+// the next start shows a banner with the log; two starts in a row that never got as far as a working
+// window set the saved layout aside (layout.ini.crashed), so the window cannot crash-loop on it.
+namespace crashlog {
+
+int g_fd = -1;
+char g_marker[1024] = "";
+std::string g_dir, g_oldLog;
+bool g_crashedLastTime = false;
+bool g_safeStart = false;
+
+void Put(const char* text) {
+    if (g_fd < 0 || !text) return;
+    ssize_t r = write(g_fd, text, strlen(text));
+    (void)r;
+}
+
+// Async-signal-safe: only write, open, close, backtrace (preloaded) and raise.
+void OnFatal(int sig) {
+    char num[16];
+    int n = 0, v = sig;
+    char rev[16];
+    do { rev[n++] = char('0' + v % 10); v /= 10; } while (v && n < 15);
+    for (int k = 0; k < n; ++k) num[k] = rev[n - 1 - k];
+    num[n] = 0;
+    Put("\n=== the window crashed: signal ");
+    Put(num);
+    Put(sig == SIGSEGV ? " (SIGSEGV)" : sig == SIGABRT ? " (SIGABRT)" : sig == SIGBUS ? " (SIGBUS)" : "");
+    Put(" ===\nbacktrace (program+offset; addr2line -f -C -e ~/.local/bin/dlssnr-gui-gtk <offset> names them):\n");
+    void* frames[64];
+    const int count = backtrace(frames, 64);
+    if (g_fd >= 0) backtrace_symbols_fd(frames, count, g_fd);
+    if (g_marker[0]) {
+        const int m = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (m >= 0) close(m);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+GLogWriterOutput Writer(GLogLevelFlags level, const GLogField* fields, gsize n, gpointer) {
+    if (g_fd >= 0 && (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_WARNING))) {
+        gchar* line = g_log_writer_format_fields(level, fields, n, FALSE);
+        GDateTime* now = g_date_time_new_now_local();
+        gchar* when = g_date_time_format(now, "%H:%M:%S ");
+        Put(when);
+        Put(line);
+        Put("\n");
+        g_free(when);
+        g_date_time_unref(now);
+        g_free(line);
+    }
+    return g_log_writer_default(level, fields, n, nullptr);
+}
+
+std::string StartingPath() { return g_dir + "/gui.starting"; }
+
+void Start() {
+    g_dir = Dirname(DefaultLogPath());
+    MakeDirs(g_dir);
+    const std::string log = g_dir + "/gui.log";
+    g_oldLog = log + ".old";
+    const std::string marker = g_dir + "/gui.crashed";
+    g_strlcpy(g_marker, marker.c_str(), sizeof(g_marker));
+    if (Exists(marker)) {
+        g_crashedLastTime = true;
+        g_remove(marker.c_str());
+    }
+    if (Exists(log)) g_rename(log.c_str(), g_oldLog.c_str());
+    g_fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    {
+        GDateTime* now = g_date_time_new_now_local();
+        gchar* when = g_date_time_format(now, "%Y-%m-%d %H:%M:%S");
+        Put(Fmt("DLSS5-NR-VKLayer Enhanced window log, started %s, pid %d\n", when, int(getpid())).c_str());
+        g_free(when);
+        g_date_time_unref(now);
+    }
+
+    // Starts that never reached a working window, in a row. Cleared a few seconds after the window is up.
+    int failed = 0;
+    {
+        std::ifstream in(StartingPath());
+        in >> failed;
+    }
+    if (failed >= 2) {
+        const std::string layoutFile = Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/layout.ini";
+        if (Exists(layoutFile)) {
+            g_rename(layoutFile.c_str(), (layoutFile + ".crashed").c_str());
+            g_safeStart = true;
+            Put("safe start: two failed starts in a row; the saved layout was set aside as layout.ini.crashed\n");
+        }
+        failed = 0;
+    }
+    {
+        std::ofstream out(StartingPath(), std::ios::trunc);
+        out << failed + 1 << "\n";
+    }
+
+    void* warm[1];
+    backtrace(warm, 1);  // loads what backtrace needs now, not inside the signal handler
+    struct sigaction sa{};
+    sa.sa_handler = OnFatal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    for (int sig : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT}) sigaction(sig, &sa, nullptr);
+    g_log_set_writer_func(Writer, nullptr, nullptr);
+}
+
+gboolean StartedOk(gpointer) {
+    std::ofstream out(StartingPath(), std::ios::trunc);
+    out << 0 << "\n";
+    return G_SOURCE_REMOVE;
+}
+
+void OnBannerOpen(AdwBanner* b, gpointer) {
+    OpenPath(g_oldLog);
+    adw_banner_set_revealed(b, FALSE);
+}
+
+// The banner over the pages when the last run crashed or this one started safe.
+GtkWidget* MakeBanner() {
+    if (!g_crashedLastTime && !g_safeStart) return nullptr;
+    const char* text = g_safeStart && g_crashedLastTime
+                           ? "The window crashed at start twice: your layout was set aside (layout.ini.crashed)"
+                       : g_safeStart ? "Started without your saved layout (set aside as layout.ini.crashed)"
+                                     : "The window crashed last time. Its log was kept for you.";
+    GtkWidget* b = adw_banner_new(text);
+    adw_banner_set_button_label(ADW_BANNER(b), "Open log");
+    g_signal_connect(b, "button-clicked", G_CALLBACK(OnBannerOpen), nullptr);
+    adw_banner_set_revealed(ADW_BANNER(b), TRUE);
+    return b;
+}
+
+}  // namespace crashlog
+
+GtkWidget* g_layoutReset = nullptr;
+
+void OnLayoutToggle(GtkToggleButton* b, gpointer) {
+    layout::g_editing = gtk_toggle_button_get_active(b);
+    layout::SetDividersMovable(layout::g_editing);
+    layout::UpdateEmptySections();
+    if (layout::g_editing) {
+        gtk_widget_add_css_class(A.win, "layout-editing");
+        Toast("Rearrange: drag a row onto another one. Top or bottom half: above or below it. Left or right "
+              "edge: side by side.");
+    } else {
+        gtk_widget_remove_css_class(A.win, "layout-editing");
+        Toast("Layout saved");
+    }
+    if (g_layoutReset) gtk_widget_set_visible(g_layoutReset, layout::g_editing);
+}
+
+void OnLayoutReset(GtkButton*, gpointer) {
+    layout::Reset();
+    Toast("Layout back to the default");
+}
+
+void Activate(GtkApplication* app, gpointer) {
+    if (A.win) {
+        ShowFromTray();  // a second launch, or the menu entry while it sits in the tray
+        return;
+    }
+    EnsureIcons();
+    gtk_icon_theme_add_search_path(gtk_icon_theme_get_for_display(gdk_display_get_default()), IconRoot().c_str());
+    gtk_window_set_default_icon_name(kAppId);
+
+    GtkCssProvider* css = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(css, BuildCss().c_str());
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+    ApplyColorScheme();
+    ApplyOpacity(A.opacity);
+
+    A.win = adw_application_window_new(app);
+    gtk_window_set_title(GTK_WINDOW(A.win), "DLSS5-NR-VKLayer Enhanced");
+    gtk_window_set_default_size(GTK_WINDOW(A.win), A.gtkW, A.gtkH);
+    gtk_widget_set_size_request(A.win, 560, 480);
+
+    GtkWidget* stack = adw_view_stack_new();
+    BuildInfo(stack);
+    BuildRendering(stack);
+    {
+        // Composition, Passes and Profiles: the fine-tuning, rarely touched, on one page.
+        GtkWidget* tuning = AddPage(stack, "tuning", "Tuning", "preferences-system-symbolic");
+        BuildComposition(tuning);
+        BuildPasses(tuning);
+        BuildProfiles(tuning);
+    }
+    BuildInspect(stack);
+    BuildSettings(stack);
+
+    GtkWidget* header = adw_header_bar_new();
+    GtkWidget* switcher = adw_view_switcher_new();
+    adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_STACK(stack));
+    adw_view_switcher_set_policy(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE);
+    adw_header_bar_set_title_widget(ADW_HEADER_BAR(header), switcher);
+    // The app icon at the left of the header, green while the helper runs and grey when it is stopped.
+    A.headerIcon = gtk_image_new_from_icon_name(kAppId);
+    gtk_image_set_pixel_size(GTK_IMAGE(A.headerIcon), 26);
+    gtk_widget_set_margin_start(A.headerIcon, 4);
+    gtk_widget_set_margin_end(A.headerIcon, 2);
+    gtk_widget_set_tooltip_text(A.headerIcon, "DLSS5-NR-VKLayer Enhanced");
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.headerIcon);
+    {
+        // The desktop's button layout (KDE: "icon:minimize,maximize,close") would add a second, static icon.
+        gchar* layout = nullptr;
+        g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &layout, nullptr);
+        if (layout) {
+            std::string out;
+            std::string tok;
+            for (const char* c = layout;; ++c) {
+                if (*c == ',' || *c == ':' || *c == '\0') {
+                    if (tok != "icon") {
+                        if (!out.empty() && out.back() != ':' && !tok.empty()) out += ',';
+                        out += tok;
+                    }
+                    tok.clear();
+                    if (*c == ':') out += ':';
+                    if (*c == '\0') break;
+                } else {
+                    tok += *c;
+                }
+            }
+            if (out != layout) adw_header_bar_set_decoration_layout(ADW_HEADER_BAR(header), out.c_str());
+            g_free(layout);
+        }
+    }
+    A.helperBtn = Button("Start helper", "suggested-action");
+    g_signal_connect(A.helperBtn, "clicked", G_CALLBACK(OnHelperBtn), nullptr);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.helperBtn);
+    A.headerDot = gtk_label_new(nullptr);
+    gtk_widget_add_css_class(A.headerDot, "dim-label");
+    adw_header_bar_pack_end(ADW_HEADER_BAR(header), A.headerDot);
+    // Rearrange mode: the rows can be dragged into another order, and two put side by side.
+    {
+        GtkWidget* edit = gtk_toggle_button_new();
+        gtk_button_set_icon_name(GTK_BUTTON(edit), "document-edit-symbolic");
+        gtk_widget_set_valign(edit, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(edit, "flat");
+        gtk_widget_set_tooltip_text(edit, "Rearrange the window: drag rows into another order, or two side by side");
+        g_signal_connect(edit, "toggled", G_CALLBACK(OnLayoutToggle), nullptr);
+        g_layoutReset = Button("Reset layout", "destructive-action");
+        g_signal_connect(g_layoutReset, "clicked", G_CALLBACK(OnLayoutReset), nullptr);
+        gtk_widget_set_visible(g_layoutReset, FALSE);
+        adw_header_bar_pack_end(ADW_HEADER_BAR(header), edit);
+        adw_header_bar_pack_end(ADW_HEADER_BAR(header), g_layoutReset);
+    }
+
+    // On a narrow window the page buttons move to a bar at the bottom, as in GNOME apps.
+    GtkWidget* bottom = adw_view_switcher_bar_new();
+    adw_view_switcher_bar_set_stack(ADW_VIEW_SWITCHER_BAR(bottom), ADW_VIEW_STACK(stack));
+
+    GtkWidget* toolbar = adw_toolbar_view_new();
+    adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar), header);
+    if (GtkWidget* banner = crashlog::MakeBanner()) adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(toolbar), banner);
+    adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(toolbar), bottom);
+    adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(toolbar), stack);
+
+    A.toasts = adw_toast_overlay_new();
+    adw_toast_overlay_set_child(ADW_TOAST_OVERLAY(A.toasts), toolbar);
+    adw_application_window_set_content(ADW_APPLICATION_WINDOW(A.win), A.toasts);
+
+    // Five pages do not fit side by side under ~950 px: the header buttons then stack the icon over
+    // the label, and on a really narrow window they move to a bar at the bottom. The last matching
+    // breakpoint wins.
+    AdwBreakpoint* compact = adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 950sp"));
+    adw_breakpoint_add_setters(compact, G_OBJECT(switcher), "policy", ADW_VIEW_SWITCHER_POLICY_NARROW, nullptr);
+    adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(A.win), compact);
+    AdwBreakpoint* narrow = adw_breakpoint_new(adw_breakpoint_condition_parse("max-width: 720sp"));
+    adw_breakpoint_add_setters(narrow, G_OBJECT(bottom), "reveal", TRUE, G_OBJECT(switcher), "visible", FALSE, nullptr);
+    adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(A.win), narrow);
+
+    layout::Load();
+    // A working window: this start no longer counts as a failed one.
+    g_timeout_add_seconds(5, crashlog::StartedOk, nullptr);
+    UpdateCompositionVisibility();
+    g_signal_connect(A.win, "close-request", G_CALLBACK(OnClose), nullptr);
+    SyncTray();
+    if (g_startHidden && A.trayOn) {
+        // Started at login: stay in the tray. If no tray shows up within 20 s, show the window instead.
+        g_application_hold(G_APPLICATION(A.app));
+        g_held = true;
+        g_timeout_add_seconds(20, TrayWaitDone, nullptr);
+    } else {
+        gtk_window_present(GTK_WINDOW(A.win));
+    }
+    g_startHidden = false;
+    if (A.startHelperOnOpen && !HelperRunningNow()) StartHelper();
+
+    UpdateStatus();
+    g_timeout_add_seconds(1, OnTick, nullptr);
+    g_timeout_add(kPerfSampleMs, OnPerfTick, nullptr);
+    g_idle_add(OnFirstIdle, nullptr);  // after the window has painted
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // --minimized (the autostart entry): start in the tray. Taken out before GApplication sees it.
+    int kept = 1;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--minimized") == 0) g_startHidden = true;
+        else argv[kept++] = argv[i];
+    }
+    argc = kept;
+    argv[argc] = nullptr;
+    LoadConfig();
+    LoadGtkIni();
+    crashlog::Start();
+    // The environment wins over the stored config, the order the layer and the helper use.
+    const std::string shmEnv = Env("DLSSNR_SHM");
+    if (!shmEnv.empty()) A.shmPath = shmEnv;
+    if (A.shmPath.empty()) A.shmPath = ShmDefaultPath();
+    const std::string logEnv = Env("DLSSNR_LOG");
+    if (!logEnv.empty()) A.logPath = logEnv;
+    if (A.logPath.empty()) A.logPath = DefaultLogPath();
+    A.helperCli = FindHelperCli();
+    EnsureShm();
+    RestoreSettings();
+
+    A.app = adw_application_new("io.github.dlss5vklayer.gui", G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(A.app, "activate", G_CALLBACK(Activate), nullptr);
+    const int status = g_application_run(G_APPLICATION(A.app), argc, argv);
+    g_object_unref(A.app);
+    A.win = nullptr;
+    if (A.shmBase) munmap(A.shmBase, ShmTotalBytes());
+    return status;
+}

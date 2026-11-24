@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.3.2}
+%{!?dlssnr_version: %global dlssnr_version 0.4.0}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,15 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.4.0-1
+- First Enhanced release, on DLSS5VKLayer 0.3.2 (shared memory protocol v26).
+- Frame generation 2x (NVIDIA DLSS-G through the NGX core), paced half a frame before the real one,
+  also for streamed games and through the Steam Runtime container.
+- In-game OSD on F10: frame rate, 1% low, frame generation, GPU and CPU load, power, temperatures.
+- Pipelined path from DLSS5VKLayer-Plus (opt-in); compare key; in-game key labels.
+- New GTK4 / libadwaita window with tray, autostart, live performance graph, pacing card,
+  rearrangeable layout, logs and crash reports. See CHANGELOG.md.
+
 * Wed Sep 09 2026 DLSS5VKLayer - 0.2.5-6
 - doctor: list each NGX DLL separately with per-file status. nvngx_dlssnr.dll is
   required (error + hard stop if missing) while nvngx.dll and nvapi64.dll are

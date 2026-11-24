@@ -1,0 +1,84 @@
+#pragma once
+// The "DLSS5-VKLayer / NEURAL RENDERING ACTIVE" badge in the lower-left corner, and the
+// "DLSS5-NR ON / OFF" labels the toggle key shows in the same place.
+//
+// Drawn with no render pass and no storage usage on the swapchain: the corner it covers is blitted
+// into a small rgba16f image (a blit converts from any swapchain format the device can blit), one
+// compute pass lays the premultiplied badge over it, and it is blitted back. Everything is recorded
+// into the command buffer the composition already submits, so it costs no extra submit or wait.
+#include "../shader_vk.h"
+
+#include <string>
+#include <vector>
+
+namespace dlssnr {
+
+// What the badge says. Active is the panel shown when neural rendering starts; the others are the
+// in-game keys' labels (green letters with a silver border, no panel): NrOn / NrOff for the toggle key,
+// Compare* for the compare key.
+enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide };
+constexpr uint32_t kBadgeKinds = 6;
+
+class BadgeVk : public Shader_Vk {
+  public:
+    BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice device, VkPhysicalDevice physicalDevice,
+            VkFormat swapchainFormat, uint32_t swapchainWidth, uint32_t swapchainHeight,
+            BadgeKind kind = BadgeKind::Active, const std::string& hint = std::string());
+    ~BadgeVk() override;
+
+    bool Usable() const { return CanRender() && _ready; }
+    const char* Reason() const { return _reason; }
+
+    // Lays the badge over `image` at the given opacity (0..1). The image must be in
+    // PRESENT_SRC_KHR, and is left there.
+    bool Record(VkCommandBuffer cb, VkImage image, float fade);
+
+  private:
+    struct Constants {
+        uint32_t width;
+        uint32_t height;
+        float fade;
+        uint32_t pad;
+    };
+    // One dispatch a frame against at most three frames in flight; eight leaves headroom.
+    static constexpr uint32_t kSlots = 8;
+
+    bool MakeImage(VkFormat format, VkImageUsageFlags usage, VkImage* image, VkDeviceMemory* memory,
+                   VkImageView* view);
+    void Paint(std::vector<uint8_t>& rgba) const;
+    void PaintLabel(std::vector<uint8_t>& rgba) const;
+    const char* LabelText() const {
+        switch (_kind) {
+            case BadgeKind::NrOff: return "DLSS5-NR OFF";
+            case BadgeKind::CompareOff: return "COMPARE OFF";
+            case BadgeKind::CompareWipe: return "COMPARE WIPE";
+            case BadgeKind::CompareSide: return "COMPARE SIDE BY SIDE";
+            default: return "DLSS5-NR ON";
+        }
+    }
+
+    BadgeKind _kind = BadgeKind::Active;
+    std::string _hint;   // the Active badge's third line: the in-game keys, e.g. "F10 OSD STATS   F12 NR"
+    uint32_t _labelScale = 0, _outline = 0;   // toggle labels: font pixel and border width
+
+    bool _ready = false;
+    const char* _reason = "not built";
+    VkDeviceSize _slotStride = 0;
+    uint32_t _slot = 0;
+
+    uint32_t _scale = 1;           // font pixel size of the second line; the title is one larger
+    uint32_t _w = 0, _h = 0;       // badge size in pixels
+    int32_t _x = 0, _y = 0;        // where it sits on the swapchain image
+
+    VkImage _badge = VK_NULL_HANDLE;
+    VkDeviceMemory _badgeMem = VK_NULL_HANDLE;
+    VkImageView _badgeView = VK_NULL_HANDLE;
+    VkImage _region = VK_NULL_HANDLE;
+    VkDeviceMemory _regionMem = VK_NULL_HANDLE;
+    VkImageView _regionView = VK_NULL_HANDLE;
+    VkBuffer _staging = VK_NULL_HANDLE;
+    VkDeviceMemory _stagingMem = VK_NULL_HANDLE;
+    bool _uploaded = false;
+};
+
+}  // namespace dlssnr

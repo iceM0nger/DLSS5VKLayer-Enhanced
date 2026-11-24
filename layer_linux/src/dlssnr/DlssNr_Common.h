@@ -199,7 +199,25 @@ struct alignas(256) DlssNrConstants
     // How much of the relighting ratio comes from the neighbourhood. See ratioSmoothPercent.
     float RatioSmooth;
 
-
+    // v21, merged from DLSS5VKLayer-Plus. Appended after everything else so no earlier offset moves;
+    // the cbuffer declares them in the same order at the same place.
+    //
+    // Set when the model's answer is for an earlier frame than the one being written, which forces
+    // the additive path: the frame keeps its own pixels and only the edit is behind.
+    uint32_t Pipelined;
+    // Set when Motion holds a field mapping this frame back to the one the answer belongs to, so the
+    // stale pair can be sampled where this pixel was rather than where it is.
+    uint32_t ReprojectEdit;
+    // How far past its own neighbourhood's brightness a composed pixel may land on the pipelined
+    // path, as a fraction.
+    float GhostSlack;
+    // The radius, in uv, that splits a stale edit into the part that can ghost and the part that
+    // cannot. 0 applies the edit whole.
+    float EditBlurUv;
+    // Set when Motion's z channel says how far the displacement in x and y can be trusted.
+    uint32_t MotionConfident;
+    // Below this match confidence the measured displacement is ignored (no warp).
+    float MinConfidence;
 };
 
 class DlssNr_Common

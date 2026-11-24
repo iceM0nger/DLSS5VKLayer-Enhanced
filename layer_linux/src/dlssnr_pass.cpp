@@ -228,6 +228,32 @@ void DlssNrPass::WriteDescriptors(VkDescriptorSet set, VkDeviceSize constantOffs
     _vk->vkUpdateDescriptorSets(_device, (uint32_t) (sizeof(writes) / sizeof(writes[0])), writes, 0, nullptr);
 }
 
+bool DlssNrPass::ShaderHasPipelineConstants() {
+    // The largest member Offset decorated anywhere in the module. The constant block is the only
+    // block it declares; its last member was RatioSmooth at 104 and is MotionConfident at 124.
+    static const bool has = [] {
+        const size_t words = sizeof(dlssnr_spv) / 4;
+        if (words < 5) return false;
+        uint32_t maxOffset = 0;
+        size_t i = 5;
+        while (i < words) {
+            uint32_t w0 = 0;
+            std::memcpy(&w0, dlssnr_spv + i * 4, 4);
+            const uint32_t op = w0 & 0xFFFFu, n = w0 >> 16;
+            if (n == 0) break;
+            if (op == 72 /* OpMemberDecorate */ && n >= 5 && i + 4 < words) {
+                uint32_t deco = 0, value = 0;
+                std::memcpy(&deco, dlssnr_spv + (i + 3) * 4, 4);
+                std::memcpy(&value, dlssnr_spv + (i + 4) * 4, 4);
+                if (deco == 35 /* Offset */ && value > maxOffset) maxOffset = value;
+            }
+            i += n;
+        }
+        return maxOffset >= offsetof(DlssNrConstants, MinConfidence);
+    }();
+    return has;
+}
+
 bool DlssNrPass::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InConstants, uint32_t InThreadsX,
                           uint32_t InThreadsY, VkImageView InSource, VkImageView InModel, VkImageView InOriginal,
                           VkImageView InMotion, VkImageView InTarget, VkImageView InKeep, VkImageLayout InSourceLayout,

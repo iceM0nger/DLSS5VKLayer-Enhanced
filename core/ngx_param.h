@@ -20,45 +20,41 @@ struct OwnParam final : NVSDK_NGX_Parameter {
     };
     mutable std::map<std::string, ParamVal> m;
 
+    // Keyed per object (from DLSS5VKLayer-Plus): one set shared by every parameter block reported a
+    // key once for the whole process, so a key set after its first miss went on looking missing, and
+    // the denoiser's block and frame generation's could not be told apart.
     NVSDK_NGX_Result miss(const char* n) const {
-        static std::set<std::string> logged;
         if (n && logged.insert(n).second)
-            Log("[param-miss] DLL queried missing key: '%s'", n);
+            Log("[param-miss] params=%p (%zu keys held) queried missing key: '%s'", (const void*)this, m.size(), n);
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
+    mutable std::set<std::string> logged;
 
-    // Slot 0 (0x00)
     void NVSDK_CONV Set(const char* n, void* v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 4; x.p = v; x.u = (unsigned long long)v;
     }
-    // Slot 1 (0x08)
     void NVSDK_CONV Set(const char* n, unsigned long long v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 1; x.u = v; x.f = (float)v; x.d = (double)v;
     }
-    // Slot 2 (0x10)
     void NVSDK_CONV Set(const char* n, float v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 2; x.f = v; x.d = (double)v; x.u = (unsigned long long)v;
     }
-    // Slot 3 (0x18)
     void NVSDK_CONV Set(const char* n, double v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 3; x.d = v; x.f = (float)v; x.u = (unsigned long long)v;
     }
-    // Slot 4 (0x20)
     void NVSDK_CONV Set(const char* n, unsigned int v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 1; x.u = (unsigned long long)v; x.f = (float)v; x.d = (double)v;
     }
-    // Slot 5 (0x28)
     void NVSDK_CONV Set(const char* n, int v) override {
         if (!n) return;
         auto& x = m[n]; x = {}; x.kind = 1; x.u = (unsigned long long)(unsigned int)v; x.f = (float)v; x.d = (double)v;
     }
 
-    // Slot 6 (0x30)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, double* v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) return miss(n);
@@ -66,7 +62,6 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:double] '%s' -> %f", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 7 (0x38)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, unsigned long long* v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) return miss(n);
@@ -74,7 +69,6 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:ull] '%s' -> %llu", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 8 (0x40)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, void** v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) { *v = nullptr; return miss(n); }
@@ -82,15 +76,17 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:void*] '%s' -> %p", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 9 (0x48)
-    NVSDK_NGX_Result NVSDK_CONV GetReserved9(const char*, void*) const override {
+    // D3D resources: never used on this Vulkan path, kept so the slots line up.
+    void NVSDK_CONV Set(const char* n, NgxD3D12Resource* v) override { Set(n, (void*)v); }
+    void NVSDK_CONV Set(const char* n, NgxD3D11Resource* v) override { Set(n, (void*)v); }
+    NVSDK_NGX_Result NVSDK_CONV Get(const char*, NgxD3D12Resource** v) const override {
+        if (v) *v = nullptr;
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
-    // Slot 10 (0x50)
-    NVSDK_NGX_Result NVSDK_CONV GetReserved10(const char*, void*) const override {
+    NVSDK_NGX_Result NVSDK_CONV Get(const char*, NgxD3D11Resource** v) const override {
+        if (v) *v = nullptr;
         return NVSDK_NGX_Result_FAIL_InvalidParameter;
     }
-    // Slot 11 (0x58)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, int* v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) return miss(n);
@@ -98,7 +94,6 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:int] '%s' -> %d", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 12 (0x60)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, unsigned int* v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) return miss(n);
@@ -106,11 +101,6 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:uint] '%s' -> %u", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 13 (0x68)
-    NVSDK_NGX_Result NVSDK_CONV GetReserved13(const char*, void*) const override {
-        return NVSDK_NGX_Result_FAIL_InvalidParameter;
-    }
-    // Slot 14 (0x70)
     NVSDK_NGX_Result NVSDK_CONV Get(const char* n, float* v) const override {
         if (!n || !v) return NVSDK_NGX_Result_FAIL_InvalidParameter;
         auto it = m.find(n); if (it == m.end()) return miss(n);
@@ -118,10 +108,15 @@ struct OwnParam final : NVSDK_NGX_Parameter {
         if (Verbose()) Log("[param-get:float] '%s' -> %f", n, *v);
         return NVSDK_NGX_Result_Success;
     }
-    // Slot 15 (0x78)
+    // Values that survive a reset. (Plus added this because frame generation seemed to reset the
+    // block at the top of evaluate; that was a Get(ull) landing on the old, wrong Reset slot. Kept,
+    // harmless: nothing is persisted unless asked.)
+    std::map<std::string, ParamVal> sticky;
+    void Persist() { sticky = m; }
+
     void NVSDK_CONV Reset() override {
-        Log("[param-reset]");
-        m.clear();
+        Log("[param-reset] %zu keys cleared, %zu restored", m.size(), sticky.size());
+        m = sticky;
     }
 };
 

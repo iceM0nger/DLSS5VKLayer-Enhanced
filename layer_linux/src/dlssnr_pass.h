@@ -66,6 +66,12 @@ class DlssNrPass : public Shader_Vk {
     // Any of the four read views may be VK_NULL_HANDLE, in which case the dummy is bound; the two
     // written views may not, because a mode that writes nothing has no reason to run. This records
     // the dispatch and the barrier that follows it, not the transitions that got them there.
+    // Whether the embedded SPIR-V was built from a dlssnr.hlsl that declares the pipelined path's
+    // constants. The module is checked in pre-compiled and is not rebuilt by the build, so a source
+    // change without tools/gen_dlssnr_spv.sh leaves it stale -- harmless for the synchronous path,
+    // whose constants are a prefix of the new block, and wrong for the pipelined one.
+    static bool ShaderHasPipelineConstants();
+
     bool Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InConstants, uint32_t InThreadsX,
                   uint32_t InThreadsY, VkImageView InSource, VkImageView InModel, VkImageView InOriginal,
                   VkImageView InMotion, VkImageView InTarget, VkImageView InKeep,

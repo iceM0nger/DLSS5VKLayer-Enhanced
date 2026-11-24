@@ -737,6 +737,17 @@ cmd_start() {
   ( umask 077; touch "$shm" )
   chmod 600 "$shm" 2>/dev/null || true
   shm_control resume
+  # The saved settings, in-game keys included, as the window would put them back when it opens. Without
+  # this a helper started on its own runs on defaults whenever the header is fresh (after a reboot, or a
+  # protocol update). The window saves config.ini on every change, so it is current. DLSSNR_RESTORE=0
+  # skips it.
+  if [ "${DLSSNR_RESTORE:-1}" != "0" ] && [ -f "$CONFIG_FILE" ]; then
+    local restore_tool
+    restore_tool="$(detect_shmctl || true)"
+    if [ -n "$restore_tool" ]; then
+      "$restore_tool" "$shm" restore "$CONFIG_FILE" || echo "warning: could not restore the saved settings" >&2
+    fi
+  fi
 
   export WINEPREFIX="$WINE_PREFIX_DIR"
   export DLSSNR_SHM="$shm"

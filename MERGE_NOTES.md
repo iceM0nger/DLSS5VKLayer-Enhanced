@@ -1,0 +1,380 @@
+# DLSS5-NR-VKLayer Enhanced (folder: DLSS5VKLayer-Enhanced, was DLSS5VKLayer-Merged until 2026-11-24)
+
+Name, icon and logo (2026-11-23): the project is shown as **DLSS5-NR-VKLayer Enhanced** in both windows, the
+tray, the menu entries, the autostart entry and the in-game badge ("DLSS5-NR-VKLAYER / ENHANCED - NEURAL
+RENDERING ACTIVE"). Art in `packaging/icons/` (app icon, green and grey) and `packaging/logo/`; the GTK
+window embeds the same icon SVGs. The app id stays `io.github.dlss5vklayer.gui` (Better Blur rule, autostart),
+and file, library and command names are unchanged.
+The GTK window shows the logo across the top of Info (white lettering in dark style, dark lettering in light
+style; `packaging/logo/*-light.svg`) and the app icon in the header, green or grey with the helper.
+
+
+Base: `to-be-used/DLSS5VKLayer` (the stable original, SHM v20), copied unchanged.
+Ported in: the pipelined path from `to-be-used/DLSS5VKLayer-Plus`.
+Neither source folder is modified.
+
+## Rule of this merge
+
+With the pipelined path **off** (the default), the layer runs the original code path. The synchronous
+`RecordCompose`, the idle repaint, the dma-buf transport and all of the original's stability fixes are
+untouched. Everything new is opt-in.
+
+## Step 1 — pipelined path (done, not yet built or tested)
+
+| Area | Change |
+|---|---|
+| `common/shm_protocol.h` | v21. Ten `uint32` fields appended after `mvecPixelSize` (header 1968 → 2008 bytes; every older offset unchanged): `pipeline`, `settlePercent`, `ghostSlackPercent`, `editBlurMilli`, `publishStride`, `motionSmoothPercent`, `dbgDetectLo/Hi`, `dbgWrittenLo/Hi`. All 32-bit so GCC and MinGW agree on the layout. |
+| `layer_linux/src/motion/`, `crossfade/` | Copied from Plus (pre-compiled shader headers included). Added to `layer_linux/meson.build`. |
+| `dlssnr/dlssnr.hlsl`, `DlssNr_Common.h`, `DlssNr_Layout.h` | Plus's reprojection, staleness gate, edit split and neighbourhood bound. All gated on `gPipelined`/`gReprojectEdit`. New constants are **appended** at offsets 108–124. |
+| `composition.{h,cpp}` | Leg 1 split into `RecordGrab`/`RecordEncode`/`RecordSend` (`RecordCapture` still runs all three). New `EnsurePipeline`, `RecordKeepSent`, `AdoptSentProxy`, `RecordComposePipelined`. `Prepare` takes an optional "before rebuild" hook. |
+| `layer.cpp` | Non-blocking publish/collect transport, a 3-slot command-buffer ring, and `ProcessPresentPipelined`. The ring is drained before any rebuild, remap or dma-buf re-import, and when switching back to the sync path. |
+| `helper/main.cpp` | Round-trip timestamps, and the adaptive scene-cut baseline **only while pipelined** (normal mode keeps the original fixed-threshold detector; using the new one everywhere caused artefacts on moving objects in test 1). |
+| `gui/` | Cost group: *Run the model alongside the frame*, *Settle the edit*, *Steady the motion estimate*, *Gap between answers*. Saved in profiles. |
+
+### Plus bugs fixed in the port (not copied)
+
+- `RecordCompose`: an `if` with no body swallowed the white-point patch, then a second unreprojected
+  resolve ran. Here there is one resolve, and it is reprojected.
+- The release barrier for the imported answer named `SHADER_READ_ONLY` while the image was in
+  `TRANSFER_SRC`. Fixed.
+- `VK_SHARING_MODE_CONCURRENT` with no queue families, no cleanup after a failed allocation, and the
+  removed `kMinW/kMinH` floor: not ported. The original's versions are kept.
+- Settle ramp: the first fill is an exact copy, not a blend out of uninitialised memory. The ramp is
+  8-bit proxy only, because its shader declares `rgba8`.
+- Collect checks the answer's raster, byte count and transport against the current ones. A stale
+  answer after a resize is dropped, not copied into a smaller buffer.
+- The publish waits for every earlier ring submission, not only its own (a fence covers only its own
+  submit).
+- A pipelined request that never comes back times out like the sync path does (4× → helper treated as
+  gone, retry after 5 s).
+- Plus re-added `upgraded *= minLuma / sumLuma` (divides by a near-zero luminance). The original
+  removed it, and it stays removed.
+
+### Build
+
+The main shader is embedded pre-compiled, so **regenerate it first** (needs `dxc` or `glslc`):
+
+```bash
+tools/gen_dlssnr_spv.sh
+tools/meson-build.sh
+./local_install.sh
+```
+
+If the shader is not regenerated, the sync path still works and the pipelined path refuses to start.
+The log says `the embedded composition shader predates the pipelined path`.
+
+### Test
+
+1. Pipelined **off** (default): should behave exactly like the original. This is the regression
+   check.
+2. Turn it on in the GUI (Rendering → Cost), or launch with `DLSSNR_PIPELINE=1`. The log should show
+   `pipelined path ready ... motion estimate on` and `pipelined compose: reprojection on`.
+3. `DLSSNR_TIME=1` logs `[pipe]` answer age / round trip and `[gm]` motion readings.
+
+### Fixes after the first pipelined test (2026-11-23)
+
+- Menus and fades showed a shifted picture with an unshifted copy in a band along the edge. Two
+  causes: the raw-answer path fell back to the unshifted sample off the edge (it now clamps to the
+  edge), and low-confidence estimates still moved the picture. A new constant `MinConfidence`
+  (offset 128) skips the warp below `DLSSNR_GM_MIN_CONF` (hundredths, default 20; 0 = the Plus
+  behaviour). The shader must be regenerated.
+
+### Settings protection (2026-11-23)
+
+When two builds ran at once they re-initialised each other's header, and the GUI saved a half-reset
+header (all zeros) into config.ini. That turned "Apply the model's edit" off and reset Style.
+`ShmInitDefaults` now marks the header invalid first and valid last. The GUI only saves settings from
+a header that passes `ShmHeaderValid` (right magic and version, fully initialised); otherwise it keeps
+the settings already in config.ini.
+
+### Pipelined shaking (2026-11-23)
+
+Test in Atlas Fallen, Hellraiser: Revival and Onimusha: no ghosting with the box off; with it on, the
+picture still shook. Cause: the pipelined path presented the model's *answer* (1-3 frames old) as the
+whole picture, moved by one global translation. Parallax makes that impossible to line up, and it
+snapped on every new answer. Plus did the same. Now the current frame is the picture and only the
+model's edit is warped onto it (the shader's existing `gPipelined` edit path); `DLSSNR_PIPE_RAW=1`
+brings back the old behaviour. Layer-only change; the shader does not need regenerating. Confirmed by the user: no shaking, NR normal.
+
+### Helper stall after a swapchain rebuild (2026-11-23, diagnosis in progress)
+
+Seen once: right after the game rebuilt its swapchain (format 64 -> 44), a synchronous request
+(321288) never got an answer. The helper's heartbeat froze for more than 40 s, so it was stuck inside one
+frame. The helper log said nothing, because a slow frame logs nothing until it ends. A new helper
+process took over later.
+
+- Helper: a stall watch thread. Any frame running longer than 3 s is logged as
+  `[stall] frame N has run for X s and is still in: <step>` (repeated every 10 s), and
+  `[stall] frame N finished after X s` when it ends. Diagnostic only.
+- Layer: the pipelined publish also waits until the helper has finished *any* request
+  (`seq_resp >= seq_req`), not just its own. It used to publish over a timed-out synchronous request
+  that the helper was still reading.
+
+### "Layer active" badge (2026-11-23)
+
+The lower-left corner shows "DLSS5-VKLAYER / NEURAL RENDERING ACTIVE" for 10 s (1 s fade in, 1.5 s fade out)
+whenever neural rendering starts composing frames, and again after any gap of 2 s or more (F12, a helper
+restart, a stall that recovered). `DLSSNR_BADGE=0` turns it off. Not drawn on HDR swapchains.
+Files: `layer_linux/src/badge/` (`badge.comp`, `badge_vk.{h,cpp}`), recorded at the end of both compose
+paths in `layer.cpp`. The corner is blitted into an rgba16f image, a compute pass blends the badge over it,
+and it is blitted back, all in the same command buffer. The shader header is generated:
+`tools/gen_badge_spv.sh` writes `Badge_Shader_Vk.h` (needs glslc or glslangValidator) and must be run
+before the first build.
+
+Toggle key labels: pressing the toggle key (F12) shows "DLSS5-NR ON" or "DLSS5-NR OFF" in the same corner,
+in deep green letters (0.33, 0.55, 0) with a darker silver border (0.76 → 0.50 top to bottom), for 3 s (0.25 s fade in, 0.7 s fade out). The big badge stands down
+while a label shows, and is not repeated when the key turns NR back on. With NR off nothing else is
+submitted, so the label has its own 3-slot command-buffer ring per swapchain and takes the present's wait
+semaphores itself (`DrawToggleLabel` in `layer.cpp`). `DLSSNR_BADGE=0` turns the labels off too.
+
+### Compare key (2026-11-23, written, not yet built)
+
+A second in-game key, next to the toggle key: each press switches the compare view off, or back to the last
+compare mode used (wipe until one has been), and shows "COMPARE OFF", "COMPARE WIPE" or
+"COMPARE SIDE BY SIDE" in the same green-and-silver style for 3 s. Set it in either window
+(Inspect → Compare key), with `dlssnr-shmctl <shm> set comparekey <code>`, or with `DLSSNR_COMPARE_KEY=F11` in
+the launch options. The same key on both settings is ignored for compare.
+
+- **Shared memory v22**: `compareKey` appended at offset 2008 (header 2008 → 2012 bytes). Layer, helper,
+  both windows and the tools must all be rebuilt and installed together.
+- Badge: `BadgeKind` gained `CompareOff/Wipe/Side`, and the font gained W and B. The labels live in one
+  array per swapchain (`SwapchainState::labels`), indexed by kind.
+- Config key `set_compare_key` (both windows).
+
+## GTK4 / libadwaita interface (2026-11-23, written, not yet built)
+
+`gui_gtk/main.cpp`, binary `dlssnr_gui_gtk`, installed as `dlssnr-gui-gtk` with its own menu entry. The Qt
+window stays as it is. Both read and write the same shared header, `config.ini` and profiles. Styled like
+the user's ENV_MOD (libadwaita): a centred page switcher in the header, coloured sections of card rows with a
+coloured bar, a description under every setting, toasts, the system accent colour.
+
+- Header bar: Start/Stop helper (one button), the page switcher, and a status dot visible on every page.
+  Narrower than about 980 px, the page buttons move to a bar at the bottom.
+- **Info** (the main page) shows status only: a large status card, then game, process, resolution, swapchain format, HDR,
+  frame rate, layer time, transport (dma-buf or shared memory), the model's state, passes, model time,
+  answers per second, VRAM, runner, binaries, paths, protocol version.
+- Pages: Rendering (neural rendering, cost, motion, input), Composition (composition, color), Inspect (debug,
+  compare, toggle key, capture), Passes (per-pass overrides, one pass at a time), Profiles (list with Load /
+  Delete, save by name, defaults), Settings (runner, NGX binaries, rebuild spacing, appearance, maintenance).
+- Appearance: light/dark/system and background opacity 20-100% (the acrylic look). Same CSS as ENV_MOD;
+  the blur is the compositor's (KDE Blur, or Better Blur forced for `io.github.dlss5vklayer.gui`). Kept in
+  `~/.config/dlssnr/gtk.ini` with the window size, because the Qt window drops unknown keys from config.ini.
+- System tray and startup (Settings → System tray and startup), ported from ENV_MOD: a StatusNotifierItem
+  plus a dbusmenu menu over D-Bus with GIO only. The icon is green while the helper runs and grey when it is stopped,
+  and its tooltip shows the status and FPS. Left-click shows or hides the window. The menu has Open,
+  Start/Stop helper, Turn neural rendering on/off and Quit. Closing the window hides it to the tray and the
+  helper keeps running; Quit stops both. "Start at login" writes
+  `~/.config/autostart/io.github.dlss5vklayer.gui.desktop` (`--minimized`); with no tray after 20 s the
+  window shows anyway. Optional: start the helper when the app starts. The app writes its icon to
+  `~/.local/share/icons/hicolor/scalable/apps/`, and the menu entry is installed as `io.github.dlss5vklayer.gui.desktop`.
+- Also saves `set_colour_trust`, `set_ratio_smooth`, `set_motion_pixel_size`, which the Qt window never saved.
+- English only for now.
+- Optional in the build: needs GTK 4.12+ and libadwaita 1.4+; without them meson prints a message and skips it.
+
+## Frame generation, stage 1: does NVIDIA's model generate here? (2026-11-23, written, not yet built)
+
+Ported from DLSS5VKLayer-Plus: driving `nvngx_dlssg.dll` (feature 11) directly from the helper, through the
+same loader as the denoiser (`NgxSnippet::snippetName/featureId`), with Plus's discovered DLSS-G contract
+(`ApplyDlssgContract`, `NgxSetDlssgEval`, `NgxSetDlssgResources`, `NgxDlssgQuerySettings`) and the parameter
+block's per-object miss log and `Persist()` (frame generation resets the block inside evaluate).
+
+Test only, off unless the helper is started with `DLSSNR_MFG=1`: after each answer the helper runs frame
+generation between it and the previous answer, logs `[mfg] frame N: generated X% non-black ... MustCallEval=M,
+T ms` every 120 frames, and writes three samples next to the helper log: `mfg-1-real-before.ppm`,
+`mfg-2-generated.ppm`, `mfg-3-real-after.ppm`. Nothing generated is presented yet. 8-bit transport only.
+Options: `DLSSNR_MFG_TARGET_FPS` (default 120), `DLSSNR_MFG_FRAMES` (1-8), and Plus's `DLSSNR_MFG_CLAIM_ALL`,
+`DLSSNR_MFG_FAKE_REFLEX`, `DLSSNR_MFG_SLMODE`.
+
+Findings while bringing it up (2026-11-23):
+- `nvngx_dlssg.dll` refused every direct create with InvalidParameter before reading a key. Frame generation is
+  built through NGX's core, as Veyra-NRVideo does.
+- The core had never started in this project: the helper called `Init_ProjectID` with 7 of its 9 arguments
+  (PlatformError every time), and loaded `binaries\nvngx.dll`, a loader stub with no `_nvngx.dll` beside it.
+  For frame generation it now loads the prefix's `system32\_nvngx.dll` (the driver's core, placed by Proton)
+  and calls `Init_ProjectID_Ext(projectId, engine, engineVer, path, instance, pd, device, gipa, gdpa, version,
+  info)`. The order was read from the DLL's entry code (the stack slots each export reads); the core's own log
+  arrives through the feature info's callback as `[ngx-core]`. Result: `Init_ProjectID_Ext -> 0x1`.
+- With the core up, create failed on "EndpointCore::Create: Reflex Warp not supported": Plus claimed Reflex by
+  default. No longer claimed (`DLSSNR_MFG_FAKE_REFLEX=1` restores it).
+- **Working (2026-11-23):** with the claim gone, `core CreateFeature1 -> 0x1`, `MustCallEval=1`, and the generated
+  frame is a real picture (100% non-black, 1.2-1.6 ms per frame on an RTX 5080, 1920x1172, tested on chiaki-ng).
+  The first sample was a still menu: clean, not a copy of either real frame, halfway between them. Motion not yet
+  judged; samples are now taken as three sets (`mfg-a/b/c-*.ppm`, frames 60, 900, 1800; `DLSSNR_MFG_SAMPLE_AT`).
+- Motion test (game intro, 3440x1440, ~2.1 ms per frame): two near-identical real frames gave a badly torn generated
+  frame. Cause: **the NGX parameter vtable in `core/ngx_abi.h` was wrong**. MSVC puts overloaded virtuals in reverse
+  order; the old layout matched only at slots 0, 4 and 8-14, so every `Set(float)` went to the D3D11-resource setter
+  and was dropped (the motion-vector scale among them: half-pixel flow noise became half-screen motion), every
+  `Set(ull)` to the D3D12 one, and a `Get(ull)` hit what was taken for `Reset` (Plus's "reset inside evaluate").
+  Fixed to the real 17-slot order; `OwnParam` follows it. This also affects the denoiser's parameter block (the
+  snippet's own float/ull sets now land correctly): **re-check neural rendering after this build.**
+- The denoiser's path is unchanged throughout.
+
+- Resizes: chiaki-ng goes from its start screen (1920x1172) to the stream (1920x1080). Building a second frame
+  generation while the first existed hung in the core ("create"), and so did releasing the first ("release").
+  So it is now built once, at `DLSSNR_MFG_MAX` (default 3840x2160, or larger if the frame is), never released, and
+  each frame is described by the subrects (`NgxSnippet::fgSubW/H`, also the motion-vector scale); a size change
+  is a new subrect and a history reset. Samples read back only the frame-sized corner.
+- That was refused (2026-11-24): the core checks the subrect against the create size ("input color extent size
+  doesn't match the dimensions used to create the feature (actual input: 1920x1172, create-time: 3840x2160)").
+  Now the subrect is always the whole build surface; each frame and its motion field are copied into the
+  top-left corner over black (cleared again on a size change, with a history reset), and the output is cropped.
+  The default build size is 1920x1200 (both chiaki-ng sizes fit, a quarter of the 4K cost); `DLSSNR_MFG_MAX`
+  raises it.
+
+- **Stage 1 result (2026-11-24): works.** Built once at 1920x1200, chiaki-ng stream at 1920x1080 (KWin rule on):
+  7400+ evaluates with no failures, about 1.3 ms each (2.4 ms worst). In a moving sample (Ghost of Tsushima menu)
+  the generated frame differs from each real neighbour by half their difference (1.41 / 1.40 vs 2.40), and a
+  falling leaf is drawn sharp at the midpoint of its two real positions: true motion interpolation, not a blend.
+
+Stage 2, now that stage 1 shows real in-between frames: carry the generated frame back to the layer and present
+it between the real ones with even pacing (lsfg-vk style), then GUI controls (off / 2x / 3x / 4x).
+
+## Frame generation, stage 2: generated frames on screen (2026-11-24, written, not yet built)
+
+SHM v23 appends `fgMode` (0 off, 1 = 2x since the GUI switch; was 2 at first; the helper sets it at start under
+`DLSSNR_MFG=1`, `dlssnr-shmctl <shm> set fgmode 0|1` switches it live), the generated frame's dma-buf export
+(`genExportSeq/genPid/genFd/genGen`, echo `layerGenSeq`), `genReq` (the request whose generated frame is in the
+image, stored before `seq_resp`) and `layerGenFrames`.
+
+- Helper: `MfgStep` now returns whether this frame left a usable generated frame (an evaluate that was not the
+  history reset). When it did and the layer echoes the export, the top-left frame-sized corner of `fgInterp` is
+  copied into an exportable image (`EnsureGenOut`, like `EnsureAnswerOut`) in the same submit as the answer and
+  released to FOREIGN in GENERAL; `genReq` names the request.
+- Layer: one more swapchain image is asked for at creation while frame generation is wanted (`FrameGenWanted`:
+  `DLSSNR_MFG` in the program's env, else `fgMode`), falling back to the app's count if refused. The generated
+  frame is imported (`Composition::ImportGeneratedFd`, sRGB view on sRGB swapchains so the blit is identity) and,
+  on the synchronous path only, after the real frame is composed: acquire an image with timeout 0 (skip if none),
+  blit the generated frame in (scaled if the model raster differs), wait its fence, present it; then the real
+  present is held until half the measured gap between the app's presents (`DLSSNR_MFG_PACE` scales it, 0 = no
+  hold), slept outside the device lock.
+- Shown as is: it interpolates between model answers, while real frames are composed (frame + edit, compare
+  views, badge/labels). If the two differ visibly, that is the next thing to fix (run the composition on it).
+- Not on the pipelined path, HDR/float swapchains, or with more than one swapchain in a present.
+- First test (2026-11-24): 0 generated frames shown. chiaki-ng runs inside the Steam Runtime container (Faugus ->
+  umu-run -> pressure-vessel), where the layer cannot adopt the helper's dma-bufs (`layerProxySeq` and
+  `layerAnswerSeq` stayed 0; the whole session ran on the shared-memory transport), and the generated frame had
+  only the dma-buf route.
+- So v24 adds a third region to the shared-memory file (`kGenOffset`, `kGenFrame` = 8-bit max frame) and
+  `layerGenShm` / `genWhere` (1 dma-buf, 2 region) / `genW` / `genH`. Without the dma-buf the layer sets
+  `layerGenShm`; the helper reads `fgInterp`'s corner back (`MfgReadback`) and copies it into the region; the layer
+  maps it (`ShmMapGen`), copies it into a host staging buffer (`Composition::UploadGenerated`) and
+  `RecordGenerated` uploads and blits it. About 8 MB each way per 1080p frame.
+- Second test (2026-11-24): **works** -- 7993 generated frames shown on the chiaki-ng stream through shared memory,
+  felt smoother by the user. The "active" badge shimmered: it was drawn on real frames only, so it blinked at the
+  real frame rate. The generated frame now carries the badge and the in-game keys' labels too.
+
+## Frame generation switch in the GUI (2026-11-24, confirmed working: 120 FPS, "FG 2x" tag)
+
+Rendering -> "Frame generation" (Off / 2x), bound to `fgMode`, which is now 0 off / 1 2x (the helper turns any
+older 2 into 1); saved as `set_frame_generation`, so the launcher's restore applies it and `DLSSNR_MFG=1` is no
+longer needed. Info -> Neural rendering shows "Frame generation": off, the generated frames per second (from
+`layerGenFrames`), or why none are shown (pipelined). Switching off resets the model's history for the next on.
+The Performance card counts frames on screen -- the game's plus the generated ones (`layerGenFrames`) -- with a
+"60 from the game + 60 generated" subtitle; it showed 60 with 2x running (measured 59.5 generated/s besides).
+
+## Rearrange mode in the GTK window (2026-11-24, confirmed working: move, pair, resizable divider, jiggle)
+
+A pencil toggle in the header puts the window in Rearrange mode: every row added through `Append` is registered
+(`layout::Register`, id "page/section::row title") with a drag source and a drop target. Dropping on a row's top or
+bottom half puts the dragged row above or below it; on its left or right quarter, beside it on the same line (at
+most two per line; a pair is a holder `GtkListBoxRow` with the two rows in a horizontal box). Rows may move to other
+sections. The layout is a list of lines per section, saved to `~/.config/dlssnr/layout.ini` on every drop and
+applied at start (`layout::Load`); rows the file does not name stay in their own section, so new rows appear.
+"Reset layout" (shown in Rearrange mode) deletes the file. Section order is not editable yet.
+Tested by the user: moving and pairing work. Then: a pair is a `GtkPaned` (class `pairpane`) whose divider can be
+dragged in Rearrange mode only (its handle's can-target follows the mode); the split is kept as the left row's
+share (0.15-0.85, `layout::g_ratio`, keyed by the left row), re-applied when the width changes (`max-position`),
+and saved as a third `@0.620` token on the pair's line.
+Dividers are magnetic (confirmed): within 12 px of another divider's on-screen x (`gtk_widget_compute_point`) or
+of a neat split (1/4, 1/3, 1/2, 2/3, 3/4) they snap there. Shares are of the pair's full width -- GTK's
+max-position subtracts the right row's minimum width, which differs per row and left stacked dividers 2-3 px
+apart.
+Crash fixed (2026-11-24, from the core dump: `layout::OnPanedMoved`, `assertion 'GTK_IS_PANED' failed`): the
+divider list was cleared once per `RebuildAll`, which rebuilds twice, so the second pass left the first pass's
+destroyed dividers listed and the next drag or pencil click walked them. Now a divider leaves the list when its
+holder is dismantled (handlers disconnected first) and on `destroy`. Each half of a pair is also a one-row
+`GtkListBox` (class `pairlist`), as libadwaita requires ("AdwActionRow placed into GtkPaned, can only be placed
+into GtkListBox"); this also keeps row activation working in pairs.
+Aiming (user: "in some cases it is hard to put them where I want"): the drag image is a small blue chip with the
+row's name (Cairo -> `GdkMemoryTexture`) instead of a picture of the whole row, which covered the target; the
+window gets `layout-dragging` during a drag and the jiggle stops; the target lights up the half the row will take
+(gradient tint plus edge); a section's title or description takes a drop for the end of that section.
+
+## In-game OSD (2026-11-24, written, not yet built)
+
+SHM v26 appends `osdShown` and `osdKey` (default F10, `DLSSNR_OSD_KEY` wins; saved as `set_osd` /
+`set_osd_key`; shmctl `osd` / `osdkey`). `layer_linux/src/osd/osd_vk.*` is the badge's sibling: a top-left
+panel painted on the CPU (full 5x7 font: capitals, digits, `.,:%/+-=()|`, `^` = degree) into one of three
+staging buffers 4 times a second and blended with the badge's compute shader. `osd/sysstats.h` reads NVML
+(dlopen) and /proc/stat, RAPL package-0 and k10temp/coretemp on a thread of its own every 500 ms (started when
+the OSD first shows, joined in DestroyDevice). Lines: FPS (game + generated), frame time and 1% low, GPU % / W /
+degC / MHz, VRAM, CPU % / W / degC, NR and model time, FG / sync mode / resolution. Drawn in the label submit
+(`DrawToggleLabel`, so on composed and passed-through frames alike) and on generated frames. GTK: Inspect ->
+"In-game OSD" (switch) and an "OSD key" row under In-game key. Needs the swapchain's resources, which are made
+the first time neural rendering runs on it.
+First run: works (user screenshot). Then: a title row across both columns, "THIS IS YOUR PC STATS"
+(the numbers are this machine's, not the console's behind a stream); WORK (layer ms per frame and its share of the
+game's frame time) and PACE (the pacing hold and skipped frames) lines from the pacing card; up to 11 rows.
+"MODEL 0,0 MS" was the helper measuring the evaluate time only under DLSSNR_TIME=1 -- now always (the window's
+"Model time" had the same zero).
+Then (user's list): the OSD key row moved into Inspect -> In-game OSD under its switch; the "active" start badge
+has a third line with the in-game keys as set ("F10 OSD STATS   F12 NR ON/OFF   F11 COMPARE"; the badge font
+gained digits, J/Q/X/Z, '/' and ':'); and Composition, Passes and Profiles are one "Tuning" tab (five tabs; the
+header's compact breakpoint moved from 1250 to 950 sp). Rearrange layouts saved for those three pages fall
+back to the default, since their section keys are now "tuning/...".
+
+## Live FPS graph (2026-11-24, confirmed working)
+
+The FPS counter samples every 100 ms (was 250) over a half-second window (was one second) into 600 points (60 s);
+the numbers, the FG tag and the cards below change every third sample so they stay readable. The graph redraws
+on every display frame (`gtk_widget_add_tick_callback`) and slides by the time since the last sample, so it
+scrolls smoothly instead of stepping; the line is a Catmull-Rom curve and the newest value reaches the right edge.
+
+## Frame rate and pacing card (2026-11-24, confirmed working, with CPU gauge and power/temperature rows)
+
+Modelled on Veyra-NRVideo's card. SHM v25 appends `layerFrameP99Bits` (the slowest 1% of the last 240 present
+gaps, published every 30 frames; 1% low fps = 1000 / it), `layerHoldMsBits` (the pacing hold before a real frame
+after a generated one, smoothed), `layerGenSkipped` and `layerPassedThrough`. Info -> "Frame rate and pacing":
+game fps + 1% low, three Cairo gauges (processing = `layerMsBits`; GPU usage from NVML, `dlopen`ed so the window
+runs without it; load budget = processing / game frame time, green < 75 % < orange < 95 % < red), waiting to
+present, skipped frames, and the features in use.
+
+## Logs and crash reports (2026-11-24, built)
+
+- Layer: both sinks (`layer.cpp` Log, `log.h` for the composition) go through `dlssnr::OpenLayerLog` /
+  `WriteLogLine`: `DLSSNR_LOG` if set, else `~/.local/state/dlssnr/layer.log` (readable from programs in the
+  Steam Runtime container, which share the home folder but not a terminal), appended, each line with time, pid
+  and program name, rolled to `layer.log.old` past 8 MB; still echoed to stderr.
+- GTK window (`crashlog` in gui_gtk/main.cpp): `gui.log` with every GLib/GTK/libadwaita warning and critical
+  (`g_log_set_writer_func`, still forwarded to the journal) and, on SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT, the signal
+  and a `backtrace_symbols_fd` backtrace (program+offset; resolve with addr2line). The previous run's log is
+  `gui.log.old`. A crash leaves `gui.crashed`; the next start shows an AdwBanner with "Open log". `gui.starting`
+  counts starts that never ran 5 s; at two, `layout.ini` is moved to `layout.ini.crashed` (safe start, banner says
+  so). Settings -> Maintenance gains "Window log" and "Layer log" rows with Open.
+
+## Saved settings without the window (2026-11-24, confirmed working)
+
+Only the GTK window put `config.ini` back into the header, so a helper started on its own
+(`dlssnr-helper start`) on a fresh header -- after a reboot or a protocol bump -- ran on defaults: no in-game
+keys (`set_toggle_key`, `set_compare_key`), default style and so on. The settings table moved to
+`common/settings_table.h` (namespace `dlssnr_cfg`, locale-independent float parsing), shared by the GTK window
+and a new `dlssnr-shmctl <shm> restore <ini>`, which the launcher runs right after `resume` in `cmd_start`
+(`DLSSNR_RESTORE=0` skips it). The Qt window keeps its own table.
+
+## Streaming window rule (2026-11-24, written, not yet built)
+
+Settings -> "Streaming window" in the GTK window adds a KWin rule (group `dlssnr-chiaki-ng-size` in
+`~/.config/kwinrulesrc`, listed in `[General] rules`/`count`) that forces every window whose class contains
+"chiaki" to a fixed size (default 1920x1080) without a title bar, so the swapchain is that size. Written with
+`kwriteconfig6`/`kreadconfig6`, followed by `org.kde.KWin /KWin reconfigure` over D-Bus; switching it off
+deletes the keys and the list entry. Disabled when not on KDE or the tools are missing.
+Newer Plasma rewrites the file on load: `[General] rules=/count=` becomes `Order=`, and `noborder` becomes
+`decorationpolicy=none`. The code reads and writes whichever list the file has, and writes both border keys.
+Confirmed working on the user's Plasma: the stream and menu both came out at 1920x1080.
+
+## Not yet ported (later steps)
+
+- Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).
+- MFG frame generation: stage 1 (helper test) ported, see above; stage 2 (presenting) to do.
+- Plus's pacing statistics (`[pace]` percentiles).
+- GTK4 GUI: written (see above), waiting for the first build.

@@ -1,5 +1,5 @@
 project('dlss5vklayer', 'cpp',
-  version: '0.2.5',
+  version: '0.4.0',  # keep equal to common/version.h and packaging/*.spec
   default_options: [
     'cpp_std=c++17',
     'warning_level=3',
@@ -24,6 +24,7 @@ if host_system == 'linux' and host_cpu == 'x86_64'
   subdir('tools')
   subdir('translations')
   subdir('gui')
+  subdir('gui_gtk')
   subdir('test_gui')
 elif host_system == 'linux' and host_cpu in ['x86', 'i686']
   subdir('layer_linux')

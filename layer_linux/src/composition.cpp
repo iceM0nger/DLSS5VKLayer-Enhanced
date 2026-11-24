@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <unistd.h>
@@ -69,6 +70,16 @@ bool ColourIsLinearHdr(VkFormat swapchainFormat, uint32_t colourMode) {
 FrameSettings FrameSettings::Read(const ShmHeader* h) {
     FrameSettings s;
     if (!h) return s;
+    // DLSSNR_PIPELINE overrides the header either way, so it can be set in a launch option without
+    // the interface being involved -- and so a game can be started with it off when the header says
+    // on, which is the shape a bug report needs.
+    {
+        static const int forced = [] {
+            const char* v = getenv("DLSSNR_PIPELINE");
+            return v && *v ? (v[0] == '1' ? 1 : 0) : -1;
+        }();
+        s.pipelined = forced >= 0 ? (forced == 1) : ShmPipelined(h);
+    }
     s.transferStrength = BitsToFloat(h->transferStrengthBits.load());
     s.colourStrength = BitsToFloat(h->colourStrengthBits.load());
     s.maxRatio = BitsToFloat(h->maxRatioBits.load());
@@ -86,14 +97,18 @@ FrameSettings FrameSettings::Read(const ShmHeader* h) {
     s.downscaler = h->scalingDownscaler.load();
     s.compositionBypass = h->compositionBypass.load();
     {
+        const uint32_t pct = h->settlePercent.load();
+        s.settleRate = float(pct > 100 ? 100 : pct) / 100.0f;
         // DLSSNR_SETTLE, in the same hundredths, so the ramp can be swept from a launch option --
         // including back to 100, which is the behaviour before it existed.
         static const int forced = [] {
             const char* v = getenv("DLSSNR_SETTLE");
             return v && *v ? atoi(v) : -1;
         }();
+        if (forced >= 0) s.settleRate = float(forced > 100 ? 100 : forced) / 100.0f;
     }
     {
+        s.ghostSlack = float(h->ghostSlackPercent.load()) / 100.0f;
         static const int forced = [] {
             const char* v = getenv("DLSSNR_GHOST_SLACK");
             return v && *v ? atoi(v) : -1;
@@ -120,6 +135,7 @@ FrameSettings FrameSettings::Read(const ShmHeader* h) {
         if (!std::isfinite(s.colourTrust) || s.colourTrust < 0.0f) s.colourTrust = 1.0f;
         if (s.colourTrust > 8.0f) s.colourTrust = 8.0f;
 
+        s.motionSmooth = float(h->motionSmoothPercent.load()) / 100.0f;
         static const int forced = [] {
             const char* v = getenv("DLSSNR_MOTION_SMOOTH");
             return v && *v ? atoi(v) : -1;
@@ -129,6 +145,7 @@ FrameSettings FrameSettings::Read(const ShmHeader* h) {
         if (s.motionSmooth > 1.0f) s.motionSmooth = 1.0f;
     }
     {
+        s.editBlur = float(h->editBlurMilli.load()) / 1000.0f;
         static const int forced = [] {
             const char* v = getenv("DLSSNR_EDIT_BLUR");
             return v && *v ? atoi(v) : -1;
@@ -204,6 +221,8 @@ Composition::~Composition() {
 }
 
 void Composition::DropAll() {
+    DropPipeline();
+    _pipeTried = false;
     DropImage(_frame);
     DropImage(_keep);
     DropImage(_proxy);
@@ -695,7 +714,8 @@ void Composition::ModelExtent(uint32_t width, uint32_t height, const FrameSettin
 }
 
 bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFormat, const FrameSettings& s,
-                          bool linearHdr, bool hdrProxy, uint32_t hdrTransfer) {
+                          bool linearHdr, bool hdrProxy, uint32_t hdrTransfer,
+                          const std::function<void()>& beforeRebuild) {
     if (!_usable) return false;
 
     VkFormat work = CompositionFormat(swapchainFormat);
@@ -800,6 +820,10 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
     // swapchain image instead -- and on a repaint that image holds the previous composed output, so
     // the edit lands on top of the edit. Resetting the settings on a paused picture did exactly that,
     // because a reset changes the model's raster.
+    // Everything below destroys the current surfaces, and a caller with work still in flight against
+    // them has to be told first.
+    if (beforeRebuild && _frame.image) beforeRebuild();
+
     const bool keepFrame = _frameCaptured && _frame.image && _width == width && _height == height &&
                            _workFormat == work;
     Image savedFrame{};
@@ -836,7 +860,7 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
         (keepFrame || MakeImage(_frame, width, height, work, sampled | dst)) &&
         MakeImage(_keep, width, height, _keepFormat, sampled | storage) &&
         MakeImage(_proxy, width, height, proxyFormat, sampled | storage | src) &&
-        MakeImage(_model, modelW, modelH, proxyFormat, sampled | src | dst) &&
+        MakeImage(_model, modelW, modelH, proxyFormat, sampled | storage | src | dst) &&
         MakeImage(_composed, width, height, work, storage | src);
 
     // The transport pair is sized to the model raster and rebuilt against whatever mapping is
@@ -1067,10 +1091,219 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
 void Composition::DropXfer() {
     // The answer surface is sampled by submitted resolves, so nothing may be in flight when it
     // goes away. This runs on channel loss and on teardown, not per frame -- the wait is free.
-    if ((_proxyXfer.image || _answerXfer.image) && _vk && _vk->vkDeviceWaitIdle)
+    if ((_proxyXfer.image || _answerXfer.image || _genXfer.image) && _vk && _vk->vkDeviceWaitIdle)
         _vk->vkDeviceWaitIdle(_device);
     DropImage(_proxyXfer);
     DropImage(_answerXfer);
+    DropImage(_genXfer);
+    DropImage(_genLocal);
+    DropHostBuffer(_genStaging);
+    _genSource = 0;
+}
+
+static bool IsSrgbFormat(VkFormat f) {
+    return f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+static bool IsFloatFormat(VkFormat f) {
+    return f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT ||
+           f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+}
+
+bool Composition::CanShowGenerated() const {
+    return !_linearHdr && !_hdrProxy && !IsFloatFormat(_swapchainFormat);
+}
+
+bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
+    if (fd < 0 || !_vk->vkAllocateMemory || !w || !h) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    if (_genXfer.image && _vk->vkDeviceWaitIdle) _vk->vkDeviceWaitIdle(_device);
+    DropImage(_genXfer);
+
+    // The bytes are the answer's: the frame as it was read from the swapchain, already in its
+    // encoding. On an sRGB swapchain the image says sRGB too, so the blit into the swapchain decodes
+    // and re-encodes the same curve and the bytes arrive unchanged; on a UNORM one nothing converts.
+    VkExternalMemoryImageCreateInfo ext{};
+    ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.pNext = &ext;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = IsSrgbFormat(_swapchainFormat) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = { w, h, 1 };
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (_vk->vkCreateImage(_device, &ci, nullptr, &_genXfer.image) != VK_SUCCESS) {
+        close(fd);
+        return false;
+    }
+    _genXfer.format = ci.format;
+    _genXfer.width = w;
+    _genXfer.height = h;
+    VkMemoryRequirements req{};
+    _vk->vkGetImageMemoryRequirements(_device, _genXfer.image, &req);
+    if (!ImportFdMemory(fd, _genXfer.image, req, &_genXfer.memory)) {
+        DropImage(_genXfer);
+        close(fd);
+        return false;
+    }
+    close(fd);
+    _genXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    Log("[comp] generated frame imported at %ux%u (dma-buf, %s)", w, h,
+        ci.format == VK_FORMAT_R8G8B8A8_SRGB ? "sRGB" : "UNORM");
+    return true;
+}
+
+bool Composition::UploadGenerated(const void* pixels, uint32_t w, uint32_t h) {
+    _genSource = 0;
+    if (!pixels || !w || !h || !CanShowGenerated()) return false;
+    const VkFormat fmt = IsSrgbFormat(_swapchainFormat) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    const size_t bytes = size_t(w) * h * 4;
+    if (!_genLocal.image || _genLocal.width != w || _genLocal.height != h || _genLocal.format != fmt) {
+        if (_genLocal.image && _vk->vkDeviceWaitIdle) _vk->vkDeviceWaitIdle(_device);
+        DropImage(_genLocal);
+        if (!MakeImage(_genLocal, w, h, fmt, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                                VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            Log("[comp] could not make the image for generated frames (%ux%u)", w, h);
+            return false;
+        }
+        Log("[comp] generated frames through shared memory at %ux%u (%s)", w, h,
+            fmt == VK_FORMAT_R8G8B8A8_SRGB ? "sRGB" : "UNORM");
+    }
+    if (_genStaging.size < bytes &&
+        !MakeHostBuffer(_genStaging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+        Log("[comp] could not make the staging buffer for generated frames");
+        return false;
+    }
+    // The previous frame's upload is finished: the layer waits for the generated frame's copy
+    // before it presents it.
+    std::memcpy(_genStaging.mapped, pixels, bytes);
+    _genSource = 2;
+    return true;
+}
+
+bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
+    const int source = _genSource;
+    _genSource = 0;
+    if (!CanShowGenerated()) return false;
+    if (source == 2) {
+        const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        VkImageMemoryBarrier up{};
+        up.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        up.srcAccessMask = 0;
+        up.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        up.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        up.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        up.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        up.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        up.image = _genLocal.image;
+        up.subresourceRange = range;
+        VkImageMemoryBarrier sw = up;
+        sw.image = swapchainImage;
+        VkImageMemoryBarrier pre[2] = { up, sw };
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
+        VkBufferImageCopy region{};
+        region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        region.imageExtent = { _genLocal.width, _genLocal.height, 1 };
+        _vk->vkCmdCopyBufferToImage(cb, _genStaging.buffer, _genLocal.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    1, &region);
+        VkImageMemoryBarrier toSrc = up;
+        toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                                  0, nullptr, 1, &toSrc);
+        VkImageBlit b{};
+        b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        b.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        b.srcOffsets[1] = { (int32_t) _genLocal.width, (int32_t) _genLocal.height, 1 };
+        b.dstOffsets[1] = { (int32_t) _width, (int32_t) _height, 1 };
+        const bool same = _genLocal.width == _width && _genLocal.height == _height;
+        _vk->vkCmdBlitImage(cb, _genLocal.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        VkImageMemoryBarrier present{};
+        present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        present.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        present.image = swapchainImage;
+        present.subresourceRange = range;
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                  nullptr, 0, nullptr, 1, &present);
+        _genLocal.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        return true;
+    }
+    if (source != 1 || !GeneratedImported()) return false;
+    const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    // From the helper (it released the image to FOREIGN in GENERAL), and the freshly acquired
+    // swapchain image, whose old contents are not wanted.
+    VkImageMemoryBarrier in[2]{};
+    in[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    in[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    in[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    in[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    in[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    in[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    in[0].image = _genXfer.image;
+    in[0].subresourceRange = range;
+    in[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    in[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    in[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    in[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    in[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    in[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    in[1].image = swapchainImage;
+    in[1].subresourceRange = range;
+    _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                              0, nullptr, 2, in);
+
+    // A blit: it converts the channel order to the swapchain's and scales when the model ran at
+    // another raster than the swapchain.
+    VkImageBlit b{};
+    b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    b.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    b.srcOffsets[1] = { (int32_t) _genXfer.width, (int32_t) _genXfer.height, 1 };
+    b.dstOffsets[1] = { (int32_t) _width, (int32_t) _height, 1 };
+    const bool same = _genXfer.width == _width && _genXfer.height == _height;
+    _vk->vkCmdBlitImage(cb, _genXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+
+    // The swapchain image to presentation, and the generated frame back to the helper.
+    VkImageMemoryBarrier out[2]{};
+    out[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    out[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    out[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    out[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    out[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    out[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    out[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    out[0].image = swapchainImage;
+    out[0].subresourceRange = range;
+    out[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    out[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    out[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    out[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    out[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    out[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    out[1].image = _genXfer.image;
+    out[1].subresourceRange = range;
+    _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                              nullptr, 0, nullptr, 2, out);
+    _genXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
 }
 void Composition::Transition(VkCommandBuffer cb, Image& img, VkImageLayout to) {
     if (img.layout == to) return;
@@ -1218,6 +1451,11 @@ bool Composition::RecordRestore(VkCommandBuffer cb, VkImage swapchainImage) {
 }
 
 bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s) {
+    return RecordGrab(cb, swapchainImage, s) && RecordEncode(cb, s) && RecordSend(cb, s);
+}
+
+// Take this frame's untouched pixels, and nothing else.
+bool Composition::RecordGrab(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s) {
     if (!_usable || !_frame.image) return false;
 
     // Frame hold, on the edge rather than the level, so the white point is snapshotted once at the
@@ -1253,6 +1491,12 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
                             VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         _frameCaptured = true;
     }
+    return true;
+}
+
+// Encode and meter: reads _frame, writes _proxy, _keep and the meter.
+bool Composition::RecordEncode(VkCommandBuffer cb, const FrameSettings& s) {
+    if (!_usable || !_frame.image) return false;
 
     Transition(cb, _frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Transition(cb, _proxy, VK_IMAGE_LAYOUT_GENERAL);
@@ -1321,6 +1565,13 @@ bool Composition::RecordCapture(VkCommandBuffer cb, VkImage swapchainImage, cons
         }
         Transition(cb, _keep, VK_IMAGE_LAYOUT_GENERAL);
     }
+
+    return true;
+}
+
+// The working raster and the copy out to the helper: reads _proxy, writes _work and the transport.
+bool Composition::RecordSend(VkCommandBuffer cb, const FrameSettings& s) {
+    if (!_usable || !_frame.image) return false;
 
     // What the model is actually handed: the full-resolution proxy, or a reduction of it.
     Image* source = &_proxy;
@@ -1550,6 +1801,358 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
 
     // The pair, taken here because this is the one place that holds both the frame as the game
     // presented it and the frame the model edited, for the same frame.
+    _captureRecorded = false;
+    if (_capture.Active()) {
+        const size_t bytes = size_t(_width) * _height * (_workFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);
+        if (_captureBuf.buffer || MakeHostBuffer(_captureBuf, bytes * 2, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+            Transition(cb, _frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            Transition(cb, _composed, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy r{};
+            r.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            r.imageExtent = { _width, _height, 1 };
+            _vk->vkCmdCopyImageToBuffer(cb, _frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        _captureBuf.buffer, 1, &r);
+            r.bufferOffset = bytes;
+            _vk->vkCmdCopyImageToBuffer(cb, _composed.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                        _captureBuf.buffer, 1, &r);
+            _captureRecorded = true;
+        }
+    }
+
+    // The keep is written by the next encode, so it goes back to where that dispatch expects it.
+    Transition(cb, _keep, VK_IMAGE_LAYOUT_GENERAL);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// The pipelined path (ported from DLSS5VKLayer-Plus)
+// ---------------------------------------------------------------------------
+// Running the round trip alongside the frame instead of in front of it. The model's answer is then a
+// few frames old when it lands, so it is moved by the layer's own global-motion estimate to where its
+// content has got to, and composed onto the frame being presented. Everything here is allocated on
+// first use and dropped with every other surface; with the path off none of it exists.
+//
+// Differences from the Plus branch, all deliberate:
+//  - the synchronous RecordCompose is untouched and this is a function of its own, so turning the
+//    path off is exactly the original behaviour rather than a second branch through shared code;
+//  - the imported answer is released back to the helper with the layout it is actually in
+//    (TRANSFER_SRC), where Plus named SHADER_READ_ONLY;
+//  - the one resolve dispatch is the reprojected one -- Plus recorded a second, unreprojected
+//    dispatch over it, and an if with no body swallowed the white-point patch between them;
+//  - the settle ramp's first fill is an exact copy rather than a blend out of uninitialised memory,
+//    and the ramp is only used on the 8-bit proxy, which is the format its shader declares.
+bool Composition::EnsurePipeline() {
+    if (!_usable || !_frame.image || !_proxy.image || !_model.image) return false;
+    if (_pipeTried) return _pipeReady;
+    _pipeTried = true;
+
+    if (!DlssNrPass::ShaderHasPipelineConstants()) {
+        Log("[comp] the embedded composition shader predates the pipelined path; run "
+            "tools/gen_dlssnr_spv.sh and rebuild. Staying in front of the frame.");
+        return false;
+    }
+
+    const VkFormat proxyFormat = _proxy.format;
+    const VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkImageUsageFlags dst = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    // _proxyFlight and _proxyTarget trade places when an answer lands, so they are built identically.
+    bool ok = MakeImage(_proxySent, _width, _height, proxyFormat, sampled | storage | dst) &&
+              MakeImage(_proxyFlight, _width, _height, proxyFormat, sampled | dst) &&
+              MakeImage(_proxyTarget, _width, _height, proxyFormat, sampled | dst) &&
+              MakeImage(_modelTarget, _modelW, _modelH, proxyFormat, sampled | dst);
+    if (ok && _work.image) {
+        ok = MakeImage(_workSent, _modelW, _modelH, proxyFormat, sampled | storage | dst) &&
+             MakeImage(_workFlight, _modelW, _modelH, proxyFormat, sampled | dst) &&
+             MakeImage(_workTarget, _modelW, _modelH, proxyFormat, sampled | dst);
+    }
+    if (!ok) {
+        Log("[comp] the pipelined surfaces could not be allocated; the round trip stays in front of "
+            "the frame");
+        DropPipeline();
+        return false;
+    }
+
+    _globalMotion = std::make_unique<GlobalMotionVk>(_vk, _instance, _device, _physicalDevice, _width, _height);
+    if (!_globalMotion->CanRender()) {
+        Log("[comp] the global motion estimate could not be built");
+        _globalMotion.reset();
+    }
+
+    // The ramp's shader declares its storage image rgba8, so it only runs on the 8-bit proxy. On the
+    // float16 proxy a new answer is taken whole, which is what a settle of 100 does anyway.
+    if (!_hdrProxy) {
+        _crossfade = std::make_unique<CrossfadeVk>(_vk, _instance, _device, _physicalDevice);
+        if (!_crossfade->CanRender()) {
+            Log("[comp] the settle blend could not be built; a new answer will be taken whole");
+            _crossfade.reset();
+        }
+    }
+
+    _pipeReady = true;
+    _settled = _targetValid = _flightValid = false;
+    Log("[comp] pipelined path ready (%ux%u, model %ux%u, motion estimate %s, settle ramp %s)", _width,
+        _height, _modelW, _modelH, _globalMotion ? "on" : "unavailable", _crossfade ? "on" : "off");
+    return true;
+}
+
+void Composition::DropPipeline() {
+    DropImage(_proxySent);
+    DropImage(_workSent);
+    DropImage(_proxyFlight);
+    DropImage(_workFlight);
+    DropImage(_proxyTarget);
+    DropImage(_workTarget);
+    DropImage(_modelTarget);
+    _crossfade.reset();
+    _globalMotion.reset();
+    _pipeReady = false;
+    _settled = _targetValid = _flightValid = false;
+    _answerAge = _ageFrames = 1.0f;
+}
+
+// Put aside the picture the model is being shown, so the answer can be differenced against it rather
+// than against whatever the encode has written by the time it comes back.
+bool Composition::RecordKeepSent(VkCommandBuffer cb) {
+    if (!_usable || !_pipeReady || !_proxyFlight.image) return false;
+
+    const auto copy = [&](Image& from, Image& to) {
+        Transition(cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        Transition(cb, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageCopy r{};
+        r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        r.extent = { from.width, from.height, 1 };
+        _vk->vkCmdCopyImage(cb, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        Transition(cb, to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+    copy(_proxy, _proxyFlight);
+    if (_work.image && _workFlight.image) copy(_work, _workFlight);
+    _flightValid = true;
+    return true;
+}
+
+bool Composition::RecordComposePipelined(VkCommandBuffer cb, VkImage swapchainImage, const FrameSettings& s,
+                                         bool refreshModel) {
+    if (!_usable || !_composed.image || !_pipeReady || !_targetValid) return false;
+
+    // Take the answer that just arrived into _modelTarget, which is what the running pair walks
+    // toward. One device-side copy on the frames an answer actually lands, a few a second.
+    const bool dmaAnswer = AnswerViaFd();
+    if (refreshModel) {
+        Transition(cb, _modelTarget, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (dmaAnswer) {
+            // Acquire from FOREIGN: the helper released this image before it answered.
+            VkImageMemoryBarrier acq{};
+            acq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            acq.srcAccessMask = 0;
+            acq.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            acq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            acq.image = _answerXfer.image;
+            acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                      0, nullptr, 0, nullptr, 1, &acq);
+
+            VkImageCopy r{};
+            r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            r.extent = { _modelW, _modelH, 1 };
+            _vk->vkCmdCopyImage(cb, _answerXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _modelTarget.image,
+                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+
+            // And straight back. This copy is the only read of it on this path, and it is in
+            // TRANSFER_SRC -- the layout the release has to name.
+            VkImageMemoryBarrier rel{};
+            rel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            rel.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            rel.dstAccessMask = 0;
+            rel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            rel.image = _answerXfer.image;
+            rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                      0, nullptr, 0, nullptr, 1, &rel);
+            _answerXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        } else {
+            VkBufferImageCopy region{};
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            region.imageExtent = { _modelW, _modelH, 1 };
+            _vk->vkCmdCopyBufferToImage(cb, _upload.buffer, _modelTarget.image,
+                                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        }
+        _ageFrames = _answerAge;
+    } else {
+        _ageFrames += 1.0f;
+    }
+    Transition(cb, _modelTarget, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    Image* answer = &_modelTarget;
+    Image* source = _workTarget.image ? &_workTarget : &_proxyTarget;
+    Image* stale = &_proxyTarget;
+
+    // Walk the running pair toward the pair that arrived instead of replacing it. Blending both
+    // terms by the same fraction blends their difference, which is the edit, so the step between
+    // answers becomes a ramp. At a settle of 100 the blend is the identity and is not run at all.
+    if (_crossfade && s.settleRate < 0.999f) {
+        if (!_settled) {
+            // The first time there is nothing behind the target to come from: take it exactly.
+            const auto fill = [&](Image& from, Image& to) {
+                Transition(cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                Transition(cb, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                VkImageCopy r{};
+                r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                r.extent = { from.width, from.height, 1 };
+                _vk->vkCmdCopyImage(cb, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            };
+            fill(_proxyTarget, _proxySent);
+            fill(_modelTarget, _model);
+            if (_workTarget.image && _workSent.image) fill(_workTarget, _workSent);
+            _settled = true;
+        } else {
+            const float alpha = std::min(std::max(s.settleRate, 0.0f), 1.0f);
+            Transition(cb, _proxyTarget, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            Transition(cb, _proxySent, VK_IMAGE_LAYOUT_GENERAL);
+            if (!_crossfade->Dispatch(cb, _proxyTarget.view, _proxySent.view, _width, _height, alpha))
+                return false;
+            Transition(cb, _modelTarget, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            Transition(cb, _model, VK_IMAGE_LAYOUT_GENERAL);
+            if (!_crossfade->Dispatch(cb, _modelTarget.view, _model.view, _modelW, _modelH, alpha))
+                return false;
+            if (_workTarget.image && _workSent.image) {
+                Transition(cb, _workTarget, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                Transition(cb, _workSent, VK_IMAGE_LAYOUT_GENERAL);
+                if (!_crossfade->Dispatch(cb, _workTarget.view, _workSent.view, _modelW, _modelH, alpha))
+                    return false;
+            }
+        }
+        answer = &_model;
+        source = _workSent.image ? &_workSent : &_proxySent;
+        stale = &_proxySent;
+    } else {
+        // Not ramping, so the pair behind the ramp goes stale. Said, so that turning the ramp back on
+        // starts with an exact fill rather than a blend toward a picture from before.
+        _settled = false;
+    }
+
+    // Supersampled: the answer is averaged back to the frame's size, and the frame-sized stale proxy
+    // is what it is differenced against.
+    if (_superSample) {
+        Transition(cb, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Transition(cb, _modelNative, VK_IMAGE_LAYOUT_GENERAL);
+        if (!_superDown->Dispatch(cb, answer->view, _modelNative.view, _modelW, _modelH, _width, _height))
+            return false;
+        Transition(cb, _modelNative, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        answer = &_modelNative;
+        source = stale;
+    }
+
+    Transition(cb, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cb, *source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cb, _keep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Transition(cb, _composed, VK_IMAGE_LAYOUT_GENERAL);
+
+    // How far the picture has moved since the frame this answer belongs to. Both ends of that
+    // interval are here: the proxy kept aside when the request went out, and the one just encoded.
+    bool globalMotion = false;
+    if (_globalMotion) {
+        Transition(cb, _proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Transition(cb, *stale, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        globalMotion = _globalMotion->Record(cb, _proxy.view, stale->view, refreshModel, _ageFrames,
+                                             s.motionSmooth);
+        if (globalMotion) {
+            if (TimeEnabled()) {
+                float v[4] = {};
+                uint32_t at = 0, age = 0;
+                if (_globalMotion->ReadLast(v, &at, &age)) {
+                    static uint32_t last = 0;
+                    static int n = 0;
+                    if (++n % TimeInterval() == 0) {
+                        const uint32_t gap = last ? at - last : 1u;
+                        Log("[gm] frame %u (+%u, read %u later): %.2f, %.2f px, confidence %.3f%s", at, gap, age,
+                            v[0], v[1], v[2], gap == 1u ? "" : "  <-- readings lost");
+                    }
+                    last = at;
+                }
+                _globalMotion->RecordReadback(cb);
+            }
+            _globalMotion->BarrierResultForRead(cb);
+        }
+    }
+
+    DlssNrConstants res = BaseConstants(s);
+    res.Mode = DlssNrMode_Resolve;
+    res.Width = _width;
+    res.Height = _height;
+    res.Pipelined = 1u;
+    res.GhostSlack = s.ghostSlack;
+    res.EditBlurUv = s.editBlur;
+    VkImageView motionView = VK_NULL_HANDLE;
+    if (globalMotion) {
+        // One texel, sampled everywhere: a global translation expressed as a motion field, already in
+        // the frame's own pixels.
+        motionView = _globalMotion->ResultView();
+        res.ReprojectEdit = 1u;
+        res.MotionConfident = 1u;
+        // DLSSNR_GM_MIN_CONF, in hundredths: below it the estimate is treated as a guess and the
+        // picture is not moved. 20 by default; 0 restores the Plus behaviour.
+        static const float minConf = [] {
+            const char* v = getenv("DLSSNR_GM_MIN_CONF");
+            const int pct = v && *v ? atoi(v) : 20;
+            return float(pct < 0 ? 0 : (pct > 100 ? 100 : pct)) / 100.0f;
+        }();
+        res.MinConfidence = minConf;
+        res.MvScaleX = 1.0f;
+        res.MvScaleY = 1.0f;
+        res.GuideWidth = _width;
+        res.GuideHeight = _height;
+    }
+    {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            Log("[comp] pipelined compose: reprojection %s", globalMotion ? "on" : "OFF");
+        }
+    }
+
+    // The white-point patch, exactly as on the synchronous path.
+    if (_meterGpu && s.whitePointSource == kWhitePointMeasured) {
+        const VkDeviceSize slotOff = _pass->ConstantSlotStride() * _pass->NextConstantSlot() +
+                                     offsetof(DlssNrConstants, WhitePoint);
+        const VkBufferCopy patch{ kMeterResolvedOffset, slotOff, sizeof(float) };
+        _vk->vkCmdCopyBuffer(cb, _meterState, _pass->ConstantBuffer(), 1, &patch);
+        VkBufferMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = _pass->ConstantBuffer();
+        b.offset = slotOff;
+        b.size = sizeof(float);
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  0, 0, nullptr, 1, &b, 0, nullptr);
+    }
+
+    // The one resolve, reprojected.
+    if (!_pass->Dispatch(cb, res, _width, _height, source->view, answer->view, _keep.view, motionView,
+                         _composed.view, VK_NULL_HANDLE))
+        return false;
+
+    Transition(cb, _composed, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    CopyWholeImage(cb, _composed.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, _width, _height);
+    TransitionSwapchain(cb, swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+
     _captureRecorded = false;
     if (_capture.Active()) {
         const size_t bytes = size_t(_width) * _height * (_workFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4);

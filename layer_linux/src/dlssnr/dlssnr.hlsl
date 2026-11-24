@@ -36,7 +36,13 @@ cbuffer Params : register(b0)
     float gColourTrust;    // maximum chroma displacement from the frame, in normalized units
     float gRatioSmooth;    // how much of the relighting ratio to take from the neighbourhood
 
-
+    // v21 (merged from DLSS5VKLayer-Plus), appended so every offset above is unchanged.
+    uint  gPipelined;      // 1 when the answer is for an earlier frame than the one being written
+    uint  gReprojectEdit;  // 1 when gMotion holds a field that maps this frame back to that one
+    float gGhostSlack;     // how far past its neighbours' brightness a pipelined pixel may land
+    float gEditBlurUv;     // radius, in uv, that splits the stale edit into what may ghost and what cannot
+    uint  gMotionConfident;// 1 when gMotion's z channel carries how much the displacement is trusted
+    float gMinConfidence;  // below this match confidence the displacement is not used at all
 };
 
 // Bringing an impossible colour back into a possible one.
@@ -489,6 +495,22 @@ float3 HybridDecode(float3 y)
     return y * (HybridCurveInv(m) / m);
 }
 
+// Encode a frame colour exactly the way the proxy the model was shown was encoded.
+//
+// Spelled once because it is the reference the staleness tests are made against: re-encoding *this*
+// frame and comparing gives what the stale proxy would look like if nothing had changed, and any test
+// that uses a different curve is comparing two things that were never the same to begin with.
+float3 EncodeLikeProxy(float3 c)
+{
+    if (gPassthrough != 0)
+        return saturate(c);
+    if (gReversibleMode == 0)
+        return saturate(SoftKnee(c));
+    if (gReversibleMode >= 3)
+        return HybridEncode(c);
+    return NeutwoEncode(c);
+}
+
 // Scale a residual so the result cannot leave the unit cube, without changing its direction.
 //
 // The model's edit is carried up from a smaller raster and laid on the frame's own proxy, so nothing
@@ -797,8 +819,91 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
     // Sampled rather than loaded: when the model ran at a reduced resolution these are smaller than the
     // frame, and its edit is enlarged here while the frame underneath stays untouched.
-    float4 proxySample = gSource.SampleLevel(gLinear, cmpUv, 0);
-    float4 modelSample = gModel.SampleLevel(gLinear, cmpUv, 0);
+    // Where this pixel was in the frame the answer belongs to.
+    //
+    // A stale edit is spatially aligned to the frame the model saw, so laying it on a later frame
+    // puts the enhancement on the previous frame's edges -- a second, offset copy of everything that
+    // moved. Sampling the stale pair at where this pixel *was* puts the edit back under its own
+    // content. The field is the helper's, estimated by the optical-flow engine between those two
+    // frames, and it points from now to then, which is the direction this needs.
+    float2 editUv = cmpUv;
+    float editValid = 1.0;
+    if (gReprojectEdit != 0 && gGuideWidth > 0 && gGuideHeight > 0)
+    {
+        // Divided by the field's own size, not the frame's. The field is estimated on the raster the
+        // model works at, which above a working scale of 1 is larger than the frame -- and a
+        // displacement of n of its pixels is the same fraction of the picture whatever that raster
+        // is. Dividing by the frame instead made the offset wrong by the working scale, which is why
+        // supersampling ghosted while native did not.
+        const float4 mvSample = gMotion.SampleLevel(gLinear, cmpUv, 0);
+        const float2 mv = mvSample.xy;
+        const float2 back = float2(mv.x * gMvScaleX / max(gGuideWidth, 1u),
+                                   mv.y * gMvScaleY / max(gGuideHeight, 1u));
+        // How much the estimate is believed, used to decide how much of the *edit* to apply -- and
+        // deliberately not to shorten the warp itself.
+        //
+        // Scaling the warp by this was tried and was a plain mistake. A partly-applied displacement
+        // is not a cautious displacement, it is the wrong one: the picture is left lagging the camera
+        // by whatever fraction was withheld, and since the displacement grows between answers the lag
+        // grows with it. Measured, with the composition bypassed so the warp is the whole output: the
+        // presented picture sat 16 to 104 pixels behind the current camera and crawled at a fraction
+        // of its speed, which is what "responsive, but it looks like twenty frames a second" is. With
+        // the warp applied whole the same measurement reads (0,0), (-8,0), (-4,0) -- on the camera.
+        //
+        // A displacement that cannot be trusted should reduce how much is *added* to the frame, which
+        // is what the term below does. Where to sample is a separate question with one right answer.
+        const float trust = gMotionConfident != 0 ? smoothstep(0.10, 0.55, mvSample.z) : 1.0;
+
+        // A displacement that is not a number would sample the pair at random and fail every test
+        // below it, which reads on screen as the effect dropping out.
+        // A displacement read off a match this shallow is a guess -- a fade, a menu, a dark flat
+        // screen -- and on the raw-answer path a guess moves the whole picture. Not moving it is
+        // the honest answer: at worst the picture lags a real turn by one answer.
+        const bool guess = gMotionConfident != 0 && mvSample.z < gMinConfidence;
+        editUv = (guess || any(isnan(back)) || any(isinf(back))) ? cmpUv : cmpUv + back;
+
+        // How much the displacement is worth trusting, when whoever measured it said.
+        //
+        // The layer's estimate reports how sharp its match was, and a shallow match means the picture
+        // had nothing to match on, or changed rather than moved, or moved further than the search
+        // could follow.
+        //
+        // It never takes the edit below three quarters, and that floor is the whole lesson of this
+        // gate. It was written to fade to nothing, calibrated against a test scene with texture in
+        // every pixel where the figure never dropped below 0.7. A real game is mostly flat wall and
+        // flat floor, where a global match is legitimately shallow, and a fast turn leaves the search
+        // range entirely -- so on the two commonest things a player does, the multiplier reached zero
+        // and the pass handed back the game's own frame. An enhancement that switches itself off
+        // whenever the player moves is worse than one that is slightly wrong, because the flicker
+        // between enhanced and raw is far more visible than the error it was avoiding.
+        //
+        // So a doubtful estimate now leans on the per-pixel test below -- which is local, and fails
+        // safe on its own -- rather than overriding it.
+        if (gMotionConfident != 0)
+            editValid *= lerp(0.75, 1.0, trust);
+
+        // Off the edge of the frame the model saw means this content was not in it, so there is no
+        // edit for it and the honest answer is the frame's own pixels.
+        const float2 clamped = saturate(editUv);
+        if (any(clamped != editUv))
+        {
+            if (gDebugView == 2)
+            {
+                // The raw answer IS the picture here, so falling back to the unshifted sample puts a
+                // second, offset copy of the scene in a band along the edge. Hold the edge instead.
+                editUv = clamped;
+            }
+            else
+            {
+                editUv = cmpUv;
+                editValid = 0.0;
+            }
+        }
+        // Everything past this point trusts nothing. The check is below, against the frame itself.
+    }
+
+    float4 proxySample = gSource.SampleLevel(gLinear, editUv, 0);
+    float4 modelSample = gModel.SampleLevel(gLinear, editUv, 0);
 
     // Nothing was encoded on the way in, so nothing is decoded here either. The float16 proxy is
     // linear light already -- the sRGB decode would fold the highlights flat.
@@ -829,7 +934,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float gainSharp = 1.0;
     float gainSmooth = 1.0;
     // These taps are only consumed by ratio smoothing and native-plus-edit transfer.
-    if (gRatioSmooth > 0.0 || gTransfer == 2)
+    if (gRatioSmooth > 0.0 || gTransfer == 2 || gPipelined != 0)
     {
         const float kGainFloor = 1.0 / 512.0;
         const float2 texel = 1.0 / float2(gWidth, gHeight);
@@ -840,7 +945,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         {
             const float2 off = float2(nb == 0 ? -1.0 : nb == 1 ? 1.0 : 0.0,
                                       nb == 2 ? -1.0 : nb == 3 ? 1.0 : 0.0) * texel;
-            const float2 uvn = saturate(cmpUv + off);
+            const float2 uvn = saturate(editUv + off);
             float3 pn = gSource.SampleLevel(gLinear, uvn, 0).rgb;
             float3 mn = gModel.SampleLevel(gLinear, uvn, 0).rgb;
             if (gHdrProxy == 0 && gPassthrough == 0)
@@ -873,6 +978,118 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float originalLuma = dot(original, kLuma);
     float proxyLuma = dot(proxy, kLuma);
 
+    // Does the picture the model was shown still describe what is here?
+    //
+    // This is the whole safety of applying an old edit, and it deliberately trusts neither the flow
+    // nor the age of the answer. The proxy is the encode of the frame the model saw; re-encoding
+    // *this* frame the same way gives what that proxy would be if nothing had changed. Where the two
+    // agree, the edit belongs here and lands in full. Where they disagree -- the flow was wrong, the
+    // content was hidden and is now revealed, the scene simply changed -- the edit is not describing
+    // this pixel and is dropped.
+    //
+    // Trusting the flow instead is what turned a real game into swirling contours: a field that is
+    // merely noisy samples the pair at scattered nearby places, and a smeared edit laid over
+    // everything looks like melted paint. A wrong sample now fails this test and costs nothing but
+    // the enhancement.
+    // The luminance this pixel's own neighbourhood spans, filled in below and used at the very end to
+    // bound what the pass may hand back. Left inverted when nothing fills it, which is how the bound
+    // knows it has no opinion.
+    float nbLumaMin = 1e30;
+    float nbLumaMax = -1e30;
+
+    // Skipped under the raw-answer view (gDebugView 2, which is what a bypassed composition is):
+    // that view returns before anything this computes is read, and the nine taps are per pixel.
+    if (gPipelined != 0 && gApplyModel != 0 && gDebugView != 2)
+    {
+        // Neighbourhood variance clipping, which is how temporal antialiasing has rejected stale
+        // history since Salvi's 2016 talk, and it is here for the same reason: a fixed tolerance is
+        // the wrong shape for this test.
+        //
+        // The tolerance a stale sample deserves is not a constant, it is the local contrast. A
+        // difference of 0.1 is invisible on busy texture and glaring on a flat dark floor -- and the
+        // floor is exactly where a misplaced edit was showing, because the old test compared against
+        // an absolute 0.06/0.20 and let roughly a fifth of a full structural edit through on ground
+        // that had no structure of its own to hide it. Measured on a panning scene: 32% of the edit's
+        // energy was landing on the flattest third of the frame against 13% with no staleness at all.
+        //
+        // So take the first and second moments of *this* frame over the 3x3 neighbourhood, encoded
+        // the way the proxy was, and require the stale proxy to be a colour that neighbourhood could
+        // have produced. Where the frame is flat sigma collapses and nothing stale survives; where it
+        // is detailed sigma is wide and a real edit passes untouched. The test costs nine encodes and
+        // no texture fetches beyond the ones the neighbourhood needs.
+        // One encode, not nine.
+        //
+        // Encoding every neighbour was the obvious way to write this and it cost the pipelined path
+        // its entire reason to exist: measured at 899 fps before and 82 after, because SoftKnee
+        // carries an exp and two branches, and nine of those unrolled wrecks the occupancy of a pass
+        // that runs on every pixel of every frame. The frame rate collapse then fed back -- with
+        // frames taking twelve milliseconds instead of one the model kept up with every one of them,
+        // so its cost stopped being amortised over a round trip and was paid in full, every frame.
+        //
+        // The statistics are taken in the frame's own space instead and carried through the encode by
+        // its local slope. The encode is monotonic and smooth, so over the spread of one 3x3
+        // neighbourhood a secant through the centre point is an entirely adequate stand-in for it --
+        // and it is exact at the centre, which is the sample the test actually compares.
+        float3 m1 = float3(0.0, 0.0, 0.0);
+        float3 m2 = float3(0.0, 0.0, 0.0);
+        const int2 last = int2(int(gWidth) - 1, int(gHeight) - 1);
+        [unroll]
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            [unroll]
+            for (int ox = -1; ox <= 1; ++ox)
+            {
+                const int2 at = clamp(int2(id.xy) + int2(ox, oy), int2(0, 0), last);
+                const float3 here = gOriginal.Load(int3(at, 0)).rgb / normScale;
+                m1 += here;
+                m2 += here * here;
+
+                // The bound at the end of the pass needs the frame's own range, and the neighbourhood
+                // is already being read, so it costs nothing to take it here.
+                const float l = dot(here, kLuma);
+                nbLumaMin = min(nbLumaMin, l);
+                nbLumaMax = max(nbLumaMax, l);
+            }
+        }
+        const float3 muLin = m1 / 9.0;
+        const float3 sigmaLin = sqrt(max(m2 / 9.0 - muLin * muLin, float3(0.0, 0.0, 0.0)));
+
+        const float3 nowProxy = EncodeLikeProxy(original);
+        const float3 slope = (nowProxy + 1e-4) / (original + 1e-4);
+        const float3 mu = nowProxy + (muLin - original) * slope;
+        const float3 sigma = sigmaLin * slope;
+
+        // How far outside the neighbourhood's own spread a stale sample may sit. The floor keeps a
+        // perfectly flat region from rejecting its own quantisation noise -- without it an 8-bit
+        // proxy fails its own test on any smooth gradient.
+        // Deliberately loose. This gate is no longer what stops a ghost -- the neighbourhood bound at
+        // the end of the pass is, and that one cannot be argued with -- so its job is only to catch
+        // the gross case where the stale pixel is plainly other content. Tightening it instead was
+        // measured and rejected: at 1.25 sigma it removed 69% of the edit landing on flat ground and
+        // exactly 69% of the edit landing on real detail, which is not a fix, it is a volume knob.
+        // Tied to the same control as the bound at the end of the pass, so there is one number
+        // describing how much staleness this path tolerates rather than two that can disagree. At the
+        // default it is 2.5 standard deviations; at 0 it is one, which rejects almost any stale
+        // sample; large values open it far enough that nothing is rejected and the pass behaves as it
+        // did before any of this existed, which is what makes the effect measurable.
+        const float kGamma = 1.0 + 3.0 * max(gGhostSlack, 0.0);
+        const float kFloor = 4.0 / 255.0;
+        const float3 tol = kGamma * sigma + kFloor;
+
+        // proxySample is the encoded stale picture, which is what the moments above are in. Comparing
+        // the decoded one against them would be comparing two different curves.
+        const float3 outside = max(max(proxySample.rgb - (mu + tol), (mu - tol) - proxySample.rgb),
+                                   float3(0.0, 0.0, 0.0));
+
+        // One scalar over the triple: a per-channel gate would pass a pixel that only changed hue.
+        // Ramped rather than switched, so the rejection does not draw an edge of its own.
+        // Ramped over twice the tolerance, so a sample just outside the box is faded rather than
+        // dropped and the rejection never draws an edge of its own.
+        const float excess = length(outside) / max(2.0 * length(tol), 1e-5);
+        editValid *= saturate(1.0 - excess);
+    }
+
+
     // Apply the model. Off outputs the frame as the upscaler produced it (clean) while the pass keeps
     // running -- so with Hold frame you can freeze a frame and toggle this to A/B the same frozen frame
     // with and without Neural Rendering. In passthrough the frame is already display-referred.
@@ -899,6 +1116,52 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     }
 
     float3 edit = model - proxy;
+
+    // Split the stale edit by spatial frequency, and treat the two halves completely differently.
+    //
+    // This is the answer to the thing every threshold in this shader failed to fix. The answer being
+    // composed is not one frame old, it is sixteen -- measured in the layer, not assumed; the comment
+    // that said "one frame behind" was an assumption nobody had checked. At 100 fps that is 160 ms,
+    // and during an ordinary turn the picture moves something like a hundred pixels in that time. The
+    // reprojection corrects a single frame-interval of that, so most of the displacement survives.
+    //
+    // What matters is that the displacement does not affect the edit evenly. Fine detail -- an edge,
+    // a texture -- moved a hundred pixels is a second copy of itself somewhere it does not belong,
+    // and that is exactly the ghost. Broad tone and colour moved a hundred pixels is very nearly the
+    // same picture, because it barely varies over that distance, and it cannot ghost however stale it
+    // is. So the low frequencies are safe to apply always, and only the high frequencies need the
+    // content to have held still.
+    //
+    // The gate below already measures whether this pixel's content held still. Applying it to the
+    // high half alone means a moving scene still gets the model's tone and colour verdict at no frame
+    // cost, and a still one gets the detail as well -- which is also how seeing works, since fine
+    // detail is not resolvable during a fast turn anyway.
+    float3 editLow = edit;
+    if (gPipelined != 0 && gEditBlurUv > 0.0)
+    {
+        // Nine taps on a ring plus the centre. Not a good blur; a sufficient one. What is wanted is
+        // only that everything the displacement could misregister is gone from this half, and a tap
+        // pattern this wide removes it whether or not the falloff is exactly Gaussian.
+        const float r = gEditBlurUv;
+        float3 sum = edit;
+        float w = 1.0;
+        [unroll]
+        for (int k = 0; k < 8; ++k)
+        {
+            const float a = 6.2831853 * (float(k) / 8.0);
+            const float2 off = float2(cos(a), sin(a)) * r;
+            const float2 uv = saturate(editUv + off);
+            const float3 p2 = gPassthrough != 0 ? gSource.SampleLevel(gLinear, uv, 0).rgb
+                                                : SrgbToLinear(gSource.SampleLevel(gLinear, uv, 0).rgb);
+            const float3 m2 = gPassthrough != 0 ? gModel.SampleLevel(gLinear, uv, 0).rgb
+                                                : SrgbToLinear(gModel.SampleLevel(gLinear, uv, 0).rgb);
+            sum += m2 - p2;
+            w += 1.0;
+        }
+        editLow = sum / w;
+    }
+    const float3 editHigh = edit - editLow;
+
 
     // Coring was tried here and removed: the per-frame churn's amplitude overlaps the real detail's,
     // so an amplitude threshold cannot separate them -- it only relocated the noise to the threshold.
@@ -951,7 +1214,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     gSource.GetDimensions(proxyW, proxyH);
     const bool modelRanSmall = proxyW != gWidth || proxyH != gHeight;
 
-    if (gTransfer == 1 && modelRanSmall)
+    if (gTransfer == 1 && modelRanSmall && gPipelined == 0)
     {
         // Saturated, because that is what the encode does and this has to reproduce it exactly.
         //
@@ -1005,10 +1268,19 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         // branch as well: an empty model makes the edit the negated proxy, which subtracts the frame.
         upgraded = original;
     }
-    else if (gTransfer == 2 && modelRanSmall)
+    else if (gPipelined != 0 || (gTransfer == 2 && modelRanSmall))
     {
         // Native + edit. The frame's own pixels are the result and only the model's difference is
         // laid on top of them.
+        //
+        // Also the only honest composition when the answer is for an earlier frame, which is why
+        // gPipelined takes this branch whatever Transfer says. Every other mode rebuilds the output
+        // picture from the model's own raster, so a stale answer would put a stale *picture* on the
+        // screen rather than a stale *edit* on a current one. Here the frame under the edit is always
+        // the one being presented; only what is added to it is a frame behind, and the guard below
+        // bounds how far that can push a pixel. The proxy and the model are still a matched pair --
+        // the layer keeps the proxy that was sent with the answer -- so the difference between them
+        // is the edit and nothing else.
         //
         // The other two modes build every output pixel out of the model's raster, so below frame size
         // the whole picture arrives through the enlargement and geometry, text and edges the model
@@ -1026,7 +1298,11 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         // Saturated like the blend in the branch below. Detail strength above 1 is carried further
         // down as a power on the luminance ratio, so scaling the edit by it here as well spends it
         // twice.
-        upgraded = max(original + edit * saturate(gTransferStrength), float3(0.0, 0.0, 0.0));
+        // The low half lands whatever the gate thinks -- it cannot ghost. The high half is the part
+        // that can, so it lands only in proportion to the content having held still.
+        const float3 applied = (gEditBlurUv > 0.0) ? (editLow + editHigh * editValid)
+                                                   : (edit * editValid);
+        upgraded = max(original + applied * saturate(gTransferStrength), float3(0.0, 0.0, 0.0));
 
         // What bounds the sum. An addition says nothing about where the result lands, so the model's
         // verdict is read as a ratio on the pair it came from and the sum is held near it.
@@ -1370,6 +1646,59 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         result = (gPassthrough != 0 || gHdrProxy != 0) ? modelDirect : NeutwoDecode(modelDirect);
     else if (gReversibleMode == 4)
         result = (gPassthrough != 0 || gHdrProxy != 0) ? modelDirect : HybridDecode(modelDirect);
+
+    // The bound of last resort, and the only one that does not depend on a judgement being right.
+    //
+    // Everything above decides how much of a stale edit to trust. This decides nothing: it states
+    // that a composed pixel has to be a brightness this pixel's own neighbourhood could account for,
+    // widened by the guard the user set. A ghost is precisely a value that neighbourhood cannot
+    // account for -- a bright edge laid on flat dark floor is bright because it belongs to somewhere
+    // else -- so bounding to the neighbourhood is not a heuristic about ghosts, it is the definition
+    // of one made unrepresentable.
+    //
+    // Only on the pipelined path, because that is the only path where the edit can belong to another
+    // frame. Composing in front of the frame the model saw exactly these pixels and has every right
+    // to exceed their neighbourhood.
+    //
+    // One scalar taken from luminance and applied to the whole triple, as every other bound in this
+    // shader is: a per-channel clamp moves hue.
+    if (gPipelined != 0 && gApplyModel != 0 && gReversibleMode != 2 && gReversibleMode != 4 &&
+        nbLumaMax >= nbLumaMin && !showOriginal)
+    {
+        // The box is the neighbourhood's own range, widened a little and not by the highlight guard.
+        //
+        // Widening by the guard was tried first and it is far too loose to do anything: at the
+        // default guard of 2 a flat dark floor still admits twice its own brightness, which is a
+        // ghost you can see. The right width is a fraction of the local range plus a small absolute
+        // allowance -- enough that sharpening, which moves a pixel toward its own neighbours' extremes
+        // and never past them by much, passes untouched, and not enough for content from elsewhere.
+        //
+        // This is why sharpening survives and a ghost does not, and it is worth being explicit about:
+        // enhancing detail means moving a pixel toward the local minimum or maximum, so a legitimate
+        // edit is inside this box almost by construction. A stale edge laid on flat ground is outside
+        // it by multiples.
+        // Widened as a fraction of the neighbourhood's own brightness, not by an absolute amount.
+        //
+        // This distinction is the difference between a bound that works and one that guts the pass.
+        // An absolute widening was tried first: on flat ground the neighbourhood spans almost nothing,
+        // so the box closes to a hair and clips the pass's ordinary broad lift along with the ghost.
+        // Measured, it removed 68% of the edit everywhere to remove 70% of it on flat ground -- again
+        // a volume knob rather than a fix.
+        //
+        // A proportional box separates the two properly, because the two failures differ in scale and
+        // not in position. A gentle overall lift is a small multiple of whatever is already there and
+        // passes wherever it is applied. A stale bright edge laid on dark floor is many multiples of
+        // what is there -- that is exactly why it is visible -- and is caught however dark the floor.
+        const float slack = max(gGhostSlack, 0.0);
+        const float hi = nbLumaMax * (1.0 + slack) + 0.01;
+        const float lo = nbLumaMin / (1.0 + slack) - 0.01;
+        const float rl = dot(result, kLuma);
+
+        if (rl > hi)
+            result *= hi / max(rl, 1e-6);
+        else if (rl < lo && rl > 1e-6)
+            result *= lo / rl;
+    }
 
     // Back out of the normalised space the composition worked in, and back into the swapchain's own
     // transfer. A PQ frame's code is not linear light; writing the composition's linear answer

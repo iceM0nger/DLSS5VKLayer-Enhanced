@@ -2,6 +2,8 @@
 #include "translations.h"
 
 #include <QApplication>
+#include <QGuiApplication>
+#include <QIcon>
 #include <QDebug>
 #include <QFileInfo>
 #include <QLibraryInfo>
@@ -47,6 +49,10 @@ static void installTranslations(QApplication& app) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    // On Wayland the window's icon comes from the menu entry whose name matches the app id; without these
+    // the window shows the compositor's generic placeholder icon.
+    QGuiApplication::setDesktopFileName(QStringLiteral("dlssnr"));
+    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("io.github.dlss5vklayer.gui")));
     installTranslations(app);
     MainWindow w;
     w.show();

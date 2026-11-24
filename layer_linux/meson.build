@@ -6,6 +6,10 @@ layer_sources = files(
   'src/capture.cpp',
   'src/scaler_vk.cpp',
   'src/hotkey.cpp',
+  'src/crossfade/crossfade_vk.cpp',
+  'src/motion/globalmotion_vk.cpp',
+  'src/badge/badge_vk.cpp',
+  'src/osd/osd_vk.cpp',
 )
 
 layer_inc = include_directories('src', '../standalone_runner/third_party')
@@ -28,6 +32,6 @@ shared_library('VkLayer_NV_dlssnr', layer_sources,
     '-Wl,--version-script=' + meson.current_source_dir() / 'dlssnr.map',
     '-Wl,-Bsymbolic',
   ],
-  dependencies: dependency('threads'),
+  dependencies: [dependency('threads'), meson.get_compiler('cpp').find_library('dl', required: false)],
   install: false,
 )

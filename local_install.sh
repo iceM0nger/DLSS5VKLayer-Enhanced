@@ -35,6 +35,24 @@ install_file dlssnr-helper "$BINDIR/dlssnr-helper"
 install_file build/native/gui/dlssnr_gui "$BINDIR/dlssnr-gui"
 install_file packaging/dlssnr.desktop "$APP_DIR/dlssnr.desktop"
 
+# The app icon (green: helper running, grey: stopped) and the project logo.
+ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
+mkdir -p "$ICON_DIR"
+install_file packaging/icons/io.github.dlss5vklayer.gui.svg "$ICON_DIR/io.github.dlss5vklayer.gui.svg"
+install_file packaging/icons/io.github.dlss5vklayer.gui-off.svg "$ICON_DIR/io.github.dlss5vklayer.gui-off.svg"
+install_file packaging/logo/dlss5-nr-vklayer-enhanced.svg "$DOCDIR/dlss5-nr-vklayer-enhanced.svg"
+install_file CHANGELOG.md "$DOCDIR/CHANGELOG.md"
+
+# The GTK4 / libadwaita interface, when it was built (Arch: gtk4 libadwaita).
+if [ -f build/native/gui_gtk/dlssnr_gui_gtk ]; then
+  install_file build/native/gui_gtk/dlssnr_gui_gtk "$BINDIR/dlssnr-gui-gtk"
+  # Named after the app id, so a Wayland desktop matches the window and its tray icon to this entry.
+  # The entry from earlier builds (dlssnr-gtk.desktop) is replaced by it.
+  install_file packaging/dlssnr-gtk.desktop "$APP_DIR/io.github.dlss5vklayer.gui.desktop"
+  if [ -f "$APP_DIR/dlssnr-gtk.desktop" ]; then mv -f "$APP_DIR/dlssnr-gtk.desktop" "$APP_DIR/dlssnr-gtk.desktop.old"; fi
+  chmod 755 "$BINDIR/dlssnr-gui-gtk"
+fi
+
 ln -sf ../lib/dlssnr/bin/runner_probe "$BINDIR/dlssnr-runner-probe"
 ln -sf ../lib/dlssnr/bin/dlssnr-shmctl "$BINDIR/dlssnr-shmctl"
 
@@ -50,4 +68,19 @@ chmod 755 "$BINDIR/dlssnr-helper" "$BINDIR/dlssnr-gui" "$LIBDIR/bin/runner_probe
 chmod 755 "$LIBDIR/layer/libVkLayer_NV_dlssnr.so" "$LIBDIR/layer32/libVkLayer_NV_dlssnr.so"
 chmod 755 "$LIBDIR/helper/dlssnr_helper.exe"
 
-echo "Installed successfully to $HOME/.local/"
+# The menu entries name the programs by their full path: the desktop session's PATH often lacks
+# ~/.local/bin, so a bare "dlssnr-gui" fails from the menu while it works in a terminal.
+sed -i -e "s#^Exec=dlssnr-gui\$#Exec=$BINDIR/dlssnr-gui#" "$APP_DIR/dlssnr.desktop"
+if [ -f "$APP_DIR/io.github.dlss5vklayer.gui.desktop" ]; then
+  sed -i -e "s#^Exec=dlssnr-gui-gtk#Exec=$BINDIR/dlssnr-gui-gtk#" \
+         -e "s#^TryExec=dlssnr-gui-gtk#TryExec=$BINDIR/dlssnr-gui-gtk#" "$APP_DIR/io.github.dlss5vklayer.gui.desktop"
+fi
+
+# Let the desktop pick up the new menu entries and icon now rather than at the next login.
+if command -v kbuildsycoca6 >/dev/null 2>&1; then kbuildsycoca6 >/dev/null 2>&1 || true; fi
+if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true; fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f "$DATADIR/icons/hicolor/index.theme" ]; then
+  gtk-update-icon-cache -q -t "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
+fi
+
+echo "DLSS5-NR-VKLayer Enhanced installed to $HOME/.local/"

@@ -6,11 +6,13 @@
 #include "guard.h"
 #include "logging.h"
 #include "../common/shm_protocol.h"
+#include "../common/version.h"
 #include "mvec_deadzone_spv.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -47,6 +49,38 @@ static double NowMs() {
     return double(t.QuadPart) * 1000.0 / double(freq.QuadPart);
 }
 
+// ---------------------------------------------------------------------------
+// Stall watch. On 2026-11-23 one frame never finished: the heartbeat froze for 40 s and the log
+// said nothing, because a frame that is merely slow logs nothing until it ends. The main loop says
+// which request it is working on and ProcessFrame says which step it is in; a second thread reports
+// a frame that has been running for more than three seconds, and the main loop reports when it
+// ends. Diagnostic only: nothing here changes what a frame does.
+// ---------------------------------------------------------------------------
+static std::atomic<const char*> gStage{ "" };
+static std::atomic<uint32_t> gStageReq{ 0 };      // the request being processed, 0 when idle
+static std::atomic<uint64_t> gStageSince{ 0 };    // NowMs() bits when that request started
+static std::atomic<uint32_t> gStallReported{ 0 }; // the request the watch has reported, if any
+
+static inline void Stage(const char* what) { gStage.store(what, std::memory_order_relaxed); }
+
+static DWORD WINAPI StallWatch(LPVOID) {
+    double lastLog = 0.0;
+    for (;;) {
+        Sleep(500);
+        const uint32_t req = gStageReq.load();
+        if (!req) continue;
+        const double now = NowMs();
+        const double ran = now - BitsDouble(gStageSince.load());
+        if (ran < 3000.0) continue;
+        if (gStallReported.load() != req || now - lastLog >= 10000.0) {
+            Log("[stall] frame %u has run for %.1f s and is still in: %s", req, ran / 1000.0,
+                gStage.load(std::memory_order_relaxed));
+            gStallReported.store(req);
+            lastLog = now;
+        }
+    }
+}
+
 static inline void CpuYield() {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
@@ -65,6 +99,7 @@ struct ShmMap {
     ShmHeader* hdr = nullptr;
     uint8_t* inPixels = nullptr;
     uint8_t* outPixels = nullptr;
+    uint8_t* genPixels = nullptr;  // frame generation's region (v24)
 };
 
 static bool ShmOpen(ShmMap& s) {
@@ -105,6 +140,7 @@ static bool ShmOpen(ShmMap& s) {
     s.hdr = (ShmHeader*)s.base;
     s.inPixels = (uint8_t*)s.base + kHeaderBytes;
     s.outPixels = s.inPixels + kMaxFrame;
+    s.genPixels = (uint8_t*)s.base + kGenOffset;
     if (s.hdr->magic.load() != kShmMagic || s.hdr->version.load() != kShmVersion ||
         s.hdr->passes.load() == 0) {
         // Loud, for the same reason the layer says it: a live process on the other side of a version
@@ -236,6 +272,10 @@ struct VkCtx {
     GpuImage answerOut{};
     int answerExportFd = -1;
     uint32_t answerGen = 0, answerSeq = 0;
+    // Frame generation, stage 2: the generated frame goes back the same way as the answer.
+    GpuImage genOut{};
+    int genExportFd = -1;
+    uint32_t genGen = 0, genSeq = 0;
     VkQueryPool flowQuery = nullptr;
     VkBuffer queryStaging = nullptr;
     VkDeviceMemory queryMem = nullptr;
@@ -848,6 +888,31 @@ static bool EnsureAnswerOut(VkCtx& c, ShmHeader* hdr, uint32_t w, uint32_t h, Vk
     return true;
 }
 
+// The generated frame's crossing image, kept and published exactly like the answer's.
+static bool EnsureGenOut(VkCtx& c, ShmHeader* hdr, uint32_t w, uint32_t h, VkFormat fmt) {
+    const bool sizeChanged = c.genOut.image &&
+                             (c.genOut.width != w || c.genOut.height != h || c.genOut.format != fmt);
+    if (!CreateExportable(c, c.genOut, c.genExportFd, w, h, fmt, "generated")) {
+        if (c.genOut.image == VK_NULL_HANDLE && hdr->genExportSeq.load()) {
+            ++c.genGen;
+            hdr->genExportSeq.store(0);
+        }
+        return false;
+    }
+    if (sizeChanged || c.genSeq == 0) {
+        ++c.genGen;
+        ++c.genSeq;
+    }
+    if (hdr->genExportSeq.load() != c.genSeq) {
+        hdr->genPid.store(c.linuxPid);
+        hdr->genFd.store(uint32_t(c.genExportFd));
+        hdr->genGen.store(c.genGen);
+        std::atomic_thread_fence(std::memory_order_release);
+        hdr->genExportSeq.store(c.genSeq);
+    }
+    return true;
+}
+
 // The buffer a colorIn upload should read from: the imported mapping when there is one, the
 // staging copy otherwise. Callers that upload something other than the proxy pass uploadStaging
 // explicitly.
@@ -1254,9 +1319,34 @@ struct NeuralState {
     std::vector<uint8_t> prevLuma;
     uint32_t lumaW = 0, lumaH = 0;
     uint32_t sceneCutStreak = 0;
+    // A running level for the frame-to-frame difference this scene normally shows, so a cut can be
+    // judged against the scene's own motion instead of against a constant. Negative until seeded.
+    // (From DLSS5VKLayer-Plus.)
+    float cutBaseline = -1.0f;
     uint32_t lastResetLogged = 0xFFFFFFFFu;
     bool mvecResetPending = false;
     bool pendingMvClear = false;  // scene cut: zero MVec inside the prep cmd
+
+    // Frame generation test (DLSSNR_MFG=1): NVIDIA's frame generation model run between consecutive
+    // answers, its output checked and sampled to disk. Nothing it produces is shown yet.
+    NgxSnippet fg{};
+    GpuImage fgInterp{}, fgReal{};
+    // Full-size inputs: frame generation is built large and never released, and every image it is given
+    // has to be that size (a smaller one was refused with InvalidParameter), and so does the subrect
+    // ("input color extent size doesn't match the dimensions used to create the feature"). Each frame and
+    // its motion field are copied into the top-left corner over black; depth stays zero; the output is
+    // cropped back to the frame.
+    GpuImage fgBack{}, fgMv{}, fgDepth{};
+    bool fgReady = false;
+    bool fgFailed = false;
+    bool fgClear = false;            // the frame size changed: blank the inputs before the next copy
+    uint32_t fgW = 0, fgH = 0;       // the size frame generation was built at
+    uint32_t fgInW = 0, fgInH = 0;   // the size of the frames going into it
+    uint32_t fgFrames = 0;
+    VkBuffer fgDumpBuf = VK_NULL_HANDLE;
+    VkDeviceMemory fgDumpMem = VK_NULL_HANDLE;
+    void* fgDumpMap = nullptr;
+    size_t fgDumpSize = 0;
 };
 
 // How long to wait after a change before rebuilding, and between one rebuild and the next, is now
@@ -2129,7 +2219,8 @@ static int ReactivateMotionVectors(NeuralState& ns, uint32_t w, uint32_t h, uint
     return 1;
 }
 
-static bool DetectSceneCut(NeuralState& ns, const uint8_t* in, uint32_t w, uint32_t h, uint32_t fmt) {
+static bool DetectSceneCut(NeuralState& ns, const uint8_t* in, uint32_t w, uint32_t h, uint32_t fmt,
+                           bool pipelined) {
     static const bool enabled = [] {
         const char* p = getenv("DLSSNR_SCENE_CUT");
         return !p || p[0] != '0';
@@ -2169,10 +2260,44 @@ static bool DetectSceneCut(NeuralState& ns, const uint8_t* in, uint32_t w, uint3
     }
     if (sizeChanged) return false;
     int mean = int(sum / n);
-    if (mean >= threshold) ++ns.sceneCutStreak;
-    else ns.sceneCutStreak = 0;
-    bool cut = ns.sceneCutStreak >= 2;
-    if (cut) Log("[mvec] scene cut detected mean=%d threshold=%d streak=%u", mean, threshold, ns.sceneCutStreak);
+
+    // A cut is a frame that does not follow from the last one, not "a big difference" -- and the
+    // two frames compared here need not be adjacent. Running alongside the frame, the helper sees
+    // one frame per round trip, and a fast pan across that gap differs by more than the fixed
+    // threshold on every frame: the detector then called a cut several times a second and each one
+    // threw away the motion field and the model's history. So compare against what this scene has
+    // recently been doing. A steady pan settles into a high but steady baseline and never trips; a
+    // real cut is several times whatever the baseline is. The fixed threshold stays as a floor so a
+    // cut in a nearly static scene is not judged against nothing. (From DLSS5VKLayer-Plus.)
+    // Waiting for the model (the default), consecutive requests are consecutive frames and the
+    // original fixed-threshold detector is the right one -- kept exactly as it was, so this mode
+    // behaves like the original build.
+    if (!pipelined) {
+        if (mean >= threshold) ++ns.sceneCutStreak;
+        else ns.sceneCutStreak = 0;
+        const bool fixedCut = ns.sceneCutStreak >= 2;
+        if (fixedCut)
+            Log("[mvec] scene cut detected mean=%d threshold=%d streak=%u", mean, threshold, ns.sceneCutStreak);
+        ns.cutBaseline = -1.0f;   // re-seeded if the pipelined path is turned on
+        return fixedCut;
+    }
+    bool cut = false;
+    if (ns.cutBaseline < 0.0f) {
+        ns.cutBaseline = float(mean);
+    } else {
+        const float floorLevel = float(threshold) * 0.35f;
+        const float baseline = ns.cutBaseline < floorLevel ? floorLevel : ns.cutBaseline;
+        const bool over = float(mean) >= baseline * 2.5f && mean >= threshold / 2;
+        if (over) ++ns.sceneCutStreak;
+        else ns.sceneCutStreak = 0;
+        cut = ns.sceneCutStreak >= 2;
+        // The baseline follows the scene either way, more slowly while something looks like a cut,
+        // so a real cut cannot raise it enough to hide the next one.
+        ns.cutBaseline += (float(mean) - ns.cutBaseline) * (over ? 0.02f : 0.1f);
+    }
+    if (cut)
+        Log("[mvec] scene cut detected mean=%d baseline=%.1f streak=%u", mean, ns.cutBaseline,
+            ns.sceneCutStreak);
     return cut;
 }
 
@@ -2515,6 +2640,351 @@ static uint32_t ReadLinuxPid() {
     return (uint32_t)strtoul(buf, nullptr, 10);
 }
 
+// ── frame generation test ──────────────────────────────────────────────────────────────────────
+// DLSSNR_MFG=1 runs NVIDIA's frame generation model (nvngx_dlssg.dll, feature 11) between each answer
+// and the one before it, then checks what came out: the log says how much of the generated picture is
+// non-zero, and three samples are written next to the helper log (two real frames and the generated
+// one between them) as binary PPM, which any image viewer opens. Nothing generated is presented yet;
+// this is the step that says whether the model produces frames at all through this helper.
+// The header, for the user's frame generation switch (fgMode). Set once the mapping is open.
+static ShmHeader* g_fgHdr = nullptr;
+
+static bool MfgEnvOn() {
+    static const bool on = [] {
+        const char* v = getenv("DLSSNR_MFG");
+        return v && *v == '1';
+    }();
+    return on;
+}
+
+// DLSSNR_MFG=1 at start, or fgMode set later (GUI / dlssnr-shmctl set fgmode 1).
+static bool MfgEnabled() {
+    return MfgEnvOn() || (g_fgHdr && g_fgHdr->fgMode.load() >= 1);
+}
+
+// Where the samples go: the helper log's folder, as the Wine path of the Linux one.
+static std::string MfgDumpPath(const char* name) {
+    const char* log = getenv("DLSSNR_LOG");
+    std::string dir = (log && *log) ? std::string(log) : std::string();
+    const size_t slash = dir.find_last_of('/');
+    dir = slash == std::string::npos ? std::string("/tmp") : dir.substr(0, slash);
+    std::string out = "Z:";
+    for (char c : dir) out += (c == '/') ? '\\' : c;
+    return out + "\\" + name;
+}
+
+// Copies an RGBA8 image into a host buffer of its own (never the transport's staging or the shared
+// region the layer reads), and returns a pointer to the pixels, tightly packed.
+static const uint8_t* MfgReadback(NeuralState& ns, GpuImage& img, uint32_t w, uint32_t h) {
+    w = std::min(w, img.width);
+    h = std::min(h, img.height);
+    const size_t bytes = size_t(w) * h * 4;
+    if (bytes > ns.fgDumpSize) {
+        if (ns.fgDumpBuf) vkDestroyBuffer(ns.vk.device, ns.fgDumpBuf, nullptr);
+        if (ns.fgDumpMem) vkFreeMemory(ns.vk.device, ns.fgDumpMem, nullptr);
+        ns.fgDumpBuf = VK_NULL_HANDLE;
+        ns.fgDumpMem = VK_NULL_HANDLE;
+        ns.fgDumpMap = nullptr;
+        ns.fgDumpSize = 0;
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(ns.vk.device, &bci, nullptr, &ns.fgDumpBuf) != VK_SUCCESS) return nullptr;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ns.vk.device, ns.fgDumpBuf, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = FindHostMemoryType(ns.vk, req.memoryTypeBits, true);
+        if (mai.memoryTypeIndex == UINT32_MAX ||
+            vkAllocateMemory(ns.vk.device, &mai, nullptr, &ns.fgDumpMem) != VK_SUCCESS ||
+            vkBindBufferMemory(ns.vk.device, ns.fgDumpBuf, ns.fgDumpMem, 0) != VK_SUCCESS ||
+            vkMapMemory(ns.vk.device, ns.fgDumpMem, 0, VK_WHOLE_SIZE, 0, &ns.fgDumpMap) != VK_SUCCESS) {
+            Log("[mfg] could not make a readback buffer");
+            return nullptr;
+        }
+        ns.fgDumpSize = bytes;
+    }
+    if (!BeginCmd(ns.vk.cmdEval)) return nullptr;
+    VkAccessFlags srcA;
+    VkPipelineStageFlags srcS;
+    SrcAccessForLayout(img.layout, &srcA, &srcS);
+    TransitionImage(ns.vk, ns.vk.cmdEval, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, srcA,
+                    VK_ACCESS_TRANSFER_READ_BIT, srcS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = { img.aspect(), 0, 0, 1 };
+    region.imageExtent = { w, h, 1 };  // the frame-sized corner; tightly packed in the buffer
+    vkCmdCopyImageToBuffer(ns.vk.cmdEval, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.fgDumpBuf, 1,
+                           &region);
+    if (!SubmitAndWait(ns.vk, ns.vk.cmdEval)) return nullptr;
+    return static_cast<const uint8_t*>(ns.fgDumpMap);  // host-coherent memory: nothing to invalidate
+}
+
+// How much of a picture is there: the share of pixels that are not black, and the mean channel.
+static void MfgStats(const uint8_t* px, uint32_t w, uint32_t h, double* nonZeroPct, double* mean) {
+    unsigned long long sum = 0, nonzero = 0;
+    const size_t pixels = size_t(w) * h;
+    for (size_t i = 0; i < pixels; ++i) {
+        const unsigned v = px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2];
+        sum += v;
+        if (v) ++nonzero;
+    }
+    *nonZeroPct = pixels ? 100.0 * double(nonzero) / double(pixels) : 0.0;
+    *mean = pixels ? double(sum) / double(pixels) / 3.0 : 0.0;
+}
+
+static void MfgWritePpm(const char* name, const uint8_t* px, uint32_t w, uint32_t h) {
+    const std::string path = MfgDumpPath(name);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) {
+        Log("[mfg] could not write %s", path.c_str());
+        return;
+    }
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    std::vector<uint8_t> row(size_t(w) * 3);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = px + size_t(y) * w * 4;
+        for (uint32_t x = 0; x < w; ++x) {
+            row[x * 3] = src[x * 4];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 2];
+        }
+        fwrite(row.data(), 1, row.size(), f);
+    }
+    fclose(f);
+    Log("[mfg] wrote %s", path.c_str());
+}
+
+// One frame generation step: `frame` is this answer (the transport's format), the model keeps the
+// previous one itself. Off the presented path's critical work as far as it can be: it runs after the
+// answer is final, and any failure stops the test for this run rather than touching the answer.
+// True when this frame left a generated frame in fgInterp worth showing: the evaluate ran and was not
+// the history reset after a (re)build or a size change.
+static bool MfgStep(NeuralState& ns, GpuImage& frame) {
+    if (!MfgEnabled() || ns.fgFailed) return false;
+    if (frame.format != VK_FORMAT_R8G8B8A8_UNORM) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            Log("[mfg] frame generation test is for the 8-bit transport; this frame is format %d", int(frame.format));
+        }
+        return false;
+    }
+    const uint32_t w = frame.width, h = frame.height;
+    const double t0 = NowMs();
+
+    // One feature for the whole run, never released. Releasing frame generation hung inside NGX's core
+    // ("frame generation: release"), and so did building a second one while the first existed
+    // ("frame generation: create") -- both when chiaki-ng went from its start screen (1920x1172) to the
+    // stream (1920x1080). So it is built once at a size big enough for any frame. The core will not take
+    // a subrect smaller than that size, so each frame goes into the top-left corner of full-size inputs
+    // over black, and a new size is a clear and a history reset.
+    // DLSSNR_MFG_MAX=WxH sets that size (default 1920x1200, or the first frame if larger).
+    if (ns.fgReady && (w > ns.fgW || h > ns.fgH)) {
+        Log("[mfg] frame %ux%u is larger than the %ux%u frame generation was built at: test stops for this run "
+            "(set DLSSNR_MFG_MAX)", w, h, ns.fgW, ns.fgH);
+        ns.fgFailed = true;
+        return false;
+    }
+    if (ns.fgReady && (w != ns.fgInW || h != ns.fgInH)) {
+        Log("[mfg] frame size %ux%u -> %ux%u: same frame generation (%ux%u), inputs cleared, history reset",
+            ns.fgInW, ns.fgInH, w, h, ns.fgW, ns.fgH);
+        ns.fgInW = w;
+        ns.fgInH = h;
+        ns.fgClear = true;
+        ns.fgFrames = 0;  // the next evaluate resets the history
+    }
+    if (!ns.fgReady) {
+        static const std::pair<uint32_t, uint32_t> maxSize = [] {
+            unsigned mw = 1920, mh = 1200;
+            const char* v = getenv("DLSSNR_MFG_MAX");
+            if (v && *v) sscanf(v, "%ux%u", &mw, &mh);
+            return std::make_pair(uint32_t(mw), uint32_t(mh));
+        }();
+        const uint32_t fw = std::max(w, maxSize.first), fh = std::max(h, maxSize.second);
+        Stage("frame generation: create surfaces");
+        if (!CreateImage2D(ns.vk, VK_FORMAT_R8G8B8A8_UNORM, fw, fh, ns.fgInterp) ||
+            !CreateImage2D(ns.vk, VK_FORMAT_R8G8B8A8_UNORM, fw, fh, ns.fgReal) ||
+            !CreateImage2D(ns.vk, VK_FORMAT_R8G8B8A8_UNORM, fw, fh, ns.fgBack) ||
+            !CreateImage2D(ns.vk, ns.mv.format ? ns.mv.format : VK_FORMAT_R16G16_SFLOAT, fw, fh, ns.fgMv) ||
+            !CreateImage2D(ns.vk, ns.depth.format ? ns.depth.format : VK_FORMAT_R32_SFLOAT, fw, fh, ns.fgDepth) ||
+            !BeginCmd(ns.vk.cmdCreate)) {
+            Log("[mfg] could not make the frame generation surfaces");
+            ns.fgFailed = true;
+            return false;
+        }
+        // Everything starts at zero: depth stays so, and the unused part of the other inputs is black.
+        {
+            const VkClearColorValue zero{};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            for (GpuImage* img : {&ns.fgBack, &ns.fgMv, &ns.fgDepth}) {
+                TransitionImage(ns.vk, ns.vk.cmdCreate, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT);
+                vkCmdClearColorImage(ns.vk.cmdCreate, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
+                                     &range);
+            }
+        }
+        ns.fg.snippetName = L"nvngx_dlssg.dll";
+        ns.fg.featureId = 11;
+        ns.fg.fgSwapchainFormat = uint32_t(VK_FORMAT_R8G8B8A8_UNORM);
+        // The whole surface: the core checks the subrect against the size it was built at.
+        ns.fg.fgSubW = fw;
+        ns.fg.fgSubH = fh;
+        ns.fgInW = w;
+        ns.fgInH = h;
+        bool ok = false;
+        Stage("frame generation: create feature");
+        if (!ns.fg.snippet) {
+            NgxTuning t{};
+            ok = NgxLoadAndInit(ns.fg, ns.vk.instance, ns.vk.physical, ns.vk.device, fw, fh, ns.vk.cmdCreate, t);
+        } else {
+            ok = NgxCreatePass(ns.fg, 0, fw, fh, ns.vk.cmdCreate);
+        }
+        Stage("frame generation: create, waiting for the GPU");
+        SubmitAndWait(ns.vk, ns.vk.cmdCreate);
+        ns.fgReady = ok && ns.fg.features[0];
+        ns.fgW = fw;
+        ns.fgH = fh;
+        Log("[mfg] frame generation %s, built at %ux%u, frame %ux%u", ns.fgReady ? "ready" : "unavailable", fw, fh,
+            w, h);
+        if (!ns.fgReady) {
+            ns.fgFailed = true;
+            return false;
+        }
+    }
+
+    Stage("frame generation: record");
+    if (!BeginCmd(ns.vk.cmdEval)) return false;
+    for (GpuImage* img : {&ns.fgInterp, &ns.fgReal})
+        TransitionImage(ns.vk, ns.vk.cmdEval, *img, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_READ_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    // This frame and its motion field into the top-left corner of the full-size inputs.
+    if (ns.fgClear) {
+        ns.fgClear = false;
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (GpuImage* img : {&ns.fgBack, &ns.fgMv}) {
+            VkAccessFlags srcA;
+            VkPipelineStageFlags srcS;
+            SrcAccessForLayout(img->layout, &srcA, &srcS);
+            TransitionImage(ns.vk, ns.vk.cmdEval, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, srcA,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, srcS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            vkCmdClearColorImage(ns.vk.cmdEval, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        }
+        // The copy below writes the same images in the same layout, so no transition orders it.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(ns.vk.cmdEval, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                             &mb, 0, nullptr, 0, nullptr);
+    }
+    {
+        const auto copyIn = [&](GpuImage& src, GpuImage& dst) {
+            VkAccessFlags srcA;
+            VkPipelineStageFlags srcS;
+            SrcAccessForLayout(src.layout, &srcA, &srcS);
+            TransitionImage(ns.vk, ns.vk.cmdEval, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, srcA,
+                            VK_ACCESS_TRANSFER_READ_BIT, srcS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            SrcAccessForLayout(dst.layout, &srcA, &srcS);
+            TransitionImage(ns.vk, ns.vk.cmdEval, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, srcA,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, srcS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {std::min(src.width, dst.width), std::min(src.height, dst.height), 1};
+            vkCmdCopyImage(ns.vk.cmdEval, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            TransitionImage(ns.vk, ns.vk.cmdEval, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        };
+        copyIn(frame, ns.fgBack);
+        if (ns.mv.image && ns.mv.format == ns.fgMv.format) copyIn(ns.mv, ns.fgMv);
+        VkAccessFlags srcA;
+        VkPipelineStageFlags srcS;
+        SrcAccessForLayout(ns.fgDepth.layout, &srcA, &srcS);
+        TransitionImage(ns.vk, ns.vk.cmdEval, ns.fgDepth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srcA,
+                        VK_ACCESS_SHADER_READ_BIT, srcS, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    }
+    NVSDK_NGX_Resource_VK rBack{}, rMv{}, rDepth{}, rInterp{}, rReal{};
+    FillResource(rBack, ns.fgBack, false);
+    FillResource(rMv, ns.fgMv, false);
+    FillResource(rDepth, ns.fgDepth, false);
+    FillResource(rInterp, ns.fgInterp, true);
+    FillResource(rReal, ns.fgReal, true);
+    // Reset only on the first frame: after that the history is the point.
+    const bool resetEval = ns.fgFrames == 0;
+    NgxSetDlssgEval(ns.fg, resetEval, 1);
+    static const unsigned int targetFps = [] {
+        const char* v = getenv("DLSSNR_MFG_TARGET_FPS");
+        return (unsigned int)(v && *v ? atoi(v) : 120);
+    }();
+    NgxSetDlssgResources(ns.fg, &rBack, &rMv, &rDepth, &rInterp, &rReal, targetFps);
+    Stage("frame generation: settings callback");
+    const unsigned int must = NgxDlssgQuerySettings(ns.fg);
+    Stage("frame generation: evaluate");
+    const bool ok = NgxEvaluatePass(ns.fg, 0, ns.vk.cmdEval);
+    Stage("frame generation: waiting for the GPU");
+    SubmitAndWait(ns.vk, ns.vk.cmdEval);
+    Stage("frame generation: samples");
+    ++ns.fgFrames;
+    const double ms = NowMs() - t0;
+    if (!ok) {
+        Log("[mfg] evaluate failed on frame %u", ns.fgFrames);
+        if (ns.fgFrames > 30) ns.fgFailed = true;  // not a one-off: stop trying for this run
+        return false;
+    }
+
+    // Is anything coming out? Every 120 frames, and at the samples: three sets, the first early and
+    // two mid-session (about 15 s and 30 s in at 60 fps) so at least one catches real movement.
+    // DLSSNR_MFG_SAMPLE_AT=N moves the first set to frame N.
+    static const uint32_t firstAt = [] {
+        const char* v = getenv("DLSSNR_MFG_SAMPLE_AT");
+        const int n = v && *v ? atoi(v) : 60;
+        return uint32_t(n < 2 ? 2 : n);
+    }();
+    const uint32_t sampleAt[3] = {firstAt, 900, 1800};
+    int set = -1;
+    bool second = false;
+    for (int k = 0; k < 3; ++k) {
+        if (ns.fgFrames == sampleAt[k]) set = k;
+        if (ns.fgFrames == sampleAt[k] + 1) { set = k; second = true; }
+    }
+    const char tag = char('a' + (set < 0 ? 0 : set));
+    char name[64];
+    if (set >= 0 || (ns.fgFrames % 120) == 0) {
+        if (set >= 0 && !second)
+            if (const uint8_t* a = MfgReadback(ns, frame, w, h)) {
+                snprintf(name, sizeof(name), "mfg-%c-1-real-before.ppm", tag);
+                MfgWritePpm(name, a, w, h);
+            }
+        if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
+            double nz = 0, mean = 0;
+            MfgStats(g, w, h, &nz, &mean);
+            Log("[mfg] frame %u: generated %.1f%% non-black, mean %.1f; MustCallEval=%u, %.2f ms",
+                ns.fgFrames, nz, mean, must, ms);
+            if (set >= 0 && second) {
+                snprintf(name, sizeof(name), "mfg-%c-2-generated.ppm", tag);
+                MfgWritePpm(name, g, w, h);
+            }
+        }
+        if (set >= 0 && second)
+            if (const uint8_t* b = MfgReadback(ns, frame, w, h)) {
+                snprintf(name, sizeof(name), "mfg-%c-3-real-after.ppm", tag);
+                MfgWritePpm(name, b, w, h);
+            }
+        if (const uint8_t* r = MfgReadback(ns, ns.fgReal, w, h)) {
+            double nz = 0, mean = 0;
+            MfgStats(r, w, h, &nz, &mean);
+            Log("[mfg] frame %u: 'real' output %.1f%% non-black, mean %.1f", ns.fgFrames, nz, mean);
+        }
+    }
+    return !resetEval;
+}
+
 static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     uint32_t w = shm.hdr->width.load(), h = shm.hdr->height.load();
     if (!w || !h || w > kMaxW || h > kMaxH) return false;
@@ -2542,6 +3012,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     // frame for that one, and the log says why.
     const bool hdrSwitching = wantHdr != (ns.hdrBuilt != 0);
     if (hdrSwitching) {
+        Stage("hdr switch: waiting for the GPU to go idle");
         if (vkDeviceWaitIdle) vkDeviceWaitIdle(ns.vk.device);
         NgxReleaseAllPasses(ns.ngx, ns.vk.device);
         ns.livePasses = 0;
@@ -2564,6 +3035,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     // for the fd path. The echo below is what turns the fd path on: the layer restates the
     // sequence it has taken a reference at, and reading or writing through the fd requires this
     // process's current sequence to be the one echoed back.
+    Stage("dma-buf surfaces");
     if (ns.vk.dmaBuf) {
         EnsureProxyOut(ns.vk, shm.hdr, w, h, xferFmt);
         EnsureAnswerOut(ns.vk, shm.hdr, w, h, xferFmt);
@@ -2605,8 +3077,11 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     const bool mvecJustDisabled = prevMvecEnabled && !ns.mvecEnabled;
     const bool mvecJustEnabled = !prevMvecEnabled && ns.mvecEnabled;
 
+    Stage("building the model (EnsureNeural)");
     if (!EnsureNeural(ns, shm, w, h)) return false;
+    Stage("rebuilding passes (MaintainPasses)");
     MaintainPasses(ns, shm, wanted);
+    Stage("motion vector setup");
     if (!ns.ready || ns.livePasses == 0) return false;
     shm.hdr->proxyFormat.store(ns.hdrBuilt ? kProxyRgba16F : kProxyRgba8);
 
@@ -2675,13 +3150,15 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     // reads the shared-memory region, which the dma-buf path leaves unwritten, so it stands down
     // while the fd path is live -- one frame of stale flow across a cut is the price of the copy.
     const bool sceneCut = !ns.proxyActive && !hdrEncode &&
-                          DetectSceneCut(ns, shm.inPixels, w, h, 1);
+                          DetectSceneCut(ns, shm.inPixels, w, h, 1, shm.hdr->pipeline.load() != 0);
     if (sceneCut && !ns.firstFrame && ns.flow.enabled) {
         ns.flow.hasPrev = false;
         ns.pendingMvClear = true;  // zeroed inside the flow prep submit, GPU-side
     }
 
-    const double tUpload = time ? NowMs() : 0.0;
+    // Always measured: the model's time goes to the window and the in-game OSD, not only to the timing log.
+    const double tUpload = NowMs();
+    Stage(ns.flow.enabled ? "optical flow" : "proxy upload");
     if (ns.flow.enabled) {
         // The colorIn upload is merged into the flow prep command buffer.
         if (!RunOpticalFlow(ns)) {
@@ -2739,16 +3216,18 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         if (reset) ns.lastResetLogged = ns.mvecScaleMode;
         ns.passNeedsReset[pass] = false;
 
+        Stage("model evaluate (NGX)");
         if (!NgxEvaluatePass(ns.ngx, pass, ns.vk.cmdEval)) {
             vkEndCommandBuffer(ns.vk.cmdEval);
             return false;
         }
+        Stage("model pass: waiting for the GPU");
         if (!SubmitAndWait(ns.vk, ns.vk.cmdEval)) return false;
         last = out;
     }
     ns.mvecResetPending = false;
     ns.firstFrame = false;
-    const double tEval = time ? NowMs() : 0.0;
+    const double tEval = NowMs();
 
     if (!last) return false;
 
@@ -2779,6 +3258,15 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         last = &ns.colorOut;
     }
 
+    // Frame generation, between this answer and the previous one (DLSSNR_MFG=1 or fgMode 1).
+    bool generated = false;
+    if (MfgEnabled()) {
+        Stage("frame generation");
+        generated = MfgStep(ns, *last);
+    } else if (ns.fgReady) {
+        ns.fgFrames = 0;  // switched off: when it comes back, it starts from a fresh history
+    }
+
     // Phase 5: the answer goes back the way the proxy came -- a copy into exportable memory,
     // released to FOREIGN. The shared-memory write stops exactly when the layer's flag says it is
     // reading the fd, and the flag is honoured on the frame it was set for. If the exportable
@@ -2786,9 +3274,11 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     // the layer presents the raw one, and the withdrawn export clears the flag on the next.
     // The two directions are independent: the answer can ride the fd path on a frame where the
     // proxy still rides shared memory, and the echo says so per direction.
+    Stage("returning the answer");
     const bool wantFdAnswer = ns.vk.answerSeq != 0 &&
                               shm.hdr->layerAnswerSeq.load() == ns.vk.answerSeq;
     const bool fdAnswer = wantFdAnswer && EnsureAnswerOut(ns.vk, shm.hdr, w, h, xferFmt);
+    bool genReady = false;  // the generated frame went into the layer's image with this answer
     if (wantFdAnswer && !fdAnswer) return false;
     if (fdAnswer) {
         if (!BeginCmd(ns.vk.cmdScratch)) return false;
@@ -2835,12 +3325,81 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &rel);
         ns.vk.answerOut.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        // The generated frame, in the same submit and handed over the same way, when the layer holds
+        // the image it goes into. Its corner of the frame generation surface is this frame's size.
+        if (generated && EnsureGenOut(ns.vk, shm.hdr, w, h, VK_FORMAT_R8G8B8A8_UNORM) &&
+            shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
+            VkAccessFlags gA;
+            VkPipelineStageFlags gS;
+            SrcAccessForLayout(ns.fgInterp.layout, &gA, &gS);
+            TransitionImage(ns.vk, cb, ns.fgInterp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gA,
+                            VK_ACCESS_TRANSFER_READ_BIT, gS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageMemoryBarrier gacq{};
+            gacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            gacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            gacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            gacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            gacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            gacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            gacq.image = ns.vk.genOut.image;
+            gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &gacq);
+            VkImageCopy gcp{};
+            gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gcp.extent = { w, h, 1 };
+            vkCmdCopyImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
+            VkImageMemoryBarrier grel{};
+            grel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            grel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            grel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            grel.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            grel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            grel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            grel.image = ns.vk.genOut.image;
+            grel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &grel);
+            ns.vk.genOut.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            genReady = true;
+        }
         if (!SubmitAndWait(ns.vk, cb)) return false;
     } else {
         if (!ReadbackPixels(ns.vk, *last, bytes)) return false;
         if (!ns.vk.transportOut) std::memcpy(shm.outPixels, ns.vk.readMap, bytes);
     }
     const double tDone = time ? NowMs() : 0.0;
+
+    // No dma-buf on the layer's side (it could not open ours -- a program in the Steam Runtime
+    // container cannot): the generated frame goes through the shared-memory file instead, read back
+    // and copied into its region. A millisecond or two for a 1080p frame.
+    uint32_t genWhere = genReady ? 1u : 0u;
+    if (generated && !genReady && shm.hdr->layerGenShm.load() && shm.genPixels &&
+        size_t(w) * h * 4 <= kGenFrame) {
+        Stage("frame generation: generated frame to shared memory");
+        if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
+            std::memcpy(shm.genPixels, g, size_t(w) * h * 4);
+            genReady = true;
+            genWhere = 2;
+            static bool said = false;
+            if (!said) {
+                said = true;
+                Log("[mfg] stage 2: the layer has no dma-buf; generated frames go through shared memory");
+            }
+        }
+    }
+    shm.hdr->genWhere.store(genWhere);
+    shm.hdr->genW.store(w);
+    shm.hdr->genH.store(h);
+    // Which answer the generated frame belongs to; stored before seq_resp, which announces both.
+    shm.hdr->genReq.store(genReady ? gStageReq.load() : 0u);
+    if (genReady) {
+        static uint32_t sent = 0;
+        if (sent++ == 0) Log("[mfg] stage 2: generated frames are going to the layer (request %u)", gStageReq.load());
+    }
 
     ++ns.evaluates;
     if (shm.hdr) {
@@ -2866,7 +3425,8 @@ int main() {
     // filter before the first log call so that exception can never reach an older or
     // runner-installed handler while the helper is starting.
     InstallGuard();
-    Log("=== dlssnr_helper starting ===");
+    Log("=== dlssnr_helper starting === (" DLSSNR_PRODUCT " " DLSSNR_VERSION ")");
+    if (HANDLE t = CreateThread(nullptr, 0, StallWatch, nullptr, 0, nullptr)) CloseHandle(t);
     char exePath[MAX_PATH];
     if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
         std::string dir(exePath);
@@ -2880,6 +3440,12 @@ int main() {
 
     ShmMap shm{};
     if (!ShmOpen(shm)) return 2;
+    g_fgHdr = shm.hdr;
+    // DLSSNR_MFG=1 says frame generation is wanted; the header says so to the layer too, which asks
+    // for one more swapchain image when it sees it.
+    if (MfgEnvOn() && shm.hdr->fgMode.load() < 1) shm.hdr->fgMode.store(1);
+    // Only 2x exists so far; anything higher (the first builds stored 2 for it) means 2x.
+    if (shm.hdr->fgMode.load() > 1) shm.hdr->fgMode.store(1);
 
     if (const char* v = getenv("DLSSNR_Passes"); v && *v) {
         uint32_t p = uint32_t(atoi(v));
@@ -2962,10 +3528,23 @@ int main() {
         }
         // The acquire pairs with the layer's release before seq_req: the proxy it wrote (by GPU into the
         // imported region, or by memcpy) is visible here before we read it.
+        // When this helper first knew there was work; everything before it is wake-up latency.
+        ShmStore64(shm.hdr->dbgDetectLo, shm.hdr->dbgDetectHi, DoubleBits(NowMs()));
         std::atomic_thread_fence(std::memory_order_acquire);
+        Stage("start");
+        gStageSince.store(DoubleBits(NowMs()));
+        gStageReq.store(req);
         bool ok = ProcessFrame(ns, shm);
+        gStageReq.store(0);
+        if (gStallReported.load() == req) {
+            Log("[stall] frame %u finished after %.1f s (ok=%d), last step: %s", req,
+                (NowMs() - BitsDouble(gStageSince.load())) / 1000.0, int(ok), gStage.load());
+            gStallReported.store(0);
+        }
         if (!ok) Log("[helper] frame %u failed (w=%u h=%u)", req, shm.hdr->width.load(), shm.hdr->height.load());
         shm.hdr->seq_ok.store(ok ? req : 0);
+        // Stamped before the sequence number, which is what the layer is watching.
+        ShmStore64(shm.hdr->dbgWrittenLo, shm.hdr->dbgWrittenHi, DoubleBits(NowMs()));
         // The release pairs with the layer's acquire on seq_resp: the answer -- written by the GPU
         // into the imported region or by the staging memcpy -- is visible before the number that
         // announces it.
@@ -2983,11 +3562,23 @@ int main() {
     shm.hdr->helperState.store(kHelperStopped);
     Log("[helper] shutting down");
     if (ns.ngx.snippet) NgxTeardown(ns.ngx, ns.vk.device);
+    if (ns.fg.snippet) NgxTeardown(ns.fg, ns.vk.device);
     vkDeviceWaitIdle(ns.vk.device);
+    DestroyImage2D(ns.vk, ns.fgInterp);
+    DestroyImage2D(ns.vk, ns.fgReal);
+    DestroyImage2D(ns.vk, ns.fgBack);
+    DestroyImage2D(ns.vk, ns.fgMv);
+    DestroyImage2D(ns.vk, ns.fgDepth);
+    if (ns.fgDumpBuf) vkDestroyBuffer(ns.vk.device, ns.fgDumpBuf, nullptr);
+    if (ns.fgDumpMem) vkFreeMemory(ns.vk.device, ns.fgDumpMem, nullptr);
     DestroyImage2D(ns.vk, ns.vk.proxyIn);
     DestroyImage2D(ns.vk, ns.vk.answerOut);
     if (ns.vk.proxyExportFd >= 0) close(ns.vk.proxyExportFd);
     if (ns.vk.answerExportFd >= 0) close(ns.vk.answerExportFd);
+    shm.hdr->genExportSeq.store(0);
+    shm.hdr->genReq.store(0);
+    DestroyImage2D(ns.vk, ns.vk.genOut);
+    if (ns.vk.genExportFd >= 0) close(ns.vk.genExportFd);
     DestroyOpticalFlow(ns.vk, ns.flow);
     if (ns.vk.mvPipeLayout && vkDestroyPipelineLayout) vkDestroyPipelineLayout(ns.vk.device, ns.vk.mvPipeLayout, nullptr);
     if (ns.vk.mvDescLayout && vkDestroyDescriptorSetLayout) vkDestroyDescriptorSetLayout(ns.vk.device, ns.vk.mvDescLayout, nullptr);

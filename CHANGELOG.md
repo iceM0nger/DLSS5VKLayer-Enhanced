@@ -1,0 +1,83 @@
+# Changelog
+
+All notable changes to **DLSS5-NR-VKLayer Enhanced**. Versions follow `MAJOR.MINOR.PATCH`: a new feature
+release raises MINOR (0.5.0), fixes on top of a release raise PATCH (0.4.1). The version lives in
+`common/version.h`, `meson.build` and `packaging/*.spec`; keep them equal. The technical detail behind each
+entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
+
+## [Unreleased]
+
+Nothing yet.
+
+## [0.4.0] — 2026-11-24 — "DLSS5-NR-VKLayer Enhanced"
+
+The first release of the Enhanced edition: the stable DLSS5VKLayer 0.3.2 as the base, the Plus edition's
+pipelined path ported onto it, frame generation, an in-game OSD and a new GTK4 window.
+Shared-memory protocol: **v26** (layer, helper and both windows must be updated together).
+
+### Frame generation (new)
+- NVIDIA's frame generation model (DLSS-G, through the NGX core) makes one frame between every two real
+  ones; the layer shows it half a frame before the real one, evenly paced: 60 fps becomes 120.
+- Works on streamed games (chiaki-ng / PS5 Remote Play) and through the Steam Runtime container: when the
+  game's process cannot open the helper's dma-buf, generated frames travel through shared memory.
+- One extra swapchain image is requested while frame generation is on; skipped frames are counted, never waited for.
+- Window: **Rendering → Frame generation** (Off / 2x), saved with the settings, and a **What fits** row that
+  reads your GPU and monitor and says which modes your display can show.
+- Fixed while bringing it up: the NGX parameter vtable order (it dropped every float and 64-bit value), the
+  core's init argument order, Reflex no longer claimed by default, subrects that the core refused, and the
+  hang when the stream changed size.
+
+### In-game OSD (new)
+- **F10** (configurable) shows a panel in the top-left corner: FPS (game + generated), frame time and 1% low,
+  the layer's work time and load budget, pacing wait and skipped frames, GPU load / power / temperature /
+  clock, VRAM, CPU load / power / temperature, neural rendering and model time, and the current mode.
+- Headed **THIS IS YOUR PC STATS**, so a streamed game's numbers are never mistaken for the console's.
+- Drawn on every frame, generated ones included; sensors are read on a separate thread.
+- Window: **Inspect → In-game OSD** (switch and key).
+
+### Neural rendering
+- Pipelined path from DLSS5VKLayer-Plus ("Run the model alongside the frame"), opt-in, with Plus's bugs
+  fixed rather than copied, and the model's edit composed onto the current frame (no shaking).
+- Compare key (**F11** by default): compare view off / last mode, with an in-game label.
+- In-game labels for the toggle key (DLSS5-NR ON / OFF) and the compare key; the start badge now lists the
+  in-game keys as set.
+- Model time is always measured (it read 0.0 ms unless debug timing was on).
+
+### GTK4 / libadwaita window (new)
+- A new window in the style of ENV_MOD: Info, Rendering, Tuning (Composition, Passes, Profiles), Inspect
+  and Settings; light / dark / system style and adjustable background opacity for desktop blur.
+- Info: status, **Performance** (FPS on screen with game + generated split, frame time, last minute, a live
+  graph that scrolls smoothly), **Frame rate and pacing** (game fps and 1% low, processing / GPU / CPU /
+  load-budget gauges, power, temperatures, VRAM, waiting, skipped frames, what is on), game, neural
+  rendering and setup.
+- **Rearrange mode** (pencil in the header): drag rows into another order or another section, put two side
+  by side with a resizable, magnetic divider, drop on a section title to append; rows jiggle while editing;
+  emptied sections hide; saved to `~/.config/dlssnr/layout.ini`, with **Reset layout**.
+- System tray icon (green / grey with the helper), close to tray, start at login minimized, start the
+  helper with the window.
+- **Settings → Streaming window**: a KDE window rule that keeps chiaki-ng at a fixed size without a title
+  bar (move it with Super + drag) and remembers its position.
+- Logs: **Window log** (GTK warnings, and a backtrace if it crashes) and **Layer log**, opened from
+  **Settings → Maintenance**; a banner after a crash, and a safe start that sets the layout aside after two
+  failed starts.
+- **Changelog** and **Version** rows.
+
+### Name, art and installation
+- Renamed to **DLSS5-NR-VKLayer Enhanced**: app icon, logo (shown at the top of Info), menu entries,
+  autostart entry and in-game badge.
+- Menu entries use full paths (Plasma could not find `dlssnr-gui` outside `~/.local/bin`); the Qt window
+  has its proper icon.
+- The layer writes its log to `~/.local/state/dlssnr/layer.log` (readable from games inside the Steam
+  Runtime container), one line per event with time, pid and program.
+
+### Helper and tools
+- `dlssnr-helper start` restores the saved settings (in-game keys included) before the helper starts, so
+  they apply without the window open (`DLSSNR_RESTORE=0` skips it).
+- `dlssnr-shmctl restore <ini>`, and the settings `fgmode`, `osd`, `osdkey`.
+- One settings table shared by the GTK window and `dlssnr-shmctl` (`common/settings_table.h`), with
+  locale-independent number parsing.
+
+## [0.3.2] — upstream
+
+The DLSS5VKLayer release this edition is based on. See the original project's history
+(`packaging/dlssnr.spec` `%changelog`) for everything up to here.

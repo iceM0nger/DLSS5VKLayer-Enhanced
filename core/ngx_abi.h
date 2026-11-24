@@ -42,6 +42,24 @@ typedef unsigned int NVSDK_NGX_Version;
 struct NVSDK_NGX_Handle;
 struct NVSDK_NGX_FeatureDiscoveryInfo; // opaque; passed as nullptr
 
+// From the public NGX SDK (nvsdk_ngx_defs.h): what the core is told at init -- where to look for
+// feature DLLs, and a callback for its own log lines.
+struct NVSDK_NGX_PathListInfo {
+    const wchar_t* const* Path;
+    unsigned int Length;
+};
+typedef void (NVSDK_CONV* NVSDK_NGX_AppLogCallback)(const char* message, int loggingLevel, int sourceComponent);
+struct NVSDK_NGX_LoggingInfo {
+    NVSDK_NGX_AppLogCallback LoggingCallback;
+    int MinimumLoggingLevel;  // 0 off, 1 on, 2 verbose
+    bool DisableOtherLoggingSinks;
+};
+struct NVSDK_NGX_FeatureCommonInfo {
+    NVSDK_NGX_PathListInfo PathListInfo;
+    void* InternalData;
+    NVSDK_NGX_LoggingInfo LoggingInfo;
+};
+
 // Canonical NVIDIA Vulkan resource layout (union of image-view / buffer info).
 enum NVSDK_NGX_Resource_VK_Type
 {
@@ -76,42 +94,40 @@ struct NVSDK_NGX_Resource_VK
     bool ReadWrite;
 };
 
+struct NgxD3D11Resource;  // opaque: only their slots matter here
+struct NgxD3D12Resource;
+
+// NVIDIA's parameter interface, in the vtable order its DLLs actually use.
+//
+// The DLLs are built with MSVC, which places a group of overloaded virtual functions in reverse
+// declaration order. Applied to nvsdk_ngx_params.h (Set: ull, float, double, uint, int, D3D11*, D3D12*,
+// void*; Get likewise; then Reset) that gives the order below, 17 slots. This layout used to be a
+// guess that matched only at the slots first tested (0, 4, 8-14): every Set(float) landed in the
+// D3D11-resource setter and was dropped, every Set(ull) in the D3D12 one, and a Get(ull) arrived at
+// what was taken for Reset -- the "reset at the top of evaluate" frame generation seemed to perform.
+// This compiler (Itanium ABI) lays the vtable out in declaration order, so declaring it in the MSVC
+// order makes the two agree.
 struct NVSDK_NGX_Parameter
 {
-    // Slot 0 (0x00)
-    virtual void NVSDK_CONV Set(const char* InName, void* InValue) = 0;
-    // Slot 1 (0x08)
-    virtual void NVSDK_CONV Set(const char* InName, unsigned long long InValue) = 0;
-    // Slot 2 (0x10)
-    virtual void NVSDK_CONV Set(const char* InName, float InValue) = 0;
-    // Slot 3 (0x18)
-    virtual void NVSDK_CONV Set(const char* InName, double InValue) = 0;
-    // Slot 4 (0x20)
-    virtual void NVSDK_CONV Set(const char* InName, unsigned int InValue) = 0;
-    // Slot 5 (0x28)
-    virtual void NVSDK_CONV Set(const char* InName, int InValue) = 0;
+    virtual void NVSDK_CONV Set(const char* InName, void* InValue) = 0;                    // 0
+    virtual void NVSDK_CONV Set(const char* InName, NgxD3D12Resource* InValue) = 0;        // 1
+    virtual void NVSDK_CONV Set(const char* InName, NgxD3D11Resource* InValue) = 0;        // 2
+    virtual void NVSDK_CONV Set(const char* InName, int InValue) = 0;                      // 3
+    virtual void NVSDK_CONV Set(const char* InName, unsigned int InValue) = 0;             // 4
+    virtual void NVSDK_CONV Set(const char* InName, double InValue) = 0;                   // 5
+    virtual void NVSDK_CONV Set(const char* InName, float InValue) = 0;                    // 6
+    virtual void NVSDK_CONV Set(const char* InName, unsigned long long InValue) = 0;       // 7
 
-    // Slot 6 (0x30)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, double* OutValue) const = 0;
-    // Slot 7 (0x38)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, unsigned long long* OutValue) const = 0;
-    // Slot 8 (0x40)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, void** OutValue) const = 0;
-    // Slot 9 (0x48) - reserved / padding
-    virtual NVSDK_NGX_Result NVSDK_CONV GetReserved9(const char* InName, void* OutValue) const = 0;
-    // Slot 10 (0x50) - reserved / padding
-    virtual NVSDK_NGX_Result NVSDK_CONV GetReserved10(const char* InName, void* OutValue) const = 0;
-    // Slot 11 (0x58)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, int* OutValue) const = 0;
-    // Slot 12 (0x60)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, unsigned int* OutValue) const = 0;
-    // Slot 13 (0x68) - reserved / padding
-    virtual NVSDK_NGX_Result NVSDK_CONV GetReserved13(const char* InName, void* OutValue) const = 0;
-    // Slot 14 (0x70)
-    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, float* OutValue) const = 0;
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, void** OutValue) const = 0;               // 8
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, NgxD3D12Resource** OutValue) const = 0;   // 9
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, NgxD3D11Resource** OutValue) const = 0;   // 10
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, int* OutValue) const = 0;                 // 11
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, unsigned int* OutValue) const = 0;        // 12
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, double* OutValue) const = 0;              // 13
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, float* OutValue) const = 0;               // 14
+    virtual NVSDK_NGX_Result NVSDK_CONV Get(const char* InName, unsigned long long* OutValue) const = 0;  // 15
 
-    // Slot 15 (0x78)
-    virtual void NVSDK_CONV Reset() = 0;
+    virtual void NVSDK_CONV Reset() = 0;                                                    // 16
 
     // Inline helpers to route resource pointers directly through Slot 0 and Slot 8
     void Set(const char* InName, const NVSDK_NGX_Resource_VK* InValue) {
@@ -147,6 +163,11 @@ typedef NVSDK_NGX_Result (NVSDK_CONV* FnVkInitExt)(
 typedef NVSDK_NGX_Result (NVSDK_CONV* FnVkCreateFeature)(
     VkCommandBuffer InCmdList, int feature, NVSDK_NGX_Parameter* parameters,
     NVSDK_NGX_Handle** handle);
+// The device-taking create. Frame generation on Vulkan is built through this one (the SDK's
+// NGX_VULKAN_CREATE_DLSSG calls it); the plain call is refused at once with InvalidParameter.
+typedef NVSDK_NGX_Result (NVSDK_CONV* FnVkCreateFeature1)(
+    VkDevice InDevice, VkCommandBuffer InCmdList, int InFeatureID,
+    NVSDK_NGX_Parameter* InParameters, NVSDK_NGX_Handle** OutHandle);
 typedef NVSDK_NGX_Result (NVSDK_CONV* FnVkEvaluateFeature)(
     VkCommandBuffer InCmdList, const NVSDK_NGX_Handle* handle,
     const NVSDK_NGX_Parameter* parameters, PFN_NVSDK_NGX_ProgressCallback callback);

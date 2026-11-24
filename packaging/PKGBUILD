@@ -2,7 +2,7 @@
 _pkgbuild_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 pkgver="${DLSSNR_VERSION:-$(sed -n 's/^%{!?dlssnr_version: %global dlssnr_version \([^}]*\)}.*/\1/p' "${_pkgbuild_dir}/dlssnr.spec" | head -1)}"
 pkgrel="${DLSSNR_RELEASE:-$(sed -n 's/^%{!?dlssnr_release: %global dlssnr_release \([^}]*\)}.*/\1/p' "${_pkgbuild_dir}/dlssnr.spec" | head -1)}"
-pkgver="${pkgver:-0.2.5}"
+pkgver="${pkgver:-0.4.0}"
 pkgrel="${pkgrel:-1}"
 
 pkgname=dlssnr

@@ -11,6 +11,21 @@ namespace dlssnr {
 // core (nvngx.dll) init, parameter block, Feature 18 create/evaluate/teardown.
 // All NGX calls are SEH-guarded; any failure latches `disabled` (pass-through).
 struct NgxSnippet {
+    // Which snippet this instance owns and which NGX feature it builds. Defaulted to the denoiser;
+    // frame generation (nvngx_dlssg.dll, feature 11) exports the same Vulkan surface, so the whole
+    // loader -- caller-identity spoof included -- serves both. (From DLSS5VKLayer-Plus.)
+    const wchar_t* snippetName = L"nvngx_dlssnr.dll";
+    unsigned int featureId = FEATURE_DLSSNR;
+    // Frame generation: which frame the backbuffer is (advanced every evaluate), and the format
+    // the transport carries, as the backbuffer format it is told about.
+    unsigned long long fgFrameId = 0;
+    unsigned int fgSwapchainFormat = 0;
+    unsigned long long fgPresentIndex = 0;
+    // The part of the (larger) feature in use this frame. Frame generation is built once at a size
+    // big enough for anything and never released -- releasing it, or building a second one, hangs
+    // in NGX's core -- so a smaller frame is described by its subrect. 0 = the whole feature.
+    unsigned int fgSubW = 0, fgSubH = 0;
+
     HMODULE snippet = nullptr;
     HMODULE core = nullptr;
     HMODULE nvapi = nullptr;
@@ -19,6 +34,9 @@ struct NgxSnippet {
     FnVkInitExt initExt2 = nullptr;
     FnVkInitExt initPlain = nullptr;
     FnVkCreateFeature createFeature = nullptr;
+    FnVkCreateFeature1 createFeature1 = nullptr;  // device-taking create (frame generation)
+    VkDevice device = VK_NULL_HANDLE;             // the device the snippet was initialised on
+    bool coreReady = false;                       // NGX's core (nvngx.dll -> _nvngx.dll) initialised
     FnVkEvaluateFeature evaluateFeature = nullptr;
     FnVkReleaseFeature releaseFeature = nullptr;
     FnVkShutdown1 shutdown1 = nullptr;
@@ -113,6 +131,17 @@ void NgxSetSharpness(NgxSnippet& s, float sharpness);
 // How the motion field's units are read. Written every evaluate, because it goes with the field.
 void NgxSetMotionScale(NgxSnippet& s, float scaleX, float scaleY);
 bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd);
+
+// Frame generation (nvngx_dlssg.dll, feature 11), driven directly: the evaluate-time block, the
+// resource block, and the snippet's own settings call made before each evaluate. From
+// DLSS5VKLayer-Plus; the contract was discovered from the parameter block's miss log.
+void NgxSetDlssgEval(NgxSnippet& s, bool reset, unsigned int frameIndex = 1);
+void NgxSetDlssgResources(NgxSnippet& s, const NVSDK_NGX_Resource_VK* backbuffer,
+                          const NVSDK_NGX_Resource_VK* mvec, const NVSDK_NGX_Resource_VK* depth,
+                          const NVSDK_NGX_Resource_VK* outInterpolated,
+                          const NVSDK_NGX_Resource_VK* outReal, unsigned int targetFrameRate);
+// Returns MustCallEval as the snippet answered it (1: it will generate; 0: it says nothing is needed).
+unsigned int NgxDlssgQuerySettings(NgxSnippet& s);
 void NgxTeardown(NgxSnippet& s, VkDevice device);
 
 }  // namespace dlssnr

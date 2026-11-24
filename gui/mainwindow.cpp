@@ -146,6 +146,10 @@ static const SettingEntry kSettingsTable[] = {
     {"set_enabled", &ShmHeader::enabled, false},
     {"set_passes", &ShmHeader::passes, false},
     {"set_rebuild_settle_ms", &ShmHeader::rebuildSettleMs, false},
+    {"set_pipeline", &ShmHeader::pipeline, false},
+    {"set_settle_percent", &ShmHeader::settlePercent, false},
+    {"set_motion_smooth_percent", &ShmHeader::motionSmoothPercent, false},
+    {"set_publish_stride", &ShmHeader::publishStride, false},
     {"set_model_resolution", &ShmHeader::workingScaleBits, true},
     {"set_down_leg_filter", &ShmHeader::scalingDownscaler, false},
     {"set_detail_strength", &ShmHeader::transferStrengthBits, true},
@@ -180,6 +184,7 @@ static const SettingEntry kSettingsTable[] = {
     {"set_compare_zoom", &ShmHeader::compareZoomBits, true},
     {"set_compare_swap", &ShmHeader::compareSwap, false},
     {"set_toggle_key", &ShmHeader::toggleKey, false},
+    {"set_compare_key", &ShmHeader::compareKey, false},
 };
 
 static const PassSettingEntry kPassSettingsTable[] = {
@@ -260,7 +265,7 @@ void ProfileDelegate::paint(QPainter* painter, const QStyleOptionViewItem& optio
 }
 
 MainWindow::MainWindow(QWidget* parent) : QWidget(parent) {
-    setWindowTitle(tr("DLSS5VKLayer Helper"));
+    setWindowTitle(tr("DLSS5-NR-VKLayer Enhanced"));
 
     projectDir = findProjectDir();
     helperCliPath = findHelperCli();
@@ -567,7 +572,7 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* event) {
             if (ret != QMessageBox::Yes) return false;
 
             if (!QFile::remove(path)) {
-                QMessageBox::warning(this, tr("DLSS5VKLayer"),
+                QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"),
                                      tr("Could not delete:\\n") + path);
                 return false;
             }
@@ -726,6 +731,22 @@ void MainWindow::saveConfig() {
     const QFileInfo info(configFilePath);
     QDir().mkpath(info.absolutePath());
 
+    // A header that is not a fully initialised one of this build's version holds nobody's settings:
+    // it is another build's layout, or a reset caught half-way with every value still zero. Keep the
+    // settings already in the file instead of overwriting them with that.
+    QStringList keptSettings;
+    const bool liveValid = ShmHeaderValid(hdr);
+    if (hdr && !liveValid) {
+        QFile old(configFilePath);
+        if (old.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QTextStream in(&old);
+            while (!in.atEnd()) {
+                const QString line = in.readLine();
+                if (line.startsWith("set_")) keptSettings << line;
+            }
+        }
+    }
+
     QFile f(configFilePath);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) return;
 
@@ -741,10 +762,12 @@ void MainWindow::saveConfig() {
     out << "window_height=" << (isVisible() ? height() : windowH) << "\n";
     out << "profile=" << lastProfilePath << "\n";
     out << "language=" << language << "\n";
-    if (hdr) {
+    if (liveValid) {
         for (const SettingEntry& e : kSettingsTable)
             out << e.key << "=" << settingText(e, (hdr->*e.field).load()) << "\n";
         writePassSettings(out, hdr);
+    } else {
+        for (const QString& line : keptSettings) out << line << "\n";
     }
 }
 
@@ -819,6 +842,8 @@ QString MainWindow::settingsBlob() const {
 // snapshot is the cheapest way to notice a change made by anything -- this window, shmctl, a script
 // -- and persist it without waiting for the window to close.
 void MainWindow::saveSettingsIfChanged() {
+    // Never record settings from a header that is mid-reset or belongs to another build.
+    if (!ShmHeaderValid(hdr)) return;
     const QString b = settingsBlob();
     if (b == lastSettingsBlob) return;
     lastSettingsBlob = b;
@@ -837,7 +862,7 @@ void MainWindow::updateReloadBtn() {
 }
 
 void MainWindow::resetAllSettings() {
-    if (QMessageBox::question(this, tr("DLSS5VKLayer"),
+    if (QMessageBox::question(this, tr("DLSS5-NR-VKLayer Enhanced"),
                               tr("Reset every setting to its default? The helper will rebuild its "
                               "features from the defaults.")) != QMessageBox::Yes)
         return;
@@ -853,6 +878,7 @@ void MainWindow::applyDefaults() {
     // that was still being edited.
     ShmResetSettings(hdr);
     if (keyCombo) keyCombo->setCurrentIndex(0);
+    if (compareKeyCombo) compareKeyCombo->setCurrentIndex(0);
     if (binder) binder->Reload();
     if (rebuildSpin) {
         QSignalBlocker block(rebuildSpin);
@@ -896,7 +922,7 @@ void MainWindow::refreshProfileList() {
 // Save settings: always prompt for a profile name, pre-populated with the selected profile.
 void MainWindow::saveSettingsToFile() {
     if (!hdr) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"), tr("Shared memory not attached yet."));
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"), tr("Shared memory not attached yet."));
         return;
     }
 
@@ -939,12 +965,12 @@ void MainWindow::saveSettingsToFile() {
 
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"),
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"),
                              tr("Could not write to:\n") + path);
         return;
     }
     QTextStream out(&f);
-    out << "# DLSS5VKLayer settings\n";
+    out << "# DLSS5-NR-VKLayer Enhanced settings\n";
     out << "# Generated by dlssnr_gui\n\n";
     for (const SettingEntry& e : kSettingsTable)
         out << e.key << "=" << settingText(e, (hdr->*e.field).load()) << "\n";
@@ -971,13 +997,13 @@ void MainWindow::saveSettingsToFile() {
 // Load settings from a specific file path and apply them immediately.
 void MainWindow::loadSettingsFromFile(const QString& path) {
     if (!hdr) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"), tr("Shared memory not attached yet."));
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"), tr("Shared memory not attached yet."));
         return;
     }
 
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"),
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"),
                              tr("Could not read:\n") + path);
         return;
     }
@@ -1101,11 +1127,11 @@ bool MainWindow::ensureShm() {
 void MainWindow::startHelper() {
     if (helperCliPath.isEmpty()) helperCliPath = findHelperCli();
     if (helperCliPath.isEmpty()) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"), tr("dlssnr-helper CLI not found."));
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"), tr("dlssnr-helper CLI not found."));
         return;
     }
     if (!ensureShm()) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"), tr("Could not open shared memory file."));
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"), tr("Could not open shared memory file."));
         return;
     }
     if (hdr) hdr->quit.store(0);
@@ -1141,7 +1167,7 @@ void MainWindow::importBinaries() {
 
     const QString dest = defaultBinariesDir();
     if (!QDir().mkpath(dest)) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"),
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"),
                              FormatTip(tr("Could not create the binaries folder:\n") + dest));
         return;
     }
@@ -1165,7 +1191,7 @@ void MainWindow::importBinaries() {
     }
 
     if (copied.isEmpty()) {
-        QMessageBox::warning(this, tr("DLSS5VKLayer"),
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"),
                              FormatTip(tr("No NVIDIA NGX DLLs were found in:\n") + src +
                                        tr("\n\nPick the folder that actually contains nvngx_dlssnr.dll.")));
         return;
@@ -1186,9 +1212,9 @@ void MainWindow::importBinaries() {
         detail += tr("\n\nStart the helper to use them.");
 
     if (failed.isEmpty() && hasSnippet)
-        QMessageBox::information(this, tr("DLSS5VKLayer"), FormatTip(detail));
+        QMessageBox::information(this, tr("DLSS5-NR-VKLayer Enhanced"), FormatTip(detail));
     else
-        QMessageBox::warning(this, tr("DLSS5VKLayer"), FormatTip(detail));
+        QMessageBox::warning(this, tr("DLSS5-NR-VKLayer Enhanced"), FormatTip(detail));
 }
 
 void MainWindow::openBinariesFolder() {
@@ -1340,6 +1366,18 @@ void MainWindow::updateCompositionVisibility() {
     if (!compositionForm) return;
     const bool bypass = hdr && hdr->compositionBypass.load() != 0;
     for (QWidget* w : compositionRows) compositionForm->setRowVisible(w, !bypass);
+    // Running alongside the frame implies the composition is bypassed, and the layer enforces it;
+    // the checkbox says so rather than offering a choice that would not be honoured.
+    const bool alongside = hdr && hdr->pipeline.load() != 0;
+    if (bypassCheck) {
+        bypassCheck->setEnabled(!alongside);
+        bypassCheck->setToolTip(alongside
+            ? tr("Not available while the model runs alongside the frame: its answer is for an earlier "
+                 "frame, so it is presented as the picture, moved by the measured motion.")
+            : tr("Off: the model's raw answer is presented as the frame.\n"
+                 "On: the answer is blended onto the frame under the limits below, which are hidden "
+                 "while this is off."));
+    }
 }
 
 // The settings, on tabs.
@@ -1408,6 +1446,42 @@ QWidget* MainWindow::buildSettings() {
     }
     {
         auto* f = group(col, tr("Cost"));
+        // From DLSS5VKLayer-Plus. Off by default: with it off the layer behaves exactly as before.
+        pipelineCheck = binder->AddBool(f, tr("Run the model alongside the frame"), &ShmHeader::pipeline,
+                        tr("Experimental. The biggest lever on frame rate.\n"
+                        "Off (default): the game waits for the model every frame, so the model's time "
+                        "adds to the game's.\n"
+                        "On: the game presents without waiting and the model works alongside. Its "
+                        "answer is then a few frames old, so the layer measures how far the picture "
+                        "moved and shifts the answer to match. Fast motion can show a slight lag or "
+                        "ghost.\n\n"
+                        "Turning this on switches the composition off. Needs a motion estimate; if one "
+                        "cannot be built the layer stays on the waiting path and says so in the log. "
+                        "DLSSNR_PIPELINE=0/1 overrides this from a launch option."),
+                        ShmBinder::Live);
+        connect(pipelineCheck, &QCheckBox::toggled, this, [this](bool on) {
+            // Inverted checkbox: unchecking "Enabled" is what writes the bypass.
+            if (on && bypassCheck) bypassCheck->setChecked(false);
+            updateCompositionVisibility();
+        });
+        binder->AddInt(f, tr("Settle the edit (%)"), &ShmHeader::settlePercent, 0, 100,
+                       tr("Only used alongside the frame. How far toward a newly arrived answer the "
+                       "picture moves each frame. 100 (default) takes it at once; lower values turn "
+                       "the step between answers into a ramp, which is smoother and also weaker. "
+                       "Below about 40 only the strength keeps falling. 8-bit proxy only."),
+                       ShmBinder::Live);
+        binder->AddInt(f, tr("Steady the motion estimate (%)"), &ShmHeader::motionSmoothPercent, 0, 100,
+                       tr("Only used alongside the frame. Filters the measured camera motion over time "
+                       "so the shifted answer does not shake from frame to frame. 0 uses it raw; 100 "
+                       "(default) is the full filter. Lower it if the picture lags a fast turn."),
+                       ShmBinder::Live);
+        binder->AddInt(f, tr("Gap between answers (frames)"), &ShmHeader::publishStride, 0, 64,
+                       tr("Only used alongside the frame. Sends a frame to the model only every N "
+                       "presented frames, so answers arrive at an even interval instead of whenever "
+                       "the round trip happens to finish. Even steps read as smooth; uneven ones as "
+                       "judder. 0 (default) sends as soon as the last answer is back. It also lowers "
+                       "the model's cost."),
+                       ShmBinder::Live);
 binder->AddInt(f, tr("Passes"), &ShmHeader::passes, 1, int(kMaxPasses),
                        tr("How many times the model runs over one frame, each pass shown the last one's "
                        "answer.\n"
@@ -1657,6 +1731,27 @@ binder->AddInt(f, tr("Passes"), &ShmHeader::passes, 1, int(kMaxPasses),
         connect(keyCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
             if (!hdr) return;
             hdr->toggleKey.store(keyCombo->currentData().toUInt());
+            hdr->controlSeq.fetch_add(1);
+        });
+
+        // The compare view's key: off <-> the last compare mode used (wipe until one has been).
+        compareKeyCombo = new QComboBox(col->parentWidget());
+        compareKeyCombo->addItem(tr("None"), 0u);
+        for (const char* name : { "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
+                                  "F12", "HOME", "END", "INSERT", "DELETE", "PAGEUP", "PAGEDOWN",
+                                  "PAUSE", "SCROLLLOCK", "GRAVE" })
+            compareKeyCombo->addItem(name, dlssnr::KeyCodeFromName(name));
+        if (hdr) {
+            const int idx = compareKeyCombo->findData(hdr->compareKey.load());
+            compareKeyCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+        }
+        compareKeyCombo->setToolTip(FormatTip(
+            tr("Switches the compare view in game: off, or back to the last compare mode used\n"
+            "(wipe until one has been), with a COMPARE label. Same rules as the toggle key.")));
+        f->addRow(tr("Compare key"), compareKeyCombo);
+        connect(compareKeyCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+            if (!hdr) return;
+            hdr->compareKey.store(compareKeyCombo->currentData().toUInt());
             hdr->controlSeq.fetch_add(1);
         });
 

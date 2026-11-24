@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320">
+  <defs>
+    <linearGradient id="word" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#c9cfcb"/>
+    </linearGradient>
+    <linearGradient id="enh" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a6e22e"/><stop offset="1" stop-color="#76b900"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(32 32)">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e2721"/><stop offset="1" stop-color="#060907"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.52" cy="0.5" r="0.58">
+      <stop offset="0" stop-color="#76b900" stop-opacity="0.42"/><stop offset="1" stop-color="#76b900" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#d6ff6b"/><stop offset="0.5" stop-color="#76b900"/><stop offset="1" stop-color="#3d7500"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.45" stop-color="#cfd4d1"/><stop offset="1" stop-color="#7d837f"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.38"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="0.42" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="56"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="url(#glow)"/>
+    <g fill="none" stroke="#76b900" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 30 120 H 66"/>
+      <path d="M 30 174 H 48 L 62 188"/>
+      <path d="M 40 70 L 60 70 L 72 58"/>
+      <path d="M 226 98 H 206 L 194 86"/>
+      <path d="M 226 204 H 204 L 190 218"/>
+      <path d="M 208 44 L 194 58"/>
+    </g>
+    <g fill="#a6e22e">
+      <circle cx="30" cy="120" r="7"/><circle cx="30" cy="174" r="7"/><circle cx="40" cy="70" r="6"/>
+      <circle cx="226" cy="98" r="7"/><circle cx="226" cy="204" r="7"/><circle cx="208" cy="44" r="6"/>
+    </g>
+    <g fill="#060907" stroke="#a6e22e" stroke-width="3">
+      <circle cx="66" cy="120" r="4.5"/><circle cx="62" cy="188" r="4.5"/><circle cx="72" cy="58" r="4"/>
+      <circle cx="194" cy="86" r="4.5"/><circle cx="190" cy="218" r="4.5"/><circle cx="194" cy="58" r="4"/>
+    </g>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="#000000" fill-opacity="0.45" transform="translate(4 6)"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="url(#fill)" stroke="url(#rim)" stroke-width="7" stroke-linejoin="round" paint-order="stroke"/>
+    <path d="M 88 54 H 174 V 88 H 120 L 116.5 110 C 122 108.6 128.5 108 135 108 C 168 108 190 130 190 160.5 C 190 193 165 212 130 212 C 105 212 86 203 73 189 L 93 162 C 103 172.5 115.5 178 128 178 C 145 178 155 170 155 158.5 C 155 146 145 139 129 139 C 117 139 106 142.5 97 149 L 80 139 Z" fill="none" stroke="#0b0f0c" stroke-opacity="0.55" stroke-width="1.5" stroke-linejoin="round"/>
+    <rect x="8" y="8" width="240" height="240" fill="url(#shine)"/>
+  </g>
+  <rect x="9.5" y="9.5" width="237" height="237" rx="54.5" fill="none" stroke="url(#edge)" stroke-width="3"/>
+  </g>
+  <text x="330" y="150" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="92" font-weight="800"
+        letter-spacing="-1" fill="url(#word)">DLSS5-<tspan fill="#76b900">NR</tspan>-VKLayer</text>
+  <text x="334" y="214" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="46" font-weight="700"
+        letter-spacing="14" fill="url(#enh)">ENHANCED</text>
+  <rect x="334" y="240" width="96" height="5" rx="2.5" fill="#76b900"/>
+  <text x="446" y="248" font-family="Inter, 'Noto Sans', 'DejaVu Sans', sans-serif" font-size="26" font-weight="500"
+        fill="#9aa39d">Neural rendering for Vulkan games on Linux</text>
+</svg>

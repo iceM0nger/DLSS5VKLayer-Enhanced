@@ -12,6 +12,7 @@
 // Everything here derives its offsets from shm_protocol.h by including it, so the header and the
 // tool cannot disagree. Adding a field is now a recompile rather than an arithmetic exercise.
 #include "../common/shm_protocol.h"
+#include "../common/settings_table.h"
 
 #include <cstdio>
 #include <cstring>
@@ -79,6 +80,10 @@ const Setting kSettings[] = {
     { "applymodel", &ShmHeader::applyModel, false, "0 show the clean frame, 1 apply the edit" },
     { "hold", &ShmHeader::holdFrame, false, "0/1 freeze the frame the pass works on" },
     { "togglekey", &ShmHeader::toggleKey, false, "Linux KEY_ code the layer watches, 0 for none" },
+    { "comparekey", &ShmHeader::compareKey, false, "Linux KEY_ code that switches compare off / on, 0 for none" },
+    { "fgmode", &ShmHeader::fgMode, false, "frame generation: 0 off, 1 2x (one generated frame per real one)" },
+    { "osd", &ShmHeader::osdShown, false, "0/1 the in-game OSD" },
+    { "osdkey", &ShmHeader::osdKey, false, "Linux KEY_ code that shows / hides the OSD, 0 for none" },
 };
 
 void Usage() {
@@ -93,7 +98,8 @@ void Usage() {
                  "  capture <n>     write n matched before/after frames\n"
                  "  toggle <key>    flip a setting between 0 and 1\n"
                  "  set <key> <v>   change one setting\n"
-                 "  settings        list the settings and their current values\n");
+                 "  settings        list the settings and their current values\n"
+                 "  restore <ini>   put a saved config.ini or profile back into the header\n");
     std::fprintf(stderr, "\nsettings:\n");
     for (const auto& s : kSettings) std::fprintf(stderr, "  %-16s %s\n", s.name, s.help);
 }
@@ -201,7 +207,7 @@ int main(int argc, char** argv) {
 
     const bool create = std::strcmp(cmd, "resume") == 0 || std::strcmp(cmd, "reset") == 0 ||
                         std::strcmp(cmd, "set") == 0 || std::strcmp(cmd, "capture") == 0 ||
-                        std::strcmp(cmd, "toggle") == 0;
+                        std::strcmp(cmd, "toggle") == 0 || std::strcmp(cmd, "restore") == 0;
 
     void* base = nullptr;
     int fd = -1;
@@ -228,6 +234,16 @@ int main(int argc, char** argv) {
         // header on a live session takes the layer's published presence with it, and the layer
         // republishes only when it next composes a frame.
         ShmResetSettings(h);
+    } else if (std::strcmp(cmd, "restore") == 0) {
+        // The saved settings back into the header: what the window does when it opens, for a helper
+        // started without it. A fresh or out-of-date header is initialised first.
+        if (argc != 4) { Usage(); rc = 2; }
+        else {
+            if (!Initialised(h)) ShmInitDefaults(h);
+            const int n = dlssnr_cfg::RestoreSettingsFile(h, argv[3]);
+            if (n < 0) { std::fprintf(stderr, "cannot read %s\n", argv[3]); rc = 1; }
+            else std::printf("restored %d settings from %s\n", n, argv[3]);
+        }
     } else if (std::strcmp(cmd, "settings") == 0) {
         if (!Initialised(h)) ShmInitDefaults(h);
         PrintSettings(h);

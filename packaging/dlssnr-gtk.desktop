@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=DLSS5-NR-VKLayer Enhanced
+GenericName=Neural rendering control
+Comment=Start, stop and tune DLSS5 neural rendering for Vulkan games
+Exec=dlssnr-gui-gtk
+TryExec=dlssnr-gui-gtk
+Icon=io.github.dlss5vklayer.gui
+Terminal=false
+Categories=Game;Settings;Utility;
+Keywords=DLSS;DLSS5;neural;rendering;Vulkan;Proton;NVIDIA;layer;
+StartupNotify=true
+StartupWMClass=io.github.dlss5vklayer.gui
+SingleMainWindow=true
+Actions=start-minimized;
+
+[Desktop Action start-minimized]
+Name=Start minimized to the tray
+Exec=dlssnr-gui-gtk --minimized

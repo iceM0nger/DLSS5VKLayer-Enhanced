@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=DLSS5VKLayer Helper
+Name=DLSS5-NR-VKLayer Enhanced (Qt)
 Name[zh_CN]=DLSS5VKLayer 助手
 GenericName=DLSS5 helper
 GenericName[zh_CN]=DLSS5 助手
@@ -9,5 +9,5 @@ Comment[zh_CN]=启动、停止并调节 DLSS5 神经渲染助手
 Exec=dlssnr-gui
 Terminal=false
 Categories=System;Settings;
-Icon=preferences-desktop
+Icon=io.github.dlss5vklayer.gui
 StartupNotify=false

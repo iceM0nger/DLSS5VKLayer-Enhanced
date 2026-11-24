@@ -112,11 +112,13 @@ private:
     QToolButton* gearBtn = nullptr;
     QComboBox* runnerCombo = nullptr;
     QComboBox* keyCombo = nullptr;
+    QComboBox* compareKeyCombo = nullptr;
     QLineEdit* runnerPathEdit = nullptr;
     QAction* binariesPathAction = nullptr;
     QLabel* statusLabel = nullptr;
     QSpinBox* captureFrames = nullptr;
     QCheckBox* bypassCheck = nullptr;
+    QCheckBox* pipelineCheck = nullptr;
     QFormLayout* compositionForm = nullptr;
     QVector<QWidget*> compositionRows;
     bool helperRunning = false;

@@ -1,0 +1,22 @@
+#version 450
+// The "DLSS5-VKLayer active" badge. The layer blits the corner of the frame it covers into
+// `region` (rgba16f), this pass lays the badge over it, and the layer blits it back. The badge is
+// premultiplied, so "over" is one multiply-add, scaled as a whole by the fade.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform Constants {
+    uint width;
+    uint height;
+    float fade;
+    uint pad;
+} c;
+layout(binding = 1, rgba8) uniform readonly image2D badge;
+layout(binding = 2, rgba16f) uniform image2D region;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(c.width) || p.y >= int(c.height)) return;
+    const vec4 b = imageLoad(badge, p) * c.fade;
+    const vec4 d = imageLoad(region, p);
+    imageStore(region, p, vec4(b.rgb + d.rgb * (1.0 - b.a), d.a));
+}

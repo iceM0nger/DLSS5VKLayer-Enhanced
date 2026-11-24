@@ -1,3 +1,11 @@
+<p align="center">
+  <img src="packaging/logo/dlss5-nr-vklayer-enhanced.svg" alt="DLSS5-NR-VKLayer Enhanced" width="720">
+</p>
+
+> **DLSS5-NR-VKLayer Enhanced** builds on DLSS5VKLayer: the pipelined path from DLSS5VKLayer-Plus, a
+> GTK4 / libadwaita control window with a system tray, in-game ON / OFF and compare labels, and an FPS
+> monitor. What changed is listed in [MERGE_NOTES.md](MERGE_NOTES.md).
+
 # DLSS5VKLayer
 
 **English** · [简体中文](README.zh-CN.md)
