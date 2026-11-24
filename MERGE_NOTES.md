@@ -396,6 +396,22 @@ Connected, not merged: ENV_MOD stays its own program and calls one command of ou
 - The picture viewer launcher runs `apply --fg off`. chiaki-ng's ENV_MOD profile was given `"fg": "2x"`,
   so streaming gets it back.
 
+## ENV_MOD's in-game badge (2026-11-24, 0.5.1, confirmed working)
+
+- `BadgeKind::EnvMod` (kBadgeKinds 7), painted by `PaintEnvMod`:
+  - one line at the small font, 13 font pixels tall (39 px at 1440p);
+  - an antialiased blue pill with a white knob, "ENV_MOD" in blue, then the hint in white;
+  - placed lower right (`_x` from the right edge). The font gained `_`.
+- `EnvModText()` builds the text from `ENVMOD_GAME`, upper-cased:
+  - other signs become spaces, since the font has none; the name is cut at 28 characters;
+  - `ENVMOD_ON` is appended as "N ON".
+- `EnvModFade` latches the DLSS5 badge's first start (within 1 s of it) and then runs on its own clock, once
+  per process. `RecordBadge` now calls `BadgeFade`, then `EnvModFade`, then draws both badges, so generated
+  frames carry both, as before.
+- It shares `badgeOff`, so there is no ENV_MOD badge on HDR swapchains either.
+- In ENV_MOD, `env_mod-run` sets the two variables for recognised games, using the profile's saved name.
+  `window.json` `game_badge: false` (the Preferences switch) leaves them out.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

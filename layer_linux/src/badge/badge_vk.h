@@ -15,9 +15,10 @@ namespace dlssnr {
 
 // What the badge says. Active is the panel shown when neural rendering starts; the others are the
 // in-game keys' labels (green letters with a silver border, no panel): NrOn / NrOff for the toggle key,
-// Compare* for the compare key.
-enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide };
-constexpr uint32_t kBadgeKinds = 6;
+// Compare* for the compare key. EnvMod is ENV_MOD's small one-line badge in the lower-right corner: a
+// switch, "ENV_MOD" and the hint text (the game's name and how many switches are ON).
+enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide, EnvMod };
+constexpr uint32_t kBadgeKinds = 7;
 
 class BadgeVk : public Shader_Vk {
   public:
@@ -47,6 +48,7 @@ class BadgeVk : public Shader_Vk {
                    VkImageView* view);
     void Paint(std::vector<uint8_t>& rgba) const;
     void PaintLabel(std::vector<uint8_t>& rgba) const;
+    void PaintEnvMod(std::vector<uint8_t>& rgba) const;
     const char* LabelText() const {
         switch (_kind) {
             case BadgeKind::NrOff: return "DLSS5-NR OFF";

@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.0}
+%{!?dlssnr_version: %global dlssnr_version 0.5.1}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.5.1-1
+- ENV_MOD's in-game badge: the game's name and its switches ON, lower right, as it starts.
+
 * Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.5.0-1
 - dlssnr-helper apply / profiles: launchers (ENV_MOD) start the helper and apply a program's profile and
   frame generation as it starts.

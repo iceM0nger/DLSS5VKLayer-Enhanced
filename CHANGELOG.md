@@ -7,6 +7,16 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-11-24 — ENV_MOD badge
+
+Shared-memory protocol: still **v26**; only the layer changed.
+
+### Added
+- ENV_MOD's badge: a small one-line badge in the lower-right corner (a blue switch, "ENV_MOD", the game's
+  name and how many switches are ON). It shows once, with the first DLSS5 badge and on the same timing, in games
+  started through `env_mod-run`. That launcher sets `ENVMOD_GAME` and `ENVMOD_ON`; ENV_MOD → Preferences →
+  "Badge in the game" turns it off, as does `DLSSNR_BADGE=0`. No protocol change.
+
 ## [0.5.0] — 2026-11-24 — ENV_MOD connection
 
 Shared-memory protocol: still **v26**; no other part needs updating with it.

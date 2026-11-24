@@ -729,6 +729,9 @@ struct SwapchainState {
     // The "layer active" badge, built on first use; badgeOff once it could not be built here.
     std::unique_ptr<dlssnr::BadgeVk> badge;
     bool badgeOff = false;
+    // ENV_MOD's small badge, lower right (see EnvModFade).
+    std::unique_ptr<dlssnr::BadgeVk> envBadge;
+    bool envBadgeOff = false;
     // The in-game keys' labels ("DLSS5-NR ON / OFF", "COMPARE ..."), one per BadgeKind, built on first
     // use. With neural rendering off nothing else is submitted, so they have their own small ring of
     // command buffers.
@@ -1905,9 +1908,52 @@ static float BadgeFade(double now) {
     return float(a);
 }
 
+// ENV_MOD's badge: env_mod-run puts the game's name in ENVMOD_GAME and how many of its switches are ON
+// in ENVMOD_ON. Shown once, lower right, with the first DLSS5 badge of the process and on its timing;
+// never again (F12 off and on brings the DLSS5 badge back, not this one). DLSSNR_BADGE=0 hides it too,
+// and ENV_MOD leaves ENVMOD_GAME out when its "badge in the game" switch is off.
+static const std::string& EnvModText() {
+    static const std::string text = [] {
+        const char* game = getenv("ENVMOD_GAME");
+        if (!game || !*game) return std::string();
+        std::string name;
+        for (const char* p = game; *p && name.size() < 28; ++p) {
+            const char c = char(std::toupper(static_cast<unsigned char>(*p)));
+            const bool keep = std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == ':' || c == '/';
+            if (keep) name.push_back(c);
+            else if (!name.empty() && name.back() != ' ') name.push_back(' ');   // the font has no other signs
+        }
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        const char* on = getenv("ENVMOD_ON");
+        if (on && *on && std::strspn(on, "0123456789") == std::strlen(on) && std::strlen(on) < 5)
+            name += (name.empty() ? "" : "   ") + std::string(on) + " ON";
+        return name.empty() ? std::string("ACTIVE") : name;
+    }();
+    return text;
+}
+
+static double g_envModStartMs = -1.0;
+
+// After BadgeFade in the same frame: it latches the DLSS5 badge's first start.
+static float EnvModFade(double now) {
+    if (EnvModText().empty()) return 0.0f;
+    if (g_envModStartMs < 0.0) {
+        if (g_badgeStartMs < 0.0 || now - g_badgeStartMs > 1000.0) return 0.0f;
+        g_envModStartMs = g_badgeStartMs;
+    }
+    const double t = (now - g_envModStartMs) / 1000.0;
+    double a = 0.0;
+    if (t < 1.0) a = t;
+    else if (t < 8.5) a = 1.0;
+    else if (t < 10.0) a = (10.0 - t) / 1.5;
+    a = a * a * (3.0 - 2.0 * a);
+    return float(a);
+}
+
+static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image);
+
 // Recorded at the end of a compose, into the same command buffer, with the image in PRESENT_SRC.
-static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
-    const float fade = BadgeFade(NowMs());
+static void RecordDlssBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, float fade) {
     if (fade <= 0.0f || sc.badgeOff) return;
     // An HDR swapchain carries light levels, not display code values: the badge's colours would mean
     // something else there (PQ white is 10000 nits). Not drawn rather than drawn wrong.
@@ -1940,6 +1986,32 @@ static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb,
         }
     }
     sc.badge->Record(cb, image, fade);
+}
+
+static void RecordEnvModBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, float fade) {
+    if (fade <= 0.0f || sc.envBadgeOff || sc.badgeOff) return;   // badgeOff: HDR, or no instance -- same rules
+    if (!sc.envBadge) {
+        if (!dc->instance) { sc.envBadgeOff = true; return; }
+        sc.envBadge = std::make_unique<dlssnr::BadgeVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
+                                                        sc.format, sc.width, sc.height, dlssnr::BadgeKind::EnvMod,
+                                                        EnvModText());
+        if (!sc.envBadge->Usable()) {
+            Log("[badge] ENV_MOD badge unavailable: %s", sc.envBadge->Reason());
+            sc.envBadge.reset();
+            sc.envBadgeOff = true;
+            return;
+        }
+    }
+    sc.envBadge->Record(cb, image, fade);
+}
+
+// Both corner badges. BadgeFade first: EnvModFade reads the start it latches.
+static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
+    const double now = NowMs();
+    const float fade = BadgeFade(now);
+    const float envFade = EnvModFade(now);
+    RecordDlssBadge(dc, sc, cb, image, fade);
+    RecordEnvModBadge(dc, sc, cb, image, envFade);
 }
 
 static bool OsdShown(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->osdShown.load() != 0; }

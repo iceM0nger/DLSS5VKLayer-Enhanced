@@ -60,6 +60,7 @@ constexpr Glyph kFont[] = {
     { '/', { 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00 } },
     { ':', { 0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00 } },
     { '-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 } },
+    { '_', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F } },
 };
 
 const uint8_t* GlyphRows(char c) {
@@ -82,6 +83,8 @@ constexpr float kLabelGreen[3] = { 0.33f, 0.55f, 0.0f };   // toggle labels: a d
 constexpr float kPanel[3] = { 0.03f, 0.03f, 0.03f };
 constexpr float kPanelAlpha = 0.72f;
 constexpr float kText[3] = { 0.93f, 0.93f, 0.93f };
+constexpr float kEnvBlue[3] = { 0.30f, 0.61f, 1.0f };   // ENV_MOD's blue, from its icon
+constexpr const char* kEnvTitle = "ENV_MOD";
 
 }  // namespace
 
@@ -120,6 +123,11 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
         _w = pad + accent + gap + textW + pad;
         _h = pad + 7 * st + lineGap + 7 * s + pad;
         if (!_hint.empty()) _h += lineGap + 7 * s;
+    } else if (_kind == BadgeKind::EnvMod) {
+        // One line at the small font: 39 px tall at 1440p. pad, switch (8 font pixels), gap, title, gap, hint.
+        const uint32_t pad = 3 * s;
+        _w = pad + 8 * s + 3 * s + TextWidth(kEnvTitle, s) + (_hint.empty() ? 0 : 4 * s + TextWidth(_hint.c_str(), s)) + pad;
+        _h = pad + 7 * s + pad;
     } else {
         // Twice the badge's font size: 6 px font pixels at 1440p, 42 px tall letters. The border is
         // half a font pixel wide, plus one dark pixel outside it so it reads on bright scenes too.
@@ -134,7 +142,7 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
         _reason = "the window is too small for it";
         return;
     }
-    _x = int32_t(margin);
+    _x = int32_t(_kind == BadgeKind::EnvMod ? swapchainWidth - margin - _w : margin);   // ENV_MOD: lower right
     _y = int32_t(swapchainHeight - margin - _h);
 
     VkPhysicalDeviceProperties props{};
@@ -162,6 +170,7 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
     // The badge's pixels, painted once on the CPU and uploaded by the first Record.
     std::vector<uint8_t> rgba;
     if (_kind == BadgeKind::Active) Paint(rgba);
+    else if (_kind == BadgeKind::EnvMod) PaintEnvMod(rgba);
     else PaintLabel(rgba);
     void* mapped = nullptr;
     if (!CreateBufferResource(&_staging, &_stagingMem, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -211,6 +220,7 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
     _ready = true;
     _reason = "";
     if (_kind == BadgeKind::Active) Log("[badge] ready: %ux%u at (%d,%d), font %u/%u px", _w, _h, _x, _y, st, s);
+    else if (_kind == BadgeKind::EnvMod) Log("[badge] ENV_MOD badge ready: %ux%u at (%d,%d): %s", _w, _h, _x, _y, _hint.c_str());
     else Log("[badge] \"%s\" label ready: %ux%u at (%d,%d)", LabelText(), _w, _h, _x, _y);
 }
 
@@ -312,6 +322,56 @@ void BadgeVk::Paint(std::vector<uint8_t>& rgba) const {
     text(kSubtitle, tx, pad + 7 * st + lineGap, s, kText);
     // The in-game keys, in green like the title, under the subtitle.
     if (!_hint.empty()) text(_hint.c_str(), tx, pad + 7 * st + lineGap + 7 * s + lineGap, s, kGreen);
+}
+
+// ENV_MOD's badge: the dark panel, a blue switch with a white knob (ENV_MOD's icon), "ENV_MOD" in blue and
+// the hint in white, on one line. Premultiplied like the others; the shapes are antialiased.
+void BadgeVk::PaintEnvMod(std::vector<uint8_t>& rgba) const {
+    rgba.assign(size_t(_w) * _h * 4, 0);
+    const auto clamp01 = [](float v) { return std::min(1.0f, std::max(0.0f, v)); };
+    // "Over" in premultiplied terms, for a colour at coverage a.
+    const auto over = [&](int x, int y, const float* rgb, float a) {
+        if (x < 0 || y < 0 || x >= int(_w) || y >= int(_h) || a <= 0.0f) return;
+        uint8_t* p = &rgba[(size_t(y) * _w + x) * 4];
+        for (int i = 0; i < 3; ++i) p[i] = uint8_t(std::lround(clamp01(rgb[i] * a + p[i] / 255.0f * (1.0f - a)) * 255.0f));
+        p[3] = uint8_t(std::lround(clamp01(a + p[3] / 255.0f * (1.0f - a)) * 255.0f));
+    };
+    // Coverage of a rounded rectangle (x0, y0, w, h, radius) at a pixel centre.
+    const auto rrect = [&](float px, float py, float x0, float y0, float w, float h, float r) {
+        const float qx = std::max(std::fabs(px - (x0 + w / 2)) - (w / 2 - r), 0.0f);
+        const float qy = std::max(std::fabs(py - (y0 + h / 2)) - (h / 2 - r), 0.0f);
+        return clamp01(r - std::hypot(qx, qy) + 0.5f);
+    };
+
+    const float s = float(_scale);
+    const uint32_t k = _scale, pad = 3 * k;
+    const float pillX = float(pad), pillW = 8.0f * s, pillH = 5.0f * s, pillY = (float(_h) - pillH) / 2;
+    const float knobR = 1.8f * s, knobX = pillX + pillW - pillH / 2, knobY = pillY + pillH / 2;
+    static constexpr float kWhite[3] = { 1.0f, 1.0f, 1.0f };
+    for (uint32_t y = 0; y < _h; ++y) {
+        for (uint32_t x = 0; x < _w; ++x) {
+            const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
+            over(int(x), int(y), kPanel, kPanelAlpha * rrect(fx, fy, 0, 0, float(_w), float(_h), 3.0f * s));
+            over(int(x), int(y), kEnvBlue, rrect(fx, fy, pillX, pillY, pillW, pillH, pillH / 2));
+            over(int(x), int(y), kWhite, clamp01(knobR - std::hypot(fx - knobX, fy - knobY) + 0.5f));
+        }
+    }
+    const auto text = [&](const char* str, uint32_t ox, const float* rgb) {
+        const uint32_t oy = pad;
+        for (uint32_t i = 0; str[i]; ++i) {
+            const uint8_t* rows = GlyphRows(str[i]);
+            if (!rows) continue;
+            for (uint32_t row = 0; row < 7; ++row)
+                for (uint32_t col = 0; col < 5; ++col)
+                    if (rows[row] & (0x10u >> col))
+                        for (uint32_t dy = 0; dy < k; ++dy)
+                            for (uint32_t dx = 0; dx < k; ++dx)
+                                over(int(ox + i * 6 * k + col * k + dx), int(oy + row * k + dy), rgb, 1.0f);
+        }
+    };
+    const uint32_t tx = pad + 8 * k + 3 * k;
+    text(kEnvTitle, tx, kEnvBlue);
+    if (!_hint.empty()) text(_hint.c_str(), tx + TextWidth(kEnvTitle, k) + 4 * k, kText);
 }
 
 void BadgeVk::PaintLabel(std::vector<uint8_t>& rgba) const {
