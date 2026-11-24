@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.4.0}
+%{!?dlssnr_version: %global dlssnr_version 0.5.0}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,12 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.5.0-1
+- dlssnr-helper apply / profiles: launchers (ENV_MOD) start the helper and apply a program's profile and
+  frame generation as it starts.
+- Fixed: helper hang when a window changed size with frame generation on.
+- Fixed: in-game keys on still pictures (read in the idle repaint too).
+
 * Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.4.0-1
 - First Enhanced release, on DLSS5VKLayer 0.3.2 (shared memory protocol v26).
 - Frame generation 2x (NVIDIA DLSS-G through the NGX core), paced half a frame before the real one,

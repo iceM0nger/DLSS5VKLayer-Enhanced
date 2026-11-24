@@ -1340,6 +1340,7 @@ struct NeuralState {
     bool fgReady = false;
     bool fgFailed = false;
     bool fgClear = false;            // the frame size changed: blank the inputs before the next copy
+    bool fgStale = false;            // NGX was initialised again under it: never evaluated or released again
     uint32_t fgW = 0, fgH = 0;       // the size frame generation was built at
     uint32_t fgInW = 0, fgInH = 0;   // the size of the frames going into it
     uint32_t fgFrames = 0;
@@ -2362,6 +2363,17 @@ static bool EnsureNeural(NeuralState& ns, ShmMap& shm, uint32_t w, uint32_t h) {
     if (ns.ready && ns.w == w && ns.h == h && ns.sdr16Built == wantSdr16) return true;
     if (ns.ngx.disabled) return false;
 
+    // Frame generation was built on the NGX session this rebuild is about to initialise again. Its next
+    // evaluate after that never returns (seen twice: a stall "in frame generation: evaluate" right after
+    // "neural ready" at a new size), and releasing or re-creating it hangs too. So it stops here for this
+    // helper run -- the model keeps working -- and comes back when the helper is started again.
+    if (ns.fgReady && !ns.fgFailed) {
+        ns.fgFailed = true;
+        ns.fgReady = false;
+        ns.fgStale = true;
+        Log("[mfg] the model is rebuilt for %ux%u, which initialises NGX again: frame generation is off until "
+            "the helper restarts (it would hang on its next frame)", w, h);
+    }
     if (ns.ngx.snippet) NgxReleaseAllPasses(ns.ngx, ns.vk.device);
     DestroyOpticalFlow(ns.vk, ns.flow);
     DestroyImage2D(ns.vk, ns.colorIn);
@@ -3562,7 +3574,9 @@ int main() {
     shm.hdr->helperState.store(kHelperStopped);
     Log("[helper] shutting down");
     if (ns.ngx.snippet) NgxTeardown(ns.ngx, ns.vk.device);
-    if (ns.fg.snippet) NgxTeardown(ns.fg, ns.vk.device);
+    // Not after an NGX re-initialisation (fgStale): releasing the old frame generation then hangs, and the
+    // process is exiting anyway.
+    if (ns.fg.snippet && !ns.fgStale) NgxTeardown(ns.fg, ns.vk.device);
     vkDeviceWaitIdle(ns.vk.device);
     DestroyImage2D(ns.vk, ns.fgInterp);
     DestroyImage2D(ns.vk, ns.fgReal);

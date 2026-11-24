@@ -1152,6 +1152,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_EnumeratePhysicalDevices(
 // ---------------------------------------------------------------------------
 // Device hooks
 // ---------------------------------------------------------------------------
+// The in-game keys' labels (and the OSD), declared here for the idle repaint too.
+static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed);
+
 // Both declared here for the idle repaint, which draws a frame the application did not ask for.
 static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
                            VkImage swapchainImage, uint32_t waitCount, const VkSemaphore* pWaits,
@@ -1382,6 +1385,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                 if (dc->lifecycleWaiting.load(std::memory_order_relaxed)) continue;
                 if (!dc->repaintRun.load(std::memory_order_relaxed)) break;
 
+                // The in-game keys, here as well as in the present: a still picture (mpv showing a
+                // photo) presents nothing until it changes, so keys read only at the present piled up
+                // and all landed at once on the next picture. A key that shows a label keeps the
+                // repaint going while the label fades.
+                {
+                    const double labelBefore = g_toggleMs;
+                    PollHotkeys(dc);
+                    if (g_toggleMs != labelBefore) dc->repaintUntilMs = NowMs() + 3300.0;
+                }
+
                 // Switching the effect off is itself something to answer: the composed result is
                 // what is sitting in the swapchain, and nothing will overwrite it until the
                 // application draws again.
@@ -1500,6 +1513,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                     pi.swapchainCount = 1;
                     pi.pSwapchains = &swapchain;
                     pi.pImageIndices = &index;
+                    // The key's label (and the OSD) on the repainted picture as on a presented one.
+                    bool noWaits = true;
+                    DrawToggleLabel(dc, sc->queue, &pi, &noWaits);
                     dc->vkQueuePresentKHR(sc->queue, &pi);
                     dc->repaintSeenCtrl = ctrl;
                     dc->repaintSeenTuning = tune;

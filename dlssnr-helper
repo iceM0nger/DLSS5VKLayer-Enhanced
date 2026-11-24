@@ -54,6 +54,13 @@ commands:
   runners              list discovered custom compatibility tool runners
   detect-gpu           print detected NVIDIA PCI vendor/device
   import-binaries DIR  copy NVIDIA NGX DLLs into user data dir
+  apply [options]      for a launcher (ENV_MOD): start the helper if it is not running, then
+                       apply one program's settings
+      --profile NAME     load the saved profile NAME (~/.config/dlssnr/profiles/NAME.ini)
+      --fg off|2x        frame generation for this program
+      --no-start         do not start the helper, only apply
+      --game NAME        the program's name, for the log
+  profiles             list the saved profile names, one per line
 EOF
 }
 
@@ -1157,6 +1164,83 @@ cmd_doctor() {
   return "$ok"
 }
 
+PROFILES_DIR="$CONFIG_DIR/profiles"
+
+cmd_profiles() {
+  local f
+  [ -d "$PROFILES_DIR" ] || return 0
+  for f in "$PROFILES_DIR"/*.ini; do
+    [ -f "$f" ] || continue
+    f="${f##*/}"
+    printf '%s\n' "${f%.ini}"
+  done
+}
+
+# For launchers such as ENV_MOD, run as a game starts: the helper is started when it is not running
+# (which puts config.ini back first), and only then is this program's profile and frame generation
+# applied, so they win over the saved settings. Never fails the launch: every problem is a warning and
+# the exit status says only whether everything asked for was done.
+cmd_apply() {
+  local profile="" fg="" start=1 game="" rc=0 fgval=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile|--fg|--game)
+        if [ $# -lt 2 ]; then echo "error: apply: $1 needs a value" >&2; return 2; fi
+        case "$1" in
+          --profile) profile="$2" ;;
+          --fg) fg="$2" ;;
+          --game) game="$2" ;;
+        esac
+        shift 2 ;;
+      --profile=*) profile="${1#*=}"; shift ;;
+      --fg=*) fg="${1#*=}"; shift ;;
+      --game=*) game="${1#*=}"; shift ;;
+      --no-start) start=0; shift ;;
+      *) echo "error: apply: unknown option: $1" >&2; return 2 ;;
+    esac
+  done
+  case "$fg" in
+    ""|keep) fgval="" ;;
+    off|0) fgval=0 ;;
+    2x|on|1) fgval=1 ;;
+    *) echo "warning: apply: unknown frame generation '$fg' (off or 2x); left as it is" >&2; rc=1 ;;
+  esac
+  case "$profile" in
+    */*|.*) echo "warning: apply: '$profile' is not a profile name; no profile loaded" >&2; profile=""; rc=1 ;;
+  esac
+
+  if [ "$start" = 1 ]; then
+    cmd_start || { echo "warning: apply: the helper did not start; the settings are applied anyway" >&2; rc=1; }
+  fi
+  load_config
+
+  local tool file
+  tool="$(detect_shmctl || true)"
+  if [ -z "$tool" ]; then
+    echo "error: apply: dlssnr-shmctl not found; nothing applied" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$shm")"
+  if [ -n "$profile" ]; then
+    file="$PROFILES_DIR/$profile.ini"
+    if [ -f "$file" ]; then
+      "$tool" "$shm" restore "$file" >/dev/null || { echo "warning: apply: could not load $file" >&2; rc=1; }
+    else
+      echo "warning: apply: no profile '$profile' in $PROFILES_DIR; the current settings stay" >&2
+      profile="$profile (missing)"
+      rc=1
+    fi
+  fi
+  if [ -n "$fgval" ]; then
+    "$tool" "$shm" set fgmode "$fgval" >/dev/null || { echo "warning: apply: could not set frame generation" >&2; rc=1; }
+  fi
+  mkdir -p "$(dirname "$log")"
+  printf '[apply] %s %s: profile=%s frame-generation=%s helper=%s\n' "$(date '+%F %T')" \
+    "${game:-a program}" "${profile:-kept}" "${fg:-kept}" "$([ "$start" = 1 ] && echo started-if-needed || echo not-started)" \
+    >> "$log" 2>/dev/null || true
+  return "$rc"
+}
+
 case "${1:-}" in
   init) cmd_init ;;
   setup) cmd_setup ;;
@@ -1169,6 +1253,8 @@ case "${1:-}" in
   runners) cmd_runners ;;
   detect-gpu) cmd_detect_gpu ;;
   import-binaries) shift; cmd_import_binaries "$@" ;;
+  apply) shift; cmd_apply "$@" ;;
+  profiles) load_config >/dev/null 2>&1; cmd_profiles ;;
   ""|help|--help|-h) usage ;;
   *) usage >&2; exit 1 ;;
 esac

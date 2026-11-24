@@ -372,6 +372,30 @@ Newer Plasma rewrites the file on load: `[General] rules=/count=` becomes `Order
 `decorationpolicy=none`. The code reads and writes whichever list the file has, and writes both border keys.
 Confirmed working on the user's Plasma: the stream and menu both came out at 1920x1080.
 
+## ENV_MOD connection (2026-11-24, 0.5.0, confirmed on Faugus, Steam and the picture viewer)
+
+Connected, not merged: ENV_MOD stays its own program and calls one command of ours.
+
+- `dlssnr-helper apply` is the whole contract. It runs `cmd_start`, which returns at once when the helper
+  runs and otherwise restores config.ini before starting it. Then it restores `profiles/NAME.ini` and sets
+  `fgmode` with dlssnr-shmctl. The order matters: the game's settings must land after config.ini. Problems are warnings,
+  and the exit status only says whether everything asked for was done.
+- Settings are global (one header), and the GTK window saves every header change into config.ini. So a
+  game's profile stays in effect after the game, and "Keep" means "whatever is set now". Give every game
+  that needs particular settings its own profile.
+- `env_mod-run` (~/.DEV/.scripts/ENV_MOD): when the final environment has VKLayer_DLSS5=1, it reads the
+  profile's `"dlss5": {"start", "profile", "fg"}` (defaults true / "" / "keep") and starts
+  `systemd-run --user --collect -p KillMode=process ... dlssnr-helper apply ...` before exec'ing the game.
+  - Through systemd, the helper is a child of the user manager. As a child of the game, Steam's reaper would count it as part of the game,
+    and it would inherit the game's Proton variables.
+  - KillMode=process keeps the helper alive when `apply` exits.
+  - Without systemd-run, it falls back to a new session.
+  - `--dry-run` shows the command.
+- ENV_MOD GUI: the game editor's "DLSS5-NR-VKLayer" group (switch, profile combo, FG combo). It saves into the same
+  profile JSON. Backups of both ENV_MOD files are in `ENV_MOD/old/*.before-dlss5`.
+- The picture viewer launcher runs `apply --fg off`. chiaki-ng's ENV_MOD profile was given `"fg": "2x"`,
+  so streaming gets it back.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

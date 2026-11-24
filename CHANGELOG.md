@@ -1,13 +1,34 @@
 # Changelog
 
 All notable changes to **DLSS5-NR-VKLayer Enhanced**. Versions follow `MAJOR.MINOR.PATCH`: a new feature
-release raises MINOR (0.5.0), fixes on top of a release raise PATCH (0.4.1). The version lives in
+release raises MINOR (0.6.0), fixes on top of a release raise PATCH (0.5.1). The version lives in
 `common/version.h`, `meson.build` and `packaging/*.spec`; keep them equal. The technical detail behind each
 entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
-Nothing yet.
+## [0.5.0] — 2026-11-24 — ENV_MOD connection
+
+Shared-memory protocol: still **v26**; no other part needs updating with it.
+
+### Added
+- `dlssnr-helper apply [--profile NAME] [--fg off|2x] [--no-start] [--game NAME]`, for launchers: starts
+  the helper if it is not running, then loads one program's saved profile and frame generation setting
+  (after the saved settings, so they win). It writes an `[apply]` line to the helper log. `dlssnr-helper profiles`
+  lists the saved profile names.
+- ENV_MOD connection (in ENV_MOD itself, not in this project): `env_mod-run` calls `apply` beside each
+  game whose profile has VKLayer_DLSS5 on. It runs outside the game's process tree, through `systemd-run --user`, so the
+  helper is not counted as part of the game. ENV_MOD's game editor has a DLSS5-NR-VKLayer section: start the
+  helper, which profile, frame generation.
+
+### Fixed
+- In-game keys (F10 / F11 / F12) on still pictures, such as a photo in mpv: the keys were read only when
+  the program presented a frame, so presses piled up and all landed on the next picture. The idle repaint
+  now reads them too, redraws the picture at once, and shows the key's label fading on it.
+- The helper hung for good ("frame generation: evaluate") when a window changed size with frame
+  generation on (a picture viewer going full screen): rebuilding the model for the new size initialises
+  NGX again, under frame generation. Frame generation now switches itself off for the rest of that helper
+  run instead, and the model keeps working; it is back when the helper restarts.
 
 ## [0.4.0] — 2026-11-24 — "DLSS5-NR-VKLayer Enhanced"
 
