@@ -754,8 +754,9 @@ struct SwapchainState {
     bool extraImage = false;   // asked for one more image at creation
     double lastRealMs = 0.0;   // when the application last presented, and the gap between its presents
     double intervalMs = 0.0;
-    // The last 240 gaps, for the "1% low" (the slowest 1% of them).
-    static constexpr uint32_t kGaps = 240;
+    // The last 1000 gaps: the "1% low" and "0.1% low" (the slowest 1% / 0.1% of them), and the OSD's graph.
+    static constexpr uint32_t kGaps = 1000;
+    static constexpr uint32_t kGraphGaps = 240;   // how many the graph shows
     float gaps[kGaps] = {};
     uint32_t gapCount = 0, gapPos = 0, gapsSincePublish = 0;
     uint64_t genShown = 0, genMissed = 0;
@@ -763,10 +764,11 @@ struct SwapchainState {
     // The in-game OSD (top-left), built when first shown; its text is repainted 4 times a second.
     std::unique_ptr<dlssnr::OsdVk> osd;
     bool osdOff = false;
-    double osdNextMs = 0.0, osdBaseMs = 0.0;
+    double osdNextMs = 0.0, osdBaseMs = 0.0, osdGraphNextMs = 0.0;
     uint64_t osdFrames = 0, osdBaseFrames = 0, osdBaseGen = 0;
     double osdGameFps = 0.0, osdGenFps = 0.0;
     float p99Ms = 0.0f;   // the slowest 1% of the gaps, as last measured
+    float p999Ms = 0.0f;  // the slowest 0.1%
 };
 
 struct DeviceChain {
@@ -2035,11 +2037,24 @@ static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
                 std::nth_element(sorted, sorted + k, sorted + sc.gapCount);
                 dc->shm.hdr->layerFrameP99Bits.store(FloatToBits(sorted[k]));
                 sc.p99Ms = sorted[k];
+                // The 0.1% low needs a full ring to mean anything; until then it is the 1% low's.
+                const uint32_t k2 = std::min(sc.gapCount - 1, uint32_t(double(sc.gapCount) * 0.999));
+                std::nth_element(sorted + k, sorted + k2, sorted + sc.gapCount);
+                sc.p999Ms = sorted[k2];
             }
         }
     }
     sc.lastRealMs = now;
     ++sc.osdFrames;
+}
+
+// The newest `count` gaps, oldest first: the OSD's graph.
+static std::vector<float> RecentGaps(const SwapchainState& sc, uint32_t count) {
+    const uint32_t n = std::min(count, sc.gapCount);
+    std::vector<float> out(n);
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = sc.gaps[(sc.gapPos + SwapchainState::kGaps - n + i) % SwapchainState::kGaps];
+    return out;
 }
 
 static bool OsdShown(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->osdShown.load() != 0; }
@@ -2082,21 +2097,20 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
     }
     lines.push_back({"FPS", fg ? OsdFmt("%.0f  (%.0f + %.0f FG)", total, sc.osdGameFps, sc.osdGenFps)
                                : OsdFmt("%.0f", sc.osdGameFps)});
-    std::string frame = total > 0.5 ? OsdFmt("%.1f MS", 1000.0 / total) : std::string("-");
-    if (sc.p99Ms > 0.0f) frame += OsdFmt("   1%% LOW %.0f", 1000.0 / double(sc.p99Ms));
-    lines.push_back({"FRAME", frame});
-    if (h) {
-        // The layer's own time per frame (the model's round trip included), and its share of the time the
-        // game gives each frame: past 100 % the work slows the game down.
-        // With neural rendering off the layer does no work; the header still holds the last value.
-        const double work = double(BitsToFloat(h->layerMsBits.load()));
-        std::string w = OsdFmt("%.1f MS", work);
-        if (sc.osdGameFps > 1.0) w += OsdFmt("   BUDGET %.0f%%", work / (1000.0 / sc.osdGameFps) * 100.0);
-        lines.push_back({"WORK", ShmNeuralEnabled(h) ? w : std::string("-   NR OFF")});
-        const unsigned passed = h->layerPassedThrough.load(), genSkipped = h->layerGenSkipped.load();
-        lines.push_back({"PACE", fg ? OsdFmt("WAIT %.1f MS   SKIP %u + %u", double(BitsToFloat(h->layerHoldMsBits.load())),
-                                             passed, genSkipped)
-                                    : OsdFmt("SKIP %u", passed)});
+    {
+        // The real frames' gaps: the newest one the graph shows, and the slowest of those.
+        const std::vector<float> recent = RecentGaps(sc, SwapchainState::kGraphGaps);
+        std::string frame = total > 0.5 ? OsdFmt("%.1f MS", 1000.0 / total) : std::string("-");
+        if (!recent.empty()) frame += OsdFmt("   MAX %.1f MS", double(*std::max_element(recent.begin(), recent.end())));
+        lines.push_back({"FRAME", frame});
+    }
+    {
+        std::string lows;
+        if (sc.p99Ms > 0.0f) lows += OsdFmt("1%% %.0f", 1000.0 / double(sc.p99Ms));
+        if (sc.p999Ms > 0.0f) lows += OsdFmt("   0.1%% %.0f", 1000.0 / double(sc.p999Ms));
+        dlssnr::OsdLine low{"LOWS", lows.empty() ? std::string("-") : lows};
+        low.graphBelow = true;   // the frame-time graph sits under the frame rate's lines
+        lines.push_back(low);
     }
     std::string gpu;
     const auto add = [](std::string& to, const std::string& part) { to += (to.empty() ? "" : "  ") + part; };
@@ -2110,13 +2124,41 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
     if (r.cpuPct >= 0) add(cpu, OsdFmt("%.0f%%", double(r.cpuPct)));
     if (r.cpuW >= 0) add(cpu, OsdFmt("%.0f W", double(r.cpuW)));
     if (r.cpuTempC >= 0) add(cpu, OsdFmt("%.0f^C", double(r.cpuTempC)));
+    if (r.gameCpuPct >= 0) add(cpu, OsdFmt(" GAME %.0f%%", double(r.gameCpuPct)));
     lines.push_back({"CPU", cpu.empty() ? std::string("-") : cpu});
+    if (r.ramTotalGB > 0) {
+        std::string ram = OsdFmt("%.1f / %.0f GB", double(r.ramUsedGB), double(r.ramTotalGB));
+        if (r.gameRamGB >= 0) ram += OsdFmt("   GAME %.1f GB", double(r.gameRamGB));
+        lines.push_back({"RAM", ram});
+    }
     if (h) {
+        // The layer's own time per frame (the model's round trip included), and its share of the time the
+        // game gives each frame: past 100 % the work slows the game down. With neural rendering off the
+        // layer does no work; the header still holds the last value.
+        const double work = double(BitsToFloat(h->layerMsBits.load()));
+        std::string w = OsdFmt("%.1f MS", work);
+        if (sc.osdGameFps > 1.0) w += OsdFmt("   BUDGET %.0f%%", work / (1000.0 / sc.osdGameFps) * 100.0);
+        lines.push_back({"WORK", ShmNeuralEnabled(h) ? w : std::string("-   NR OFF")});
+        const unsigned passed = h->layerPassedThrough.load(), genSkipped = h->layerGenSkipped.load();
+        lines.push_back({"PACE", fg ? OsdFmt("WAIT %.1f MS   SKIP %u + %u", double(BitsToFloat(h->layerHoldMsBits.load())),
+                                             passed, genSkipped)
+                                    : OsdFmt("SKIP %u", passed)});
         lines.push_back({"NR", h->enabled.load()
                                    ? OsdFmt("ON  MODEL %.1f MS", double(BitsToFloat(h->helperEvalMsBits.load())))
                                    : std::string("OFF")});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", h->fgMode.load() ? "FG 2X" : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
+    }
+    // The hardware, in grey at the bottom: what these numbers are about.
+    if (r.namesReady.load(std::memory_order_acquire)) {
+        for (const char* name : { r.gpuName, r.cpuName }) {
+            if (!*name) continue;
+            dlssnr::OsdLine hw;
+            hw.label = name;
+            hw.title = true;
+            hw.dim = true;
+            lines.push_back(hw);
+        }
     }
     return lines;
 }
@@ -2146,7 +2188,13 @@ static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, V
     const double now = NowMs();
     if (now >= sc.osdNextMs) {
         sc.osdNextMs = now + 250.0;
+        sc.osdGraphNextMs = now + 50.0;
         sc.osd->SetLines(OsdLines(dc, sc, now));
+        sc.osd->SetGraph(RecentGaps(sc, SwapchainState::kGraphGaps));
+    } else if (now >= sc.osdGraphNextMs) {
+        // The graph moves twenty times a second; the numbers keep their four.
+        sc.osdGraphNextMs = now + 50.0;
+        sc.osd->SetGraph(RecentGaps(sc, SwapchainState::kGraphGaps));
     }
     sc.osd->Record(cb, image);
 }

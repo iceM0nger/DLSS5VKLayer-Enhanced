@@ -5,7 +5,8 @@
 // Drawn the way the "active" badge is (badge/badge_vk.h): the corner is blitted into an rgba16f image,
 // the badge's compute pass lays the premultiplied panel over it, and it is blitted back -- no render
 // pass, no storage usage on the swapchain. Unlike the badge the panel's text changes, so it is painted
-// on the CPU a few times a second into one of three staging buffers and uploaded by the next Record.
+// on the CPU into one of four staging buffers and uploaded by the next Record: the text four times a
+// second, the frame-time graph under it twenty times a second (only once the last paint was uploaded).
 #include "../shader_vk.h"
 
 #include <string>
@@ -17,6 +18,8 @@ struct OsdLine {
     std::string label;   // green, in the left column (a title: the whole line, across both columns)
     std::string value;   // white
     bool title = false;
+    bool dim = false;         // a title drawn in grey (the hardware's names at the bottom)
+    bool graphBelow = false;  // the frame-time graph goes under this line
 };
 
 class OsdVk : public Shader_Vk {
@@ -30,10 +33,14 @@ class OsdVk : public Shader_Vk {
 
     // New text; uploaded by the next Record. At most kRows lines of kValueCols characters each.
     void SetLines(const std::vector<OsdLine>& lines);
+    // New frame times for the graph, oldest first, in milliseconds. Painted with the current text, but only
+    // when the previous paint has been uploaded, so a fast caller never outruns the staging buffers.
+    void SetGraph(const std::vector<float>& frameMs);
     // Lays the panel over `image`, which must be in PRESENT_SRC_KHR and is left there.
     bool Record(VkCommandBuffer cb, VkImage image);
 
-    static constexpr uint32_t kRows = 11;
+    static constexpr uint32_t kRows = 16;
+    static constexpr uint32_t kGraphLines = 5;   // the graph's height, in text lines
     static constexpr uint32_t kLabelCols = 7;
     static constexpr uint32_t kValueCols = 32;
 
@@ -45,11 +52,19 @@ class OsdVk : public Shader_Vk {
         uint32_t pad;
     };
     static constexpr uint32_t kSlots = 8;
-    static constexpr uint32_t kStaging = 3;
+    static constexpr uint32_t kStaging = 4;
 
     bool MakeImage(VkFormat format, VkImageUsageFlags usage, VkImage* image, VkDeviceMemory* memory,
                    VkImageView* view);
-    void Paint(const std::vector<OsdLine>& lines, uint8_t* rgba) const;
+    void Paint(uint8_t* rgba) const;
+    void Repaint();
+
+    std::vector<OsdLine> _lines;
+    std::vector<float> _graph;
+    // Painted here, in ordinary memory, then copied to a staging buffer in one go. The staging memory is
+    // host-visible and often write-combined: fine to write, very slow to read, and the graph's blending
+    // reads every pixel it touches (painting into it directly cost tens of milliseconds a frame).
+    std::vector<uint8_t> _canvas;
 
     bool _ready = false;
     const char* _reason = "not built";

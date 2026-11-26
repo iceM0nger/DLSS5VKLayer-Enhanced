@@ -412,6 +412,29 @@ Connected, not merged: ENV_MOD stays its own program and calls one command of ou
 - In ENV_MOD, `env_mod-run` sets the two variables for recognised games, using the profile's saved name.
   `window.json` `game_badge: false` (the Preferences switch) leaves them out.
 
+## OSD: more information and a frame-time graph (2026-11-26, 0.5.3, confirmed: TotK 165 fps with it open)
+
+The user kept the current look over a MangoHud-style redesign, and asked for more information and a graph.
+- `OsdLine` gained `dim` (a grey title line) and `graphBelow` (the graph goes under that line).
+- `OsdVk` keeps the last lines and graph samples:
+  - `SetLines` (4 Hz) repaints; `SetGraph` (20 Hz, from `RecordOsd`) repaints only when the last paint has been
+    uploaded (`_pending < 0`), so the four staging buffers (was three) are never overrun.
+  - kRows 16, plus kGraphLines 5 of height for the graph.
+  - `Paint` draws the graph with an `over` blend: a blue-grey rounded box, a fill under the line, a dashed
+    median, and the column colour from the worst of its two samples (amber > 1.5x median, red > 2x). The scale's
+    top is the peak x1.15, at least 2x the median, rounded up to 5 ms.
+- First test: TotK fell from ~120 to ~18 fps the moment the OSD opened (log: 30 composed frames per 1.7 s).
+  `Paint` wrote straight into the mapped staging buffer, which is host-visible and write-combined. The
+  graph's `over` blend reads every pixel back, and reads from that memory are very slow: tens of ms per paint, 20 paints
+  a second. Now `Paint` draws into `_canvas` (ordinary memory) and `Repaint` copies it across with one memcpy.
+- `SwapchainState::kGaps` 240 -> 1000. `p999Ms` is found next to `p99Ms` with a second `nth_element` on the upper part.
+  `RecentGaps` returns the newest `kGraphGaps` (240) gaps, oldest first.
+- `sysstats`:
+  - RAM from /proc/meminfo (total less available);
+  - the game's resident memory from /proc/self/statm;
+  - the game's CPU share from utime+stime in /proc/self/stat, over the elapsed time, divided by online CPUs;
+  - the GPU name from nvmlDeviceGetName and the CPU name from /proc/cpuinfo, written once before `namesReady`.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

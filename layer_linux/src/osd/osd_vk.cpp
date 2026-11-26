@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -82,6 +83,10 @@ constexpr float kGreen[3] = { 0.46f, 0.73f, 0.0f };
 constexpr float kText[3] = { 0.93f, 0.93f, 0.93f };
 constexpr float kPanel[3] = { 0.03f, 0.03f, 0.03f };
 constexpr float kPanelAlpha = 0.62f;
+constexpr float kDim[3] = { 0.60f, 0.62f, 0.66f };
+constexpr float kGraphBg[3] = { 0.24f, 0.31f, 0.42f };   // a blue-grey box behind the graph
+constexpr float kAmber[3] = { 0.94f, 0.70f, 0.20f };
+constexpr float kRed[3] = { 0.95f, 0.32f, 0.27f };
 
 }  // namespace
 
@@ -109,7 +114,7 @@ OsdVk::OsdVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice devi
     _scale = std::min<uint32_t>(8, std::max<uint32_t>(1, uint32_t(std::lround(swapchainHeight / 540.0))));
     const uint32_t s = _scale, pad = 5 * s, lineH = 11 * s;
     _w = pad * 2 + (kLabelCols + 1 + kValueCols) * 6 * s - s;
-    _h = pad * 2 + kRows * lineH - 4 * s;
+    _h = pad * 2 + (kRows + kGraphLines) * lineH - 4 * s;
     const uint32_t margin = std::max<uint32_t>(12, uint32_t(swapchainHeight * 0.02));
     if (_w + 2 * margin > swapchainWidth || _h + 2 * margin > swapchainHeight) {
         _reason = "the window is too small for it";
@@ -235,7 +240,8 @@ bool OsdVk::MakeImage(VkFormat format, VkImageUsageFlags usage, VkImage* image, 
     return _vk->vkCreateImageView(_device, &vi, nullptr, view) == VK_SUCCESS;
 }
 
-void OsdVk::Paint(const std::vector<OsdLine>& lines, uint8_t* rgba) const {
+void OsdVk::Paint(uint8_t* rgba) const {
+    const std::vector<OsdLine>& lines = _lines;
     std::memset(rgba, 0, size_t(_w) * _h * 4);
     const auto put = [&](int x, int y, const float* rgb, float a) {
         if (x < 0 || y < 0 || x >= int(_w) || y >= int(_h)) return;
@@ -243,18 +249,30 @@ void OsdVk::Paint(const std::vector<OsdLine>& lines, uint8_t* rgba) const {
         for (int i = 0; i < 3; ++i) p[i] = uint8_t(std::lround(std::min(1.0f, rgb[i] * a) * 255.0f));
         p[3] = uint8_t(std::lround(a * 255.0f));
     };
+    // "Over" onto what is already there (premultiplied), for the graph's layers.
+    const auto over = [&](int x, int y, const float* rgb, float a) {
+        if (x < 0 || y < 0 || x >= int(_w) || y >= int(_h) || a <= 0.0f) return;
+        uint8_t* p = &rgba[(size_t(y) * _w + x) * 4];
+        for (int i = 0; i < 3; ++i)
+            p[i] = uint8_t(std::lround(std::min(1.0f, rgb[i] * a + p[i] / 255.0f * (1.0f - a)) * 255.0f));
+        p[3] = uint8_t(std::lround(std::min(1.0f, a + p[3] / 255.0f * (1.0f - a)) * 255.0f));
+    };
     const uint32_t s = _scale, pad = 5 * s, lineH = 11 * s;
     const uint32_t rows = std::min<uint32_t>(kRows, uint32_t(lines.size()));
     if (!rows) return;
+    int graphRow = -1;
+    for (uint32_t i = 0; i < rows; ++i)
+        if (lines[i].graphBelow) { graphRow = int(i); break; }
+    const uint32_t graphBlock = graphRow >= 0 ? kGraphLines * lineH : 0;
     // The panel only as tall as its lines, and only as wide as the longest one, with rounded corners.
     // Widest line in characters: a title spans both columns, the rest are label column + value.
     const size_t totalCols = kLabelCols + 1 + kValueCols;
-    size_t longest = 0;
+    size_t longest = graphRow >= 0 ? kLabelCols + 1 + 26 : 0;   // the graph wants some width
     for (uint32_t i = 0; i < rows; ++i)
         longest = std::max(longest, lines[i].title ? std::min(lines[i].label.size(), totalCols)
                                                    : kLabelCols + 1 + std::min<size_t>(lines[i].value.size(), kValueCols));
     const uint32_t pw = std::min(_w, uint32_t(pad * 2 + longest * 6 * s - s));
-    const uint32_t ph = std::min(_h, pad * 2 + rows * lineH - 4 * s);
+    const uint32_t ph = std::min(_h, pad * 2 + rows * lineH - 4 * s + graphBlock);
     const float r = float(3 * s);
     for (uint32_t y = 0; y < ph; ++y)
         for (uint32_t x = 0; x < pw; ++x) {
@@ -278,22 +296,87 @@ void OsdVk::Paint(const std::vector<OsdLine>& lines, uint8_t* rgba) const {
         }
     };
     for (uint32_t i = 0; i < rows; ++i) {
-        const uint32_t y = pad + i * lineH;
+        const uint32_t y = pad + i * lineH + (graphRow >= 0 && int(i) > graphRow ? graphBlock : 0);
         if (lines[i].title) {
-            text(lines[i].label, totalCols, pad, y, kGreen);
+            text(lines[i].label, totalCols, pad, y, lines[i].dim ? kDim : kGreen);
             continue;
         }
         text(lines[i].label, kLabelCols, pad, y, kGreen);
         text(lines[i].value, kValueCols, pad + (kLabelCols + 1) * 6 * s, y, kText);
     }
+    if (graphRow < 0) return;
+
+    // The frame-time graph: a box the width of the panel, one column per few frames, newest on the right.
+    // The dashed line is the median frame time; a frame half again as slow is amber, twice as slow red.
+    const int gx0 = int(pad), gy0 = int(pad + (graphRow + 1) * lineH);
+    const int gw = int(pw) - 2 * int(pad), gh = int(graphBlock) - int(4 * s);
+    if (gw < 8 || gh < 8) return;
+    const float gr = float(2 * s);
+    for (int y = 0; y < gh; ++y)
+        for (int x = 0; x < gw; ++x) {
+            const float cx = std::min(float(x) + 0.5f, float(gw) - float(x) - 0.5f);
+            const float cy = std::min(float(y) + 0.5f, float(gh) - float(y) - 0.5f);
+            float a = 0.42f;
+            if (cx < gr && cy < gr) a *= std::min(1.0f, std::max(0.0f, gr - std::hypot(gr - cx, gr - cy) + 0.5f));
+            over(gx0 + x, gy0 + y, kGraphBg, a);
+        }
+    const std::vector<float>& g = _graph;
+    const size_t n = g.size();
+    if (n < 2) return;
+    std::vector<float> sorted(g);
+    std::nth_element(sorted.begin(), sorted.begin() + n / 2, sorted.end());
+    const float median = std::max(0.1f, sorted[n / 2]);
+    const float peak = *std::max_element(g.begin(), g.end());
+    // The scale: up to the slowest frame (with room), at least twice the median, in whole 5 ms steps.
+    float top = std::max(peak * 1.15f, median * 2.0f);
+    top = std::max(5.0f, std::ceil(top / 5.0f) * 5.0f);
+    const auto yOf = [&](float ms) {
+        return gy0 + gh - 1 - int(std::lround(std::min(ms, top) / top * float(gh - 1)));
+    };
+    const int ym = yOf(median);
+    for (int x = 0; x < gw; x += int(4 * s))
+        for (int d = 0; d < int(2 * s) && x + d < gw; ++d) over(gx0 + x + d, ym, kText, 0.35f);
+    const int thick = std::max(1, int(s) / 2 + 1);
+    int prevY = -1;
+    for (int x = 0; x < gw; ++x) {
+        const float f = float(x) * float(n - 1) / float(std::max(1, gw - 1));
+        const size_t i0 = size_t(f);
+        const size_t i1 = std::min(n - 1, i0 + 1);
+        const float v = g[i0] + (g[i1] - g[i0]) * (f - float(i0));
+        // The column's worst frame decides its colour, so a single spike is not lost between columns.
+        const float worst = std::max(g[i0], g[i1]);
+        const float* col = worst > median * 2.0f ? kRed : worst > median * 1.5f ? kAmber : kGreen;
+        const int y = yOf(v);
+        for (int yy = y + 1; yy < gy0 + gh; ++yy) over(gx0 + x, yy, col, 0.16f);
+        const int a = prevY < 0 ? y : std::min(prevY, y), b = prevY < 0 ? y : std::max(prevY, y);
+        for (int yy = a - thick / 2; yy <= b + (thick - 1) / 2; ++yy) over(gx0 + x, yy, col, 1.0f);
+        prevY = y;
+    }
+    // The scale's top, small and grey, in the corner.
+    char label[16];
+    std::snprintf(label, sizeof(label), "%.0f MS", double(top));
+    text(label, 8, uint32_t(gx0) + 2 * s, uint32_t(gy0) + 2 * s, kDim);
+}
+
+void OsdVk::Repaint() {
+    const uint32_t i = _nextStaging;
+    _nextStaging = (_nextStaging + 1) % kStaging;
+    _canvas.resize(size_t(_w) * _h * 4);
+    Paint(_canvas.data());
+    std::memcpy(_stagingMap[i], _canvas.data(), _canvas.size());
+    _pending = int(i);
 }
 
 void OsdVk::SetLines(const std::vector<OsdLine>& lines) {
     if (!Usable()) return;
-    const uint32_t i = _nextStaging;
-    _nextStaging = (_nextStaging + 1) % kStaging;
-    Paint(lines, static_cast<uint8_t*>(_stagingMap[i]));
-    _pending = int(i);
+    _lines = lines;
+    Repaint();
+}
+
+void OsdVk::SetGraph(const std::vector<float>& frameMs) {
+    if (!Usable()) return;
+    _graph = frameMs;
+    if (_pending < 0 && !_lines.empty()) Repaint();
 }
 
 bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {

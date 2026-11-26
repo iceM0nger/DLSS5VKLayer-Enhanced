@@ -7,6 +7,17 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-11-26 — OSD graph
+
+Shared-memory protocol: still **v26**; only the layer changed.
+
+### Added
+- The F10 OSD has more information and a live frame-time graph. It keeps its look (pixel font, green labels, dark panel).
+  - A graph of the last 240 real frames' times sits under the frame-rate lines and moves 20 times a second.
+    A dashed line marks the median, and frames 1.5x / 2x slower than it turn amber / red. The scale is in the corner.
+  - New: max frame time, 0.1% low (the frame history is now 1000 frames), system RAM, the game's own CPU share
+    and RAM, and the GPU's and CPU's names in grey at the bottom.
+
 ## [0.5.2] — 2026-11-26 — OSD fix
 
 Shared-memory protocol: still **v26**; only the layer changed.

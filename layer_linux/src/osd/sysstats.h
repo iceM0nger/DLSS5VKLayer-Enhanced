@@ -2,12 +2,15 @@
 // The machine's load for the in-game OSD: GPU busy, power, temperature, clock and memory from NVIDIA's
 // management library (loaded at run time, so the layer works without it), CPU busy from /proc/stat,
 // CPU package power from the RAPL energy counter (powercap "package-0"; AMD Zen exposes it too) and
-// CPU temperature from k10temp / coretemp / zenpower.
+// CPU temperature from k10temp / coretemp / zenpower. Memory from /proc/meminfo; the game's own CPU
+// time and resident memory from /proc/self (the layer runs inside the game's process). The GPU's and
+// CPU's names are read once.
 //
 // Read on a thread of its own every half second: NVML calls can take milliseconds, which the game's
 // present must never wait for. The present only reads the atomics. Started when the OSD is first shown,
 // stopped when the device goes away. A program inside the Steam Runtime container sees the same /proc
 // and /sys, and the container imports the driver's NVML.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -17,13 +20,19 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 namespace dlssnr {
 namespace sysstats {
 
 struct Readings {
     std::atomic<float> gpuPct{-1}, gpuW{-1}, gpuLimitW{-1}, gpuTempC{-1}, gpuMHz{-1}, vramUsedGB{-1},
-        vramTotalGB{-1}, cpuPct{-1}, cpuW{-1}, cpuTempC{-1};
+        vramTotalGB{-1}, cpuPct{-1}, cpuW{-1}, cpuTempC{-1}, ramUsedGB{-1}, ramTotalGB{-1}, gameCpuPct{-1},
+        gameRamGB{-1};
+    // Written once by the reader before namesReady is set, read only after it.
+    char gpuName[64] = {0};
+    char cpuName[64] = {0};
+    std::atomic<bool> namesReady{false};
 };
 
 inline Readings& Now() {
@@ -58,6 +67,9 @@ struct State {
     int (*temp)(void*, int, unsigned int*) = nullptr;
     int (*clock)(void*, int, unsigned int*) = nullptr;
     int (*mem)(void*, NvmlMem*) = nullptr;
+    // the game process
+    unsigned long long lastGameTicks = 0;
+    long ticksPerSecond = 100, cpus = 1, pageBytes = 4096;
     // CPU
     std::string energyPath, tempPath;
     unsigned long long energyRange = 0, lastEnergy = 0, lastIdle = 0, lastTotal = 0;
@@ -81,10 +93,31 @@ inline void OpenSources(State& s) {
             s.temp = reinterpret_cast<decltype(s.temp)>(dlsym(lib, "nvmlDeviceGetTemperature"));
             s.clock = reinterpret_cast<decltype(s.clock)>(dlsym(lib, "nvmlDeviceGetClockInfo"));
             s.mem = reinterpret_cast<decltype(s.mem)>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
+            auto name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(dlsym(lib, "nvmlDeviceGetName"));
+            if (name) name(s.dev, Now().gpuName, sizeof(Now().gpuName) - 1);
         } else {
             s.dev = nullptr;
         }
     }
+    // "AMD Ryzen 9 9950X3D 16-Core Processor": the first CPU's model name.
+    if (FILE* f = std::fopen("/proc/cpuinfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "model name", 10) != 0) continue;
+            const char* v = std::strchr(line, ':');
+            if (!v) break;
+            ++v;
+            while (*v == ' ' || *v == '\t') ++v;
+            std::snprintf(Now().cpuName, sizeof(Now().cpuName), "%s", v);
+            Now().cpuName[std::strcspn(Now().cpuName, "\n")] = 0;
+            break;
+        }
+        std::fclose(f);
+    }
+    s.ticksPerSecond = std::max(1L, sysconf(_SC_CLK_TCK));
+    s.cpus = std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
+    s.pageBytes = std::max(1L, sysconf(_SC_PAGESIZE));
+    Now().namesReady.store(true, std::memory_order_release);
     for (int i = 0; i < 4; ++i) {
         const std::string zone = "/sys/class/powercap/intel-rapl:" + std::to_string(i);
         if (ReadLine(zone + "/name") == "package-0" && !ReadLine(zone + "/energy_uj").empty()) {
@@ -141,6 +174,50 @@ inline void Sample(State& s) {
                                              : (s.energyRange ? s.energyRange - s.lastEnergy + energy : 0);
             if (d) r.cpuW = float(double(d) / 1e6 / dt);
         }
+    }
+    // Memory: what is in use, as `free` counts it (total less available).
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long totalKb = 0, availKb = 0, kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) totalKb = kb;
+            else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) availKb = kb;
+        }
+        std::fclose(f);
+        if (totalKb) {
+            r.ramTotalGB = float(double(totalKb) / 1048576.0);
+            r.ramUsedGB = float(double(totalKb - std::min(availKb, totalKb)) / 1048576.0);
+        }
+    }
+    // The game: resident memory, and its CPU time as a share of the whole machine (all cores = 100 %).
+    {
+        unsigned long long sizePages = 0, residentPages = 0;
+        if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+            if (std::fscanf(f, "%llu %llu", &sizePages, &residentPages) == 2)
+                r.gameRamGB = float(double(residentPages) * double(s.pageBytes) / 1073741824.0);
+            std::fclose(f);
+        }
+        unsigned long long ticks = 0;
+        if (FILE* f = std::fopen("/proc/self/stat", "r")) {
+            char buf[1024];
+            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+            buf[n] = 0;
+            std::fclose(f);
+            // Fields after the command name, which is in parentheses and may contain spaces: utime is
+            // the 14th field, stime the 15th, so the 12th and 13th after the closing parenthesis.
+            if (const char* p = std::strrchr(buf, ')')) {
+                unsigned long long ut = 0, st = 0;
+                if (std::sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) == 2)
+                    ticks = ut + st;
+            }
+        }
+        if (s.primed && ticks >= s.lastGameTicks) {
+            const double dt = std::chrono::duration<double>(now - s.last).count();
+            if (dt > 0.0)
+                r.gameCpuPct = float(100.0 * double(ticks - s.lastGameTicks) / double(s.ticksPerSecond) / dt /
+                                     double(s.cpus));
+        }
+        s.lastGameTicks = ticks;
     }
     s.lastIdle = idle;
     s.lastTotal = total;

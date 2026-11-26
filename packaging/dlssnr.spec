@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.2}
+%{!?dlssnr_version: %global dlssnr_version 0.5.3}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Nov 26 2026 DLSS5-NR-VKLayer Enhanced - 0.5.3-1
+- F10 OSD: live frame-time graph, max frame time, 0.1% low, RAM, game CPU and RAM, hardware names.
+
 * Thu Nov 26 2026 DLSS5-NR-VKLayer Enhanced - 0.5.2-1
 - Fixed: the F10 OSD read 0 FPS with neural rendering off (F12).
 
