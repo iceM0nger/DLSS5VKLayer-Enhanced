@@ -4121,6 +4121,30 @@ void BuildSettings(GtkWidget* stack) {
         adw_action_row_add_suffix(ADW_ACTION_ROW(solid), reset);
     }
     {
+        // The Wayland app ID, which KDE Window Rules and blur effects match the window by.
+        Section s = AddSection(page, "Window Identity", "purple",
+                               "Use this in KDE Window Rules or in a blur effect's window class list.");
+        GtkWidget* row = ActionRow(s, "Window Class (Wayland app ID)", kAppId);
+        gtk_widget_add_css_class(row, "property");
+        adw_action_row_set_subtitle_selectable(ADW_ACTION_ROW(row), TRUE);
+        GtkWidget* copy = gtk_button_new_from_icon_name("edit-copy-symbolic");
+        gtk_widget_add_css_class(copy, "flat");
+        gtk_widget_set_valign(copy, GTK_ALIGN_CENTER);
+        gtk_widget_set_tooltip_text(copy, "Copy to the clipboard");
+        g_signal_connect(copy, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer) {
+                             gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(b)), kAppId);
+                             gtk_button_set_icon_name(b, "object-select-symbolic");
+                             gtk_widget_set_tooltip_text(GTK_WIDGET(b), "Copied");
+                             g_object_ref(b);  // kept alive until the icon is back
+                             g_timeout_add_once(1500, [](gpointer p) {
+                                 gtk_button_set_icon_name(GTK_BUTTON(p), "edit-copy-symbolic");
+                                 gtk_widget_set_tooltip_text(GTK_WIDGET(p), "Copy to the clipboard");
+                                 g_object_unref(p);
+                             }, b);
+                         }), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(row), copy);
+    }
+    {
         BuildTraySection(page);
     }
     {

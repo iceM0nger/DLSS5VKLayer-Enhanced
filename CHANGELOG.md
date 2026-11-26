@@ -7,6 +7,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- GTK window, Settings: a **Window Identity** section under Appearance. It shows the window class
+  (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
+
 ## [0.5.3] — 2026-11-26 — OSD graph
 
 Shared-memory protocol: still **v26**; only the layer changed.
