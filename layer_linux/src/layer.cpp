@@ -2014,6 +2014,34 @@ static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb,
     RecordEnvModBadge(dc, sc, cb, image, envFade);
 }
 
+// The gap between the application's presents: the interval the generated frame splits, the 1% low and the
+// OSD's frame rate. Every real present counts, with neural rendering off too (F12), or the OSD would read 0.
+static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
+    const double now = NowMs();
+    if (sc.lastRealMs > 0.0) {
+        const double dt = now - sc.lastRealMs;
+        if (dt > 0.0 && dt < 100.0)
+            sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + dt * 0.1 : dt;
+        // Every gap up to a second goes into the 1% low; a longer one is a pause, not a frame.
+        if (dt > 0.0 && dt < 1000.0) {
+            sc.gaps[sc.gapPos] = float(dt);
+            sc.gapPos = (sc.gapPos + 1) % SwapchainState::kGaps;
+            if (sc.gapCount < SwapchainState::kGaps) ++sc.gapCount;
+            if (++sc.gapsSincePublish >= 30 && sc.gapCount >= 30 && dc->shm.hdr) {
+                sc.gapsSincePublish = 0;
+                float sorted[SwapchainState::kGaps];
+                std::copy(sc.gaps, sc.gaps + sc.gapCount, sorted);
+                const uint32_t k = uint32_t(double(sc.gapCount) * 0.99);
+                std::nth_element(sorted, sorted + k, sorted + sc.gapCount);
+                dc->shm.hdr->layerFrameP99Bits.store(FloatToBits(sorted[k]));
+                sc.p99Ms = sorted[k];
+            }
+        }
+    }
+    sc.lastRealMs = now;
+    ++sc.osdFrames;
+}
+
 static bool OsdShown(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->osdShown.load() != 0; }
 
 static std::string OsdFmt(const char* fmt, ...) {
@@ -2060,10 +2088,11 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
     if (h) {
         // The layer's own time per frame (the model's round trip included), and its share of the time the
         // game gives each frame: past 100 % the work slows the game down.
+        // With neural rendering off the layer does no work; the header still holds the last value.
         const double work = double(BitsToFloat(h->layerMsBits.load()));
         std::string w = OsdFmt("%.1f MS", work);
         if (sc.osdGameFps > 1.0) w += OsdFmt("   BUDGET %.0f%%", work / (1000.0 / sc.osdGameFps) * 100.0);
-        lines.push_back({"WORK", w});
+        lines.push_back({"WORK", ShmNeuralEnabled(h) ? w : std::string("-   NR OFF")});
         const unsigned passed = h->layerPassedThrough.load(), genSkipped = h->layerGenSkipped.load();
         lines.push_back({"PACE", fg ? OsdFmt("WAIT %.1f MS   SKIP %u + %u", double(BitsToFloat(h->layerHoldMsBits.load())),
                                              passed, genSkipped)
@@ -2889,7 +2918,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         lk = std::unique_lock<std::mutex>(dc->lock);
         PollHotkeys(dc);
         if (!ShmNeuralEnabled(dc->shm)) {
-            // Nothing is composed, but the toggle key's "OFF" label may still be fading out.
+            // Nothing is composed, but the frames still count for the OSD.
+            for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+                auto sit = dc->swapchains.find(pPresentInfo->pSwapchains[i]);
+                if (sit != dc->swapchains.end() && !sit->second.passThrough) CountPresent(dc, sit->second);
+            }
+            // The toggle key's "OFF" label may still be fading out, and the OSD may be shown.
             DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
             if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
             VkPresentInfoKHR pi = *pPresentInfo;
@@ -2933,32 +2967,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
             }
             const uint32_t waitCount = waitsConsumed ? 0u : pPresentInfo->waitSemaphoreCount;
             bool submittedWaits = false;
-            {
-                // The gap between the application's presents, which the generated frame splits.
-                const double now = NowMs();
-                if (sc.lastRealMs > 0.0) {
-                    const double dt = now - sc.lastRealMs;
-                    if (dt > 0.0 && dt < 100.0)
-                        sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + dt * 0.1 : dt;
-                    // Every gap up to a second goes into the 1% low; a longer one is a pause, not a frame.
-                    if (dt > 0.0 && dt < 1000.0) {
-                        sc.gaps[sc.gapPos] = float(dt);
-                        sc.gapPos = (sc.gapPos + 1) % SwapchainState::kGaps;
-                        if (sc.gapCount < SwapchainState::kGaps) ++sc.gapCount;
-                        if (++sc.gapsSincePublish >= 30 && sc.gapCount >= 30 && dc->shm.hdr) {
-                            sc.gapsSincePublish = 0;
-                            float sorted[SwapchainState::kGaps];
-                            std::copy(sc.gaps, sc.gaps + sc.gapCount, sorted);
-                            const uint32_t k = uint32_t(double(sc.gapCount) * 0.99);
-                            std::nth_element(sorted, sorted + k, sorted + sc.gapCount);
-                            dc->shm.hdr->layerFrameP99Bits.store(FloatToBits(sorted[k]));
-                            sc.p99Ms = sorted[k];
-                        }
-                    }
-                }
-                sc.lastRealMs = now;
-                ++sc.osdFrames;
-            }
+            CountPresent(dc, sc);
             const bool composed = ProcessPresent(dc, sc, queue, sc.images[pPresentInfo->pImageIndices[i]],
                                                  waitCount, pPresentInfo->pWaitSemaphores,
                                                  /*repaint=*/false, &submittedWaits);

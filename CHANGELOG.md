@@ -7,6 +7,14 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-11-26 — OSD fix
+
+Shared-memory protocol: still **v26**; only the layer changed.
+
+### Fixed
+- The F10 OSD with neural rendering off (F12): FPS read 0 and FRAME "-", because frames were only counted on
+  the path that composes. Every real present counts now. WORK shows "- NR OFF" instead of the last value from before F12.
+
 ## [0.5.1] — 2026-11-24 — ENV_MOD badge
 
 Shared-memory protocol: still **v26**; only the layer changed.

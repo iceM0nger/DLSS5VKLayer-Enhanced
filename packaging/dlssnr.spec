@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.1}
+%{!?dlssnr_version: %global dlssnr_version 0.5.2}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Nov 26 2026 DLSS5-NR-VKLayer Enhanced - 0.5.2-1
+- Fixed: the F10 OSD read 0 FPS with neural rendering off (F12).
+
 * Tue Nov 24 2026 DLSS5-NR-VKLayer Enhanced - 0.5.1-1
 - ENV_MOD's in-game badge: the game's name and its switches ON, lower right, as it starts.
 
