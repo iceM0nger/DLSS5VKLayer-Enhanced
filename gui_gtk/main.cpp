@@ -1094,6 +1094,28 @@ void ClearHint(GtkWidget* row) {
     for (const char* c : {"drop-before", "drop-after", "drop-left", "drop-right"}) gtk_widget_remove_css_class(row, c);
 }
 
+// What a dragged row carries: its id in a type of this app's own. As a plain string, a text box it was
+// dropped on (the chiaki-ng size, the runner path) took it as typed text.
+struct RowId {
+    char* id;
+};
+GType RowIdType() {
+    static const GType type = g_boxed_type_register_static(
+        "DlssnrLayoutRowId",
+        [](gpointer p) -> gpointer { return new RowId{g_strdup(static_cast<RowId*>(p)->id)}; },
+        [](gpointer p) {
+            g_free(static_cast<RowId*>(p)->id);
+            delete static_cast<RowId*>(p);
+        });
+    return type;
+}
+// The id a drop carries, or nullptr when it is not a row of this window.
+const char* DroppedId(const GValue* value) {
+    if (!G_VALUE_HOLDS(value, RowIdType())) return nullptr;
+    auto* r = static_cast<RowId*>(g_value_get_boxed(value));
+    return r ? r->id : nullptr;
+}
+
 GdkContentProvider* OnDragPrepare(GtkDragSource*, double x, double y, gpointer row) {
     if (!g_editing) return nullptr;
     auto it = g_idOf.find(GTK_WIDGET(row));
@@ -1101,7 +1123,8 @@ GdkContentProvider* OnDragPrepare(GtkDragSource*, double x, double y, gpointer r
     g_dragId = it->second;
     g_hotX = x;
     g_hotY = y;
-    return gdk_content_provider_new_typed(G_TYPE_STRING, it->second.c_str());
+    RowId id{const_cast<char*>(it->second.c_str())};
+    return gdk_content_provider_new_typed(RowIdType(), &id);  // copied by the provider
 }
 
 // The drag image: a small chip with the row's name. A picture of the whole row was nearly the card's
@@ -1180,8 +1203,9 @@ void OnDropLeave(GtkDropTarget*, gpointer row) { ClearHint(GTK_WIDGET(row)); }
 gboolean OnDrop(GtkDropTarget*, const GValue* value, double x, double y, gpointer rowp) {
     GtkWidget* row = GTK_WIDGET(rowp);
     ClearHint(row);
-    if (!g_editing || !G_VALUE_HOLDS_STRING(value)) return FALSE;
-    const std::string dragged = g_value_get_string(value);
+    const char* id = DroppedId(value);
+    if (!g_editing || !id) return FALSE;
+    const std::string dragged = id;
     auto tit = g_idOf.find(row);
     if (tit == g_idOf.end() || dragged == tit->second || !g_rows.count(dragged)) return FALSE;
     const std::string target = tit->second;
@@ -1211,8 +1235,9 @@ gboolean OnDrop(GtkDropTarget*, const GValue* value, double x, double y, gpointe
 
 // A row dropped on a section's title or description goes to the end of that section.
 gboolean OnSectionDrop(GtkDropTarget*, const GValue* value, double, double, gpointer keyp) {
-    if (!g_editing || !G_VALUE_HOLDS_STRING(value)) return FALSE;
-    const std::string dragged = g_value_get_string(value);
+    const char* id = DroppedId(value);
+    if (!g_editing || !id) return FALSE;
+    const std::string dragged = id;
     auto sit = g_secByKey.find(static_cast<const char*>(keyp));
     if (sit == g_secByKey.end() || !g_rows.count(dragged)) return FALSE;
     Sec* from = nullptr;
@@ -1236,7 +1261,7 @@ void OnSectionLeave(GtkDropTarget*, gpointer head) { gtk_widget_remove_css_class
 
 // The section's title and description take drops for the end of the section. Called by AddSection.
 void RegisterSectionHead(GtkWidget* head, const std::string& key) {
-    GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+    GtkDropTarget* dt = gtk_drop_target_new(RowIdType(), GDK_ACTION_MOVE);
     char* k = g_strdup(key.c_str());
     g_object_set_data_full(G_OBJECT(head), "dlssnr-section", k, g_free);
     g_signal_connect(dt, "motion", G_CALLBACK(OnSectionMotion), head);
@@ -1268,7 +1293,7 @@ void Register(const Section& s, GtkWidget* row) {
     g_signal_connect(src, "drag-begin", G_CALLBACK(OnDragBegin), row);
     g_signal_connect(src, "drag-end", G_CALLBACK(OnDragEnd), row);
     gtk_widget_add_controller(row, GTK_EVENT_CONTROLLER(src));
-    GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_MOVE);
+    GtkDropTarget* dt = gtk_drop_target_new(RowIdType(), GDK_ACTION_MOVE);
     g_signal_connect(dt, "motion", G_CALLBACK(OnDropMotion), row);
     g_signal_connect(dt, "leave", G_CALLBACK(OnDropLeave), row);
     g_signal_connect(dt, "drop", G_CALLBACK(OnDrop), row);
@@ -3997,6 +4022,13 @@ void OnKwinRuleApply(bool on) {
     const std::string text = gtk_editable_get_text(GTK_EDITABLE(kwinrule::g_size));
     if (!kwinrule::ParseSize(text, &w, &h)) {
         Toast("Size should look like 1920x1080");
+        // Back to the size in use, so a bad entry never sticks.
+        gtk_editable_set_text(GTK_EDITABLE(kwinrule::g_size), kwinrule::CurrentSize().c_str());
+        if (on && !kwinrule::Enabled()) {
+            A.reloading = true;
+            adw_switch_row_set_active(ADW_SWITCH_ROW(kwinrule::g_switch), FALSE);
+            A.reloading = false;
+        }
         return;
     }
     if (!kwinrule::Set(on, w, h)) {
@@ -4030,6 +4062,15 @@ void BuildStreamSection(GtkWidget* page) {
     kwinrule::g_size = adw_entry_row_new();
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(kwinrule::g_size), "Size (press Enter to apply)");
     gtk_editable_set_text(GTK_EDITABLE(kwinrule::g_size), kde ? kwinrule::CurrentSize().c_str() : "1920x1080");
+    GtkWidget* def = gtk_button_new_from_icon_name("edit-undo-symbolic");
+    gtk_widget_add_css_class(def, "flat");
+    gtk_widget_set_valign(def, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(def, "Back to 1920x1080, the size of chiaki-ng's stream");
+    g_signal_connect(def, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+                         gtk_editable_set_text(GTK_EDITABLE(kwinrule::g_size), "1920x1080");
+                         if (adw_switch_row_get_active(ADW_SWITCH_ROW(kwinrule::g_switch))) OnKwinRuleApply(true);
+                     }), nullptr);
+    adw_entry_row_add_suffix(ADW_ENTRY_ROW(kwinrule::g_size), def);
     Append(s, kwinrule::g_size);
     if (!kde) {
         gtk_widget_set_sensitive(kwinrule::g_switch, FALSE);

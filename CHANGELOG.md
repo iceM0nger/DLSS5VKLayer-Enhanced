@@ -11,6 +11,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - GTK window, Settings: a **Window Identity** section under Appearance. It shows the window class
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
+### Fixed
+- Rearrange mode: a row dropped on a text box no longer types its internal name into the box. This happened to
+  the chiaki-ng size and the runner path.
+- Streaming window: the size has a button that puts it back to 1920x1080. A size that cannot be read is replaced
+  by the one in use.
+
 ## [0.5.3] — 2026-11-26 — OSD graph
 
 Shared-memory protocol: still **v26**; only the layer changed.
