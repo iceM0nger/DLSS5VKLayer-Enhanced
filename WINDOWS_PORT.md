@@ -1,0 +1,46 @@
+# Windows port (branch `windows-port`)
+
+DLSS5-NR-VKLayer Enhanced on native Windows: the Vulkan layer, the helper and the Qt window.
+ENV_MOD stays Linux only.
+
+## How it fits together on Windows
+
+| Piece | Linux today | Windows |
+|---|---|---|
+| Layer | `libVkLayer_NV_dlssnr.so`, implicit layer manifest in `~/.local/share/vulkan/implicit_layer.d` | `VkLayer_NV_dlssnr.dll` + JSON manifest, registered under `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers` |
+| Helper | Windows program run under Proton/Wine | the same program, run natively (no runner, no `Z:\` paths) |
+| Settings | file `/tmp/dlssnr-UID/shm.bin`, mapped by every process | file `%LOCALAPPDATA%\dlssnr\shm.bin`, mapped with `CreateFileMapping` |
+| Frames, fast path | dma-buf descriptors (`pidfd_getfd`) | stage 2: `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` handles, `DuplicateHandle` |
+| Frames, fallback | the shared-memory pixel regions | the same, unchanged |
+| Hotkeys (F10 / F12) | evdev or XInput2 | `GetAsyncKeyState` |
+| OSD stats | NVML + `/proc` | NVML (`nvml.dll`) + `GetSystemTimes`, `GlobalMemoryStatusEx`, `GetProcessMemoryInfo` |
+| Window | GTK4 (`gui_gtk`) or Qt (`gui`) | Qt (`gui`) |
+| DirectX games | DXVK / VKD3D-Proton inside Proton | the user puts DXVK / vkd3d-proton DLLs beside the game |
+
+## Building
+
+Everything Windows is cross-built on Linux with the existing `meson/cross-clang-mingw64.ini`, the way the
+helper is already built. The output is copied to Windows and installed with `windows/install.ps1`.
+
+## Stages
+
+1. **Runs on Windows, slow path.** Shared memory, paths and logs behind a small platform layer
+   (`common/platform.h`); the layer builds as a DLL; hotkeys and OSD stats for Windows; the manifest and an
+   install script. Frames cross through the shared-memory fallback. Test in the VM: the layer loads, the
+   helper starts, settings move between the window and the layer.
+2. **Fast path.** GPU memory shared through Win32 handles instead of dma-buf. Test on a real RTX PC.
+3. **Helper and window.** The helper's Wine-only parts (runner, `Z:\` paths, `/proc` through Wine) are
+   skipped on Windows; the Qt window builds for Windows and can start and stop the helper.
+4. **Package.** A zip with the DLLs, the helper, the window, the manifest and `install.ps1` /
+   `uninstall.ps1`; a short Windows section in the README.
+
+## Testing
+
+- The VM (no RTX card): install, layer loading, helper start, the settings window, the OSD.
+- A friend's RTX PC: the model, frame generation, speed.
+
+## Log
+
+- 2026-11-27: branch made, plan written. Linux-only code found in `layer.cpp` (shm, pidfd, `/proc`,
+  `getauxval`), `composition.cpp` (dma-buf), `capture.cpp`, `log.h`, `hotkey.cpp`, `osd/sysstats.h`,
+  `gui/mainwindow.cpp`, and the helper's Wine paths.
