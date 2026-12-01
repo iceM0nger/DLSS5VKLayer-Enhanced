@@ -449,6 +449,17 @@ DLSSNR_SCENE_CUT=0            disable scene-cut reset detection
 DLSSNR_SCENE_CUT_THRESHOLD=55 mean luma difference threshold
 ```
 
+Second GPU (experimental, read by the helper):
+
+```text
+DLSSNR_GPU=1                  run the model on this card: an index, or part of its name (e.g. 4080).
+                              The helper log lists the cards. Turns dma-buf off; DLSSNR_DMABUF=1
+                              keeps it, only if the chosen card is the one the game renders on.
+```
+
+Restart the helper to apply it: `DLSSNR_GPU=1 dlssnr-helper restart`. The game stays on its own card and
+display. Turn the pipelined mode on, or the game still waits for every answer.
+
 Transport controls (read by both the layer and the helper):
 
 ```text

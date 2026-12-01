@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -265,6 +266,7 @@ struct VkCtx {
     // names in the shared header. The layer takes its own reference through pidfd_getfd.
     // The export fds stay open for as long as the images do; the layer's open is a fresh one.
     bool dmaBuf = false;
+    bool gpuChosen = false;  // DLSSNR_GPU picked one card out of several
     uint32_t linuxPid = 0;
     GpuImage proxyIn{};
     int proxyExportFd = -1;
@@ -316,6 +318,21 @@ static bool HasDeviceExt(VkPhysicalDevice phys, const char* name) {
     vkEnumerateDeviceExtensionProperties(phys, nullptr, &count, props.data());
     for (auto& p : props) if (!std::strcmp(p.extensionName, name)) return true;
     return false;
+}
+
+// DLSSNR_GPU: an index into the usable cards, or part of a card's name. Returns -1 for no match.
+static int MatchGpu(const std::vector<std::string>& names, const char* want) {
+    auto lower = [](std::string s) {
+        for (char& ch : s) ch = (char)tolower((unsigned char)ch);
+        return s;
+    };
+    char* end = nullptr;
+    const unsigned long index = strtoul(want, &end, 10);
+    // A short whole number is an index; "5060" is not, and falls through to the name match.
+    if (end != want && !*end && strlen(want) < 3) return index < names.size() ? (int)index : -1;
+    for (size_t i = 0; i < names.size(); ++i)
+        if (lower(names[i]).find(lower(want)) != std::string::npos) return (int)i;
+    return -1;
 }
 
 static bool CreateContext(VkCtx& c) {
@@ -374,14 +391,31 @@ static bool CreateContext(VkCtx& c) {
     vkEnumeratePhysicalDevices(c.instance, &devCount, nullptr);
     std::vector<VkPhysicalDevice> phys(devCount);
     vkEnumeratePhysicalDevices(c.instance, &devCount, phys.data());
+    std::vector<VkPhysicalDevice> usable;
+    std::vector<std::string> names;
     for (auto p : phys) {
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(p, &props);
         if (props.vendorID != 0x10DE) continue;
         if (!HasDeviceExt(p, "VK_NVX_binary_import") || !HasDeviceExt(p, "VK_NVX_image_view_handle")) continue;
-        c.physical = p;
-        Log("[helper] device: %s", props.deviceName);
-        break;
+        Log("[helper] gpu %u: %s", (unsigned)usable.size(), props.deviceName);
+        usable.push_back(p);
+        names.push_back(props.deviceName);
+    }
+    if (!usable.empty()) {
+        int pick = 0;
+        const char* want = getenv("DLSSNR_GPU");
+        if (want && *want) {
+            const int match = MatchGpu(names, want);
+            if (match < 0) {
+                Log("[helper] DLSSNR_GPU=%s matches no usable card; using gpu 0", want);
+            } else {
+                pick = match;
+                c.gpuChosen = usable.size() > 1;
+            }
+        }
+        c.physical = usable[pick];
+        Log("[helper] device: %s (gpu %d)", names[pick].c_str(), pick);
     }
     if (!c.physical) { Log("[helper] no NVIDIA device with NVX exts"); return false; }
     c.opticalFlow = HasDeviceExt(c.physical, VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
@@ -3490,7 +3524,13 @@ int main() {
     // own record of the process says otherwise, and Wine can read it like any file.
     {
         const char* env = getenv("DLSSNR_DMABUF");
-        const bool want = !(env && !_stricmp(env, "0"));
+        // A dma-buf of a tiled image cannot be assumed to import into another card, and the helper
+        // does not know which card the game is on. With a card picked by hand, frames cross through
+        // shared memory; DLSSNR_DMABUF=1 says it is the game's own card and keeps the fast path.
+        const bool forced = env && !strcmp(env, "1");
+        const bool want = !(env && !_stricmp(env, "0")) && (!ns.vk.gpuChosen || forced);
+        if (ns.vk.gpuChosen && !forced)
+            Log("[fd] DLSSNR_GPU is set: dma-buf off, shared memory transport");
         if (want && vkGetMemoryFdKHR &&
             HasDeviceExt(ns.vk.physical, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
             HasDeviceExt(ns.vk.physical, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {
