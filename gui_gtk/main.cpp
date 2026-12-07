@@ -233,6 +233,7 @@ struct App {
     GtkWidget* win = nullptr;
     GtkWidget* toasts = nullptr;
     GtkWidget* helperBtn = nullptr;
+    GtkWidget* injectBtn = nullptr;
     GtkWidget* headerIcon = nullptr;
     GtkWidget* headerDot = nullptr;
 
@@ -264,6 +265,10 @@ struct App {
     GtkWidget* keyRow = nullptr;
     GtkWidget* compareKeyRow = nullptr;
     GtkWidget* osdKeyRow = nullptr;
+    GtkWidget* injectKeyRow = nullptr;
+    GtkWidget* fgKeyRow = nullptr;
+    GtkWidget* autoInjectRow = nullptr;
+    GtkWidget* injectStateRow = nullptr;
     GtkWidget* captureSpin = nullptr;
 
     std::vector<PassRow> passRows;
@@ -2612,6 +2617,8 @@ void ReloadToggleKey() {
     ReloadKeyRow(A.keyRow, A.hdr->toggleKey.load());
     ReloadKeyRow(A.compareKeyRow, A.hdr->compareKey.load());
     ReloadKeyRow(A.osdKeyRow, A.hdr->osdKey.load());
+    ReloadKeyRow(A.injectKeyRow, A.hdr->injectKey.load());
+    ReloadKeyRow(A.fgKeyRow, A.hdr->fgKey.load());
 }
 
 void OnKeyRow(GObject* o, GParamSpec*, gpointer data) {
@@ -2619,9 +2626,211 @@ void OnKeyRow(GObject* o, GParamSpec*, gpointer data) {
     const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
     if (s == GTK_INVALID_LIST_POSITION) return;
     const intptr_t which = reinterpret_cast<intptr_t>(data);
-    const Field field = which == 2 ? &ShmHeader::osdKey : which == 1 ? &ShmHeader::compareKey : &ShmHeader::toggleKey;
+    const Field field = which == 4   ? &ShmHeader::fgKey
+                        : which == 3 ? &ShmHeader::injectKey
+                        : which == 2 ? &ShmHeader::osdKey
+                        : which == 1 ? &ShmHeader::compareKey
+                                     : &ShmHeader::toggleKey;
     (A.hdr->*field).store(s == 0 ? 0u : dlssnr::KeyCodeFromName(kToggleKeys[s - 1]));
     A.hdr->controlSeq.fetch_add(1);
+}
+
+// ── auto-inject ──
+// A second layer manifest, made from the installed one, that loads the layer into every Vulkan program
+// on its own -- no VKLayer_DLSS5=1 -- where it starts asleep and passes every frame through until the
+// Inject button or the inject key wakes it. Its disable_environment is VKLayer_DLSS5, so a program that
+// asks for the layer the ordinary way gets the ordinary manifest only, never both.
+namespace autoinject {
+
+constexpr const char* kPrefix = "VK_LAYER_NV_dlssnr";
+constexpr const char* kAutoPrefix = "VK_LAYER_NV_dlssnr_auto";
+
+std::string UserDir() {
+    const char* x = g_getenv("XDG_DATA_HOME");
+    return (x && *x ? std::string(x) : Home() + "/.local/share") + "/vulkan/implicit_layer.d";
+}
+
+std::vector<std::string> ListDir(const std::string& dir, bool autoOnes) {
+    std::vector<std::string> out;
+    GDir* d = g_dir_open(dir.c_str(), 0, nullptr);
+    if (!d) return out;
+    while (const char* n = g_dir_read_name(d)) {
+        const std::string name(n);
+        if (!g_str_has_prefix(n, kPrefix) || !g_str_has_suffix(n, ".json")) continue;
+        if (g_str_has_prefix(n, kAutoPrefix) != (autoOnes ? TRUE : FALSE)) continue;
+        out.push_back(dir + "/" + name);
+    }
+    g_dir_close(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// The installed layer's own manifests, from the first folder in the loader's search order that has them.
+std::vector<std::string> Sources() {
+    std::vector<std::string> dirs{UserDir()};
+    const char* xdd = g_getenv("XDG_DATA_DIRS");
+    gchar** parts = g_strsplit(xdd && *xdd ? xdd : "/usr/local/share:/usr/share", ":", -1);
+    for (gchar** p = parts; *p; ++p)
+        if (**p) dirs.push_back(std::string(*p) + "/vulkan/implicit_layer.d");
+    g_strfreev(parts);
+    dirs.push_back("/etc/vulkan/implicit_layer.d");
+    for (const std::string& dir : dirs) {
+        std::vector<std::string> found = ListDir(dir, false);
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
+std::vector<std::string> Installed() { return ListDir(UserDir(), true); }
+
+bool On() { return !Installed().empty(); }
+
+std::string Replace(const std::string& text, const char* pattern, const char* with, bool* matched) {
+    GRegex* re = g_regex_new(pattern, GRegexCompileFlags(0), GRegexMatchFlags(0), nullptr);
+    if (!re) return text;
+    if (matched) *matched = g_regex_match(re, text.c_str(), GRegexMatchFlags(0), nullptr);
+    gchar* r = g_regex_replace(re, text.c_str(), -1, 0, with, GRegexMatchFlags(0), nullptr);
+    std::string out = r ? r : text;
+    g_free(r);
+    g_regex_unref(re);
+    return out;
+}
+
+// The installed manifest with a name of its own, no enable_environment (so the loader always loads it),
+// VKLayer_DLSS5 as its disable_environment, and a library path that still works from the user's folder.
+bool Transform(const std::string& text, const std::string& dir, std::string* out) {
+    bool named = false, disabled = false;
+    std::string t = Replace(text, "(\"name\"\\s*:\\s*\"VK_LAYER_NV_dlssnr[^\"]*)\"", "\\1_auto\"", &named);
+    t = Replace(t, "\"enable_environment\"\\s*:\\s*\\{[^}]*\\}\\s*,?\\s*", "", nullptr);
+    t = Replace(t, "\"disable_environment\"\\s*:\\s*\\{[^}]*\\}",
+                "\"disable_environment\": { \"VKLayer_DLSS5\": \"1\" }", &disabled);
+    if (!named || !disabled) return false;
+    // A relative library path is relative to the manifest's folder; the copy lives elsewhere.
+    GRegex* re = g_regex_new("\"library_path\"\\s*:\\s*\"([^\"]*)\"", GRegexCompileFlags(0), GRegexMatchFlags(0), nullptr);
+    GMatchInfo* mi = nullptr;
+    if (re && g_regex_match(re, t.c_str(), GRegexMatchFlags(0), &mi)) {
+        gchar* lib = g_match_info_fetch(mi, 1);
+        if (lib && lib[0] != '/' && strchr(lib, '/')) {
+            gchar* abs = g_canonicalize_filename(lib, dir.c_str());
+            gint start = 0, end = 0;
+            g_match_info_fetch_pos(mi, 1, &start, &end);
+            t.replace(size_t(start), size_t(end - start), abs);
+            g_free(abs);
+        }
+        g_free(lib);
+    }
+    if (mi) g_match_info_free(mi);
+    if (re) g_regex_unref(re);
+    *out = t;
+    return true;
+}
+
+bool TurnOn(std::string* err) {
+    const std::vector<std::string> sources = Sources();
+    if (sources.empty()) {
+        *err = "The layer's manifest (VK_LAYER_NV_dlssnr*.json) was not found in any Vulkan layer folder. "
+               "Install the layer first (./local_install.sh or the package).";
+        return false;
+    }
+    const std::string dir = UserDir();
+    g_mkdir_with_parents(dir.c_str(), 0755);
+    int written = 0;
+    for (const std::string& src : sources) {
+        gchar* text = nullptr;
+        if (!g_file_get_contents(src.c_str(), &text, nullptr, nullptr)) continue;
+        std::string out;
+        gchar* srcDir = g_path_get_dirname(src.c_str());
+        const bool ok = Transform(text, srcDir, &out);
+        g_free(srcDir);
+        g_free(text);
+        if (!ok) continue;
+        gchar* base = g_path_get_basename(src.c_str());
+        const std::string name = std::string(kAutoPrefix) + (base + strlen(kPrefix));
+        g_free(base);
+        if (g_file_set_contents((dir + "/" + name).c_str(), out.c_str(), -1, nullptr)) ++written;
+    }
+    if (!written) *err = "Could not write the auto-inject manifest to " + dir + ".";
+    return written > 0;
+}
+
+void TurnOff() {
+    for (const std::string& f : Installed()) g_remove(f.c_str());
+}
+
+}  // namespace autoinject
+
+// Whether an auto-injected program is awake now: it names itself in injectOwner and keeps injectBeatMs
+// fresh on CLOCK_MONOTONIC, which g_get_monotonic_time reads too.
+bool InjectedNow() {
+    if (!A.hdr || !ShmHeaderValid(A.hdr)) return false;
+    const uint32_t now = uint32_t(uint64_t(g_get_monotonic_time() / 1000));
+    return A.hdr->injectOwner.load() != 0 && now - A.hdr->injectBeatMs.load() < 2000u;
+}
+
+bool g_injectUiReloading = false;
+
+void UpdateInjectUi() {
+    const bool on = autoinject::On();
+    const bool injected = on && InjectedNow();
+    const std::string game =
+        injected ? ShmLoadString(A.hdr->gameNameSeq, A.hdr->gameName, kNameBytes) : std::string();
+    if (A.injectBtn) {
+        gtk_button_set_label(GTK_BUTTON(A.injectBtn), injected ? "Stop inject" : "Inject");
+        gtk_widget_set_tooltip_text(A.injectBtn,
+                                    !on ? "Auto-inject is off. Click to turn it on (Inspect -> Auto-inject)"
+                                    : injected ? ("Put " + (game.empty() ? std::string("the game") : game) +
+                                                  " back to sleep: its frames pass through untouched").c_str()
+                                               : "Wake the layer in the game that is running now");
+        if (injected) gtk_widget_add_css_class(A.injectBtn, "accent");
+        else gtk_widget_remove_css_class(A.injectBtn, "accent");
+    }
+    if (A.autoInjectRow && adw_switch_row_get_active(ADW_SWITCH_ROW(A.autoInjectRow)) != on) {
+        g_injectUiReloading = true;
+        adw_switch_row_set_active(ADW_SWITCH_ROW(A.autoInjectRow), on);
+        g_injectUiReloading = false;
+    }
+    if (A.injectStateRow)
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(A.injectStateRow),
+                                    !on ? "Auto-inject is off"
+                                    : injected ? ("Injected: " + (game.empty() ? std::string("a game") : game)).c_str()
+                                               : "Asleep: nothing injected");
+}
+
+void OnAutoInjectSwitch(GObject* o, GParamSpec*, gpointer) {
+    if (g_injectUiReloading) return;
+    if (adw_switch_row_get_active(ADW_SWITCH_ROW(o))) {
+        std::string err;
+        if (autoinject::TurnOn(&err)) Toast("Auto-inject on: games started from now on load the layer asleep");
+        else Alert("Auto-inject could not be turned on", err);
+    } else {
+        autoinject::TurnOff();
+        Toast("Auto-inject off: games started from now on run without the layer");
+    }
+    UpdateInjectUi();
+}
+
+void OnInjectBtn(GtkButton*, gpointer) {
+    if (!autoinject::On()) {
+        std::string err;
+        if (!autoinject::TurnOn(&err)) {
+            Alert("Auto-inject could not be turned on", err);
+            return;
+        }
+        UpdateInjectUi();
+        Alert("Auto-inject is on",
+              "Games started from now on load the layer asleep. A game that is already running started without "
+              "it: start it again, then click Inject (or press the inject key) while it runs.");
+        return;
+    }
+    if (!EnsureShm() || !A.hdr) {
+        Alert("Could not open the shared memory file", A.shmPath);
+        return;
+    }
+    const bool injected = InjectedNow();
+    A.hdr->injectBid.store(0);
+    A.hdr->injectWant.store(injected ? 2u : 1u);
+    A.hdr->injectSeq.fetch_add(1);
+    Toast(injected ? "Putting the game back to sleep…" : "Injecting into the running game…");
 }
 
 void OnCapture(GtkButton*, gpointer) {
@@ -2680,6 +2889,39 @@ void BuildInspect(GtkWidget* stack) {
         AddBool(s, "Swap sides", &ShmHeader::compareSwap, "Which side the edited frame sits on.");
     }
     {
+        Section s = AddSection(page, "Auto-inject", "red",
+                               "The layer in every Vulkan game, asleep: no VKLayer_DLSS5=1 and no ENV_MOD profile "
+                               "needed. Wake it in the running game with the Inject button or the inject key.");
+        A.autoInjectRow = Append(s, Titled(adw_switch_row_new(), "Auto-inject",
+                                           "Loads the layer into every Vulkan program on the NVIDIA card, asleep.\n"
+                                           "Asleep, it passes every frame through untouched. It reaches games started "
+                                           "after you turn it on.\n"
+                                           "A program started with VKLayer_DLSS5=1 (ENV_MOD, launch options) is awake "
+                                           "from its start, as before. DLSSNR_DISABLE=1 keeps a program out "
+                                           "completely: use it for games with anti-cheat."));
+        g_signal_connect(A.autoInjectRow, "notify::active", G_CALLBACK(OnAutoInjectSwitch), nullptr);
+        A.injectStateRow = ActionRow(s, "Now");
+        std::vector<const char*> keys{"None"};
+        for (const char* k : kToggleKeys) keys.push_back(k);
+        A.injectKeyRow = Append(s, Titled(ComboRow(keys), "Inject key",
+                                          "Wakes the layer in the game you are playing, and puts it back to sleep, "
+                                          "with an INJECTED / ASLEEP label.\n"
+                                          "Same rules as the toggle key (In-game key, below). Use a different key "
+                                          "for each."));
+        ReloadKeyRow(A.injectKeyRow, A.hdr ? A.hdr->injectKey.load() : 0u);
+        g_signal_connect(A.injectKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(3));
+        GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
+                                   "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
+        GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s inject", A.shmPath.c_str()).c_str());
+        gtk_label_set_selectable(GTK_LABEL(code), TRUE);
+        gtk_label_set_wrap(GTK_LABEL(code), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(code), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(code), 40);
+        gtk_widget_add_css_class(code, "info-value");
+        adw_action_row_add_suffix(ADW_ACTION_ROW(cmd), code);
+        UpdateInjectUi();
+    }
+    {
         Section s = AddSection(page, "In-game key", "orange");
         std::vector<const char*> keys{"None"};
         for (const char* k : kToggleKeys) keys.push_back(k);
@@ -2691,9 +2933,16 @@ void BuildInspect(GtkWidget* stack) {
                                            "Switches the compare view: off, or back to the last compare mode used "
                                            "(wipe until one has been), with a COMPARE label.\n"
                                            "Same rules as the toggle key. Use a different key for each."));
+        A.fgKeyRow = Append(s, Titled(ComboRow(keys), "Frame generation key",
+                                      "Switches frame generation between off and 2x, with a FRAME GEN label.\n"
+                                      "A game started with frame generation off gets its spare swapchain image only "
+                                      "when it recreates its swapchain: if frames are skipped, change the resolution "
+                                      "once or restart the game.\n"
+                                      "Same rules as the toggle key. Use a different key for each."));
         ReloadToggleKey();
         g_signal_connect(A.keyRow, "notify::selected", G_CALLBACK(OnKeyRow), nullptr);
         g_signal_connect(A.compareKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(1));
+        g_signal_connect(A.fgKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(4));
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());
@@ -4312,6 +4561,7 @@ void UpdateStatus() {
     const bool wasRunning = A.helperRunning;
     A.helperRunning = HelperRunningNow();
     if (wasRunning != A.helperRunning || !gtk_widget_get_sensitive(A.helperBtn) || A.firstPoll) UpdateHelperBtn();
+    UpdateInjectUi();
 
     ShmHeader* h = A.hdr;
     const bool mismatch = h && (h->magic.load() != kShmMagic || h->version.load() != kShmVersion);
@@ -4699,6 +4949,15 @@ void Activate(GtkApplication* app, gpointer) {
     A.helperBtn = Button("Start helper", "suggested-action");
     g_signal_connect(A.helperBtn, "clicked", G_CALLBACK(OnHelperBtn), nullptr);
     adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.helperBtn);
+    A.injectBtn = Button("Inject");
+    g_signal_connect(A.injectBtn, "clicked", G_CALLBACK(OnInjectBtn), nullptr);
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.injectBtn);
+    // A manifest made by an earlier run points at the layer as it was installed then; made again from
+    // the current one, so a reinstall to another place does not leave it pointing at nothing.
+    if (autoinject::On()) {
+        std::string err;
+        autoinject::TurnOn(&err);
+    }
     A.headerDot = gtk_label_new(nullptr);
     gtk_widget_add_css_class(A.headerDot, "dim-label");
     adw_header_bar_pack_end(ADW_HEADER_BAR(header), A.headerDot);

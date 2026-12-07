@@ -43,7 +43,8 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // run-alongside switch, its settle, ghost bound, edit split, cadence and motion smoothing, and the
 // helper's round-trip attribution stamps. Every older offset is unchanged.
 // v22: compareKey appended after the round-trip stamps (the compare view's in-game key).
-static constexpr uint32_t kShmVersion = 26;
+// v27: auto-inject (injectKey, fgKey and the inject request / owner fields) appended after osdKey.
+static constexpr uint32_t kShmVersion = 27;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -621,6 +622,29 @@ struct ShmHeader {
     // KEY_ code, F10 by default, 0 for none; DLSSNR_OSD_KEY wins).
     std::atomic<uint32_t> osdShown;
     std::atomic<uint32_t> osdKey;
+
+    // v27: auto-inject. A layer loaded through the always-on manifest (the window's Auto-inject
+    // switch installs it; no VKLayer_DLSS5 in the environment) starts asleep and passes every frame
+    // through until it is woken: by injectKey in game, or by the window's Inject button.
+    //
+    // A wake is a round: whoever starts it (the window, or a sleeping copy that saw the key) clears
+    // injectBid, stores injectWant 1 and bumps injectSeq; injectWant 2 asks the awake one to sleep.
+    // Every sleeping copy that is presenting raises injectBid to its swapchain's area (pixels), and a
+    // quarter of a second later the largest -- the game, not its launcher -- wakes. The copy that
+    // wakes names itself in injectOwner (a random token, never 0) and stamps injectBeatMs
+    // (CLOCK_MONOTONIC milliseconds, low 32 bits) while it lives, so only one program is awake at a
+    // time and the window can tell whether one is. One that goes back to sleep sets injectQuietMs a
+    // second ahead, so the same key press does not wake another program. A program started with
+    // VKLayer_DLSS5=1 is awake from its start and takes no part.
+    // injectKey and fgKey are Linux KEY_ codes, 0 for none; fgKey switches frame generation off / 2x.
+    std::atomic<uint32_t> injectKey;
+    std::atomic<uint32_t> fgKey;
+    std::atomic<uint32_t> injectSeq;
+    std::atomic<uint32_t> injectWant;
+    std::atomic<uint32_t> injectBid;
+    std::atomic<uint32_t> injectQuietMs;
+    std::atomic<uint32_t> injectOwner;
+    std::atomic<uint32_t> injectBeatMs;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -636,7 +660,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2084, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2116, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, injectKey) == 2084, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, osdShown) == 2076, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerFrameP99Bits) == 2060, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerGenShm) == 2044, "layout changed -- bump kShmVersion");
@@ -713,6 +738,7 @@ inline void ShmResetSettings(ShmHeader* h) {
         uint32_t genExportSeq, genPid, genFd, genGen, layerGenSeq, genReq, layerGenFrames;
         uint32_t layerGenShm, genWhere, genW, genH;
         uint32_t layerFrameP99Bits, layerHoldMsBits, layerGenSkipped, layerPassedThrough;
+        uint32_t injectSeq, injectWant, injectBid, injectQuietMs, injectOwner, injectBeatMs;
     } v;
 #define DLSSNR_SAVE(f) v.f = h->f.load()
     DLSSNR_SAVE(seq_req); DLSSNR_SAVE(seq_resp); DLSSNR_SAVE(width); DLSSNR_SAVE(height);
@@ -736,6 +762,8 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_SAVE(layerGenShm); DLSSNR_SAVE(genWhere); DLSSNR_SAVE(genW); DLSSNR_SAVE(genH);
     DLSSNR_SAVE(layerFrameP99Bits); DLSSNR_SAVE(layerHoldMsBits); DLSSNR_SAVE(layerGenSkipped);
     DLSSNR_SAVE(layerPassedThrough);
+    DLSSNR_SAVE(injectSeq); DLSSNR_SAVE(injectWant); DLSSNR_SAVE(injectBid); DLSSNR_SAVE(injectQuietMs);
+    DLSSNR_SAVE(injectOwner); DLSSNR_SAVE(injectBeatMs);
 #undef DLSSNR_SAVE
     char helperReason[kReasonBytes], layerReason[kReasonBytes], gameName[kNameBytes];
     std::memcpy(helperReason, h->helperReason, sizeof(helperReason));
@@ -765,6 +793,8 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_LOAD(layerGenShm); DLSSNR_LOAD(genWhere); DLSSNR_LOAD(genW); DLSSNR_LOAD(genH);
     DLSSNR_LOAD(layerFrameP99Bits); DLSSNR_LOAD(layerHoldMsBits); DLSSNR_LOAD(layerGenSkipped);
     DLSSNR_LOAD(layerPassedThrough);
+    DLSSNR_LOAD(injectSeq); DLSSNR_LOAD(injectWant); DLSSNR_LOAD(injectBid); DLSSNR_LOAD(injectQuietMs);
+    DLSSNR_LOAD(injectOwner); DLSSNR_LOAD(injectBeatMs);
 #undef DLSSNR_LOAD
     std::memcpy(h->helperReason, helperReason, sizeof(helperReason));
     std::memcpy(h->layerReason, layerReason, sizeof(layerReason));

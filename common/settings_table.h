@@ -79,6 +79,8 @@ inline const SettingEntry kSettings[] = {
     {"set_frame_generation", &ShmHeader::fgMode, false, false},
     {"set_osd", &ShmHeader::osdShown, false, false},
     {"set_osd_key", &ShmHeader::osdKey, false, false},
+    {"set_inject_key", &ShmHeader::injectKey, false, false},
+    {"set_fg_key", &ShmHeader::fgKey, false, false},
 };
 
 struct PassSettingEntry {

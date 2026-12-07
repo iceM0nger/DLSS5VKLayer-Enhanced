@@ -4,6 +4,7 @@
 // Split out of layer.cpp because the composition needs it too, and fixed while moving: the previous
 // implementation allocated a fresh std::mutex on every single line and leaked it, which at present
 // rates is a leak per frame.
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -81,6 +82,13 @@ inline FILE* LogSink() {
     return f ? f : stderr;
 }
 
+// True while a copy of the layer that the auto-inject manifest loaded is awake (see layer.cpp). Such a
+// copy sits in every Vulkan program on an NVIDIA card, so while it sleeps it writes nothing.
+inline std::atomic<bool>& InjectedAwake() {
+    static std::atomic<bool> awake{false};
+    return awake;
+}
+
 inline bool LayerRequested() {
     static const bool enabled = [] {
         const char* mixed = getenv("VKLayer_DLSS5");
@@ -89,7 +97,7 @@ inline bool LayerRequested() {
         return (mixed && mixed[0] == '1') || (upper && upper[0] == '1') ||
                (legacy && legacy[0] == '1');
     }();
-    return enabled;
+    return enabled || InjectedAwake().load(std::memory_order_relaxed);
 }
 
 inline void Log(const char* fmt, ...) {

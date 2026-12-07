@@ -60,7 +60,9 @@
 // ---------------------------------------------------------------------------
 // Logging
 // ---------------------------------------------------------------------------
-static bool LayerRequestedForLogging() {
+// Whether this program asked for the layer itself: VKLayer_DLSS5=1, as ENV_MOD and launch options set
+// it. Without it, the layer was loaded by the auto-inject manifest and starts asleep (see Awake).
+static bool EnvRequested() {
     static const bool enabled = [] {
         const char* mixed = getenv("VKLayer_DLSS5");
         const char* upper = getenv("VKLAYER_DLSS5");
@@ -70,6 +72,16 @@ static bool LayerRequestedForLogging() {
     }();
     return enabled;
 }
+
+// Awake: doing its work. A program that asked for the layer is awake from its start; one the
+// auto-inject manifest loaded passes every frame through untouched until the inject key or the
+// window's Inject button wakes it.
+static bool Awake() {
+    return EnvRequested() || dlssnr::InjectedAwake().load(std::memory_order_relaxed);
+}
+
+// A copy that sleeps is in every Vulkan program, so it writes nothing to the log.
+static bool LayerRequestedForLogging() { return Awake(); }
 
 static void Log(const char* fmt, ...) {
     if (!LayerRequestedForLogging()) return;
@@ -860,7 +872,7 @@ static bool FrameGenWanted(DeviceChain* dc) {
         const char* v = getenv("DLSSNR_MFG");
         return v && *v ? atoi(v) : -1;
     }();
-    if (env == 0) return false;
+    if (env == 0 || !Awake()) return false;
     if (env >= 1) return true;
     return ShmOpen(dc->shm) && dc->shm.hdr->fgMode.load() >= 1;
 }
@@ -977,6 +989,60 @@ static uint32_t OsdKey(const ShmHeader* hdr) {
     return hdr ? hdr->osdKey.load() : 0u;
 }
 
+// Frame generation's key (off / 2x): DLSSNR_FG_KEY, else the header (unbound unless the window sets it).
+static uint32_t FgKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_FG_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->fgKey.load() : 0u;
+}
+
+// The auto-inject key (wake / sleep): DLSSNR_INJECT_KEY, else the header.
+static uint32_t InjectKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_INJECT_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->injectKey.load() : 0u;
+}
+
+// ── auto-inject ──
+// Only one auto-injected program is awake at a time: the one that woke names itself in injectOwner
+// and keeps injectBeatMs fresh, and the others leave it alone while the beat is fresh. The token is
+// random rather than the process id, because a program inside the Steam Runtime container sees its
+// own process ids.
+static uint32_t InjectToken() {
+    static const uint32_t token = [] {
+        uint32_t t = 0;
+        if (const auto* r = reinterpret_cast<const unsigned char*>(getauxval(AT_RANDOM)))
+            t = uint32_t(r[4]) | uint32_t(r[5]) << 8 | uint32_t(r[6]) << 16 | uint32_t(r[7]) << 24;
+        if (!t) t = uint32_t(getpid()) | 0x80000000u;
+        return t;
+    }();
+    return token;
+}
+
+// CLOCK_MONOTONIC in milliseconds, low 32 bits: the clock the window reads as well.
+static uint32_t MonoMs32() { return uint32_t(uint64_t(NowMs())); }
+
+// A beat older than this is a program that has quit, crashed, or stopped presenting and repainting.
+static constexpr uint32_t kInjectBeatFreshMs = 2000;
+
+static bool InjectOwnerFresh(const ShmHeader* h, uint32_t owner) {
+    return owner != 0 && uint32_t(MonoMs32() - h->injectBeatMs.load()) < kInjectBeatFreshMs;
+}
+
+// The inject request this program has already answered, so a request is acted on once.
+static uint32_t g_injectSeqSeen = 0;
+// When this sleeping program's bid in the current wake round is settled (0: no bid out).
+static double g_injectDecideMs = 0.0;
+static uint32_t g_injectArea = 0;
+// While the ASLEEP label fades, the frames still go through the labelled pass-through.
+static double g_asleepLabelUntilMs = -1.0e9;
+
 // A label in the lower-left corner for 3 s; the big badge stands down so the two never overlap.
 static void ShowLabel(dlssnr::BadgeKind kind) {
     g_toggleMs = NowMs();
@@ -984,9 +1050,43 @@ static void ShowLabel(dlssnr::BadgeKind kind) {
     g_badgeStartMs = -1.0e9;
 }
 
+static void InjectSleep(ShmHeader* h, const char* why) {
+    Log("[inject] asleep again (%s); frames pass through untouched", why);
+    h->injectQuietMs.store(MonoMs32() + 1000u);
+    dlssnr::InjectedAwake().store(false);
+    uint32_t self = InjectToken();
+    h->injectOwner.compare_exchange_strong(self, 0u);
+    ShowLabel(dlssnr::BadgeKind::Asleep);
+    g_asleepLabelUntilMs = NowMs() + 3300.0;
+}
+
 static void PollHotkeys(DeviceChain* dc) {
     if (!ShmOpen(dc->shm) || !dc->shm.hdr) return;
     ShmHeader* h = dc->shm.hdr;
+
+    // Auto-inject, for a program that was woken: the inject key and the window's Inject button put it
+    // back to sleep, and so does another program being injected after it. While awake it keeps its
+    // beat fresh, which is how the window and the other programs know it is still there.
+    if (!EnvRequested() && Awake()) {
+        const uint32_t self = InjectToken();
+        const uint32_t owner = h->injectOwner.load();
+        const char* why = nullptr;
+        const uint32_t seq = h->injectSeq.load();
+        if (seq != g_injectSeqSeen) {
+            g_injectSeqSeen = seq;
+            if (h->injectWant.load() == 2) why = "the window";
+        }
+        const uint32_t ikey = InjectKey(h);
+        if (ikey && g_hotkeys.Pressed(ikey)) why = dlssnr::KeyNameFromCode(ikey);
+        if (owner != self && InjectOwnerFresh(h, owner)) why = "another program was injected";
+        if (why) {
+            InjectSleep(h, why);
+            return;
+        }
+        uint32_t none = 0;
+        if (owner == 0) h->injectOwner.compare_exchange_strong(none, self);
+        h->injectBeatMs.store(MonoMs32());
+    }
 
     const uint32_t key = ToggleKey(h);
     if (key && g_hotkeys.Pressed(key)) {
@@ -1022,6 +1122,18 @@ static void PollHotkeys(DeviceChain* dc) {
         h->osdShown.store(shown ? 0u : 1u);
         h->controlSeq.fetch_add(1);
         Log("[hotkey] %s -> OSD %s", dlssnr::KeyNameFromCode(okey), shown ? "hidden" : "shown");
+    }
+
+    // Frame generation: off <-> 2x, as the window's choice does. A game that was started with it off
+    // has no spare swapchain image until it recreates its swapchain (a resolution change, or a
+    // restart); until then some generated frames are skipped.
+    const uint32_t fkey = FgKey(h);
+    if (fkey && fkey != key && fkey != ckey && fkey != okey && g_hotkeys.Pressed(fkey)) {
+        const bool on = h->fgMode.load() != 0;
+        h->fgMode.store(on ? 0u : 1u);
+        h->controlSeq.fetch_add(1);
+        Log("[hotkey] %s -> frame generation %s", dlssnr::KeyNameFromCode(fkey), on ? "off" : "2x");
+        ShowLabel(on ? dlssnr::BadgeKind::FgOff : dlssnr::BadgeKind::FgOn);
     }
 }
 
@@ -1062,16 +1174,101 @@ static void PublishGameName(ShmHeader* h) {
     lastSeq = h->gameNameSeq.load();
 }
 
+// Whether this copy of the layer takes part at all. A program that asked for it (VKLayer_DLSS5=1)
+// does; so does one the auto-inject manifest loaded, which is loaded only when that variable is not
+// set and starts asleep. DLSSNR_DISABLE=1 keeps both out, as it keeps out the ordinary manifest.
 static bool LayerEnabled() {
     static const bool e = [] {
         if (DuplicateLayerCopy()) return false;
-        const char* v = getenv("VKLayer_DLSS5");
-        const char* upper = getenv("VKLAYER_DLSS5");
-        if ((v && v[0] == '1') || (upper && upper[0] == '1')) return true;
-        const char* o = getenv("DLSSNR_ENABLE");
-        return o && o[0] == '1';
+        if (EnvRequested()) return true;
+        const char* off = getenv("DLSSNR_DISABLE");
+        return !(off && off[0] == '1');
     }();
     return e;
+}
+
+// Wake this program, unless another auto-injected one is awake and still beating.
+static bool InjectWake(DeviceChain* dc, const char* why) {
+    ShmHeader* h = dc->shm.hdr;
+    const uint32_t self = InjectToken();
+    uint32_t owner = h->injectOwner.load();
+    if (owner != self && InjectOwnerFresh(h, owner)) return false;
+    if (!h->injectOwner.compare_exchange_strong(owner, self)) return false;
+    h->injectBeatMs.store(MonoMs32());
+    g_injectSeqSeen = h->injectSeq.load();
+    dlssnr::InjectedAwake().store(true);
+    g_asleepLabelUntilMs = -1.0e9;
+    Log("[inject] %s woken by %s", GameName().c_str(), why);
+    PublishGameName(h);
+    ShowLabel(dlssnr::BadgeKind::Injected);
+    g_skipNextBadge = true;  // the label already says so
+    return true;
+}
+
+// The one thing a sleeping copy does at a present: look for the inject key and the window's Inject
+// button. Called with dc->lock held, like PollHotkeys.
+//
+// It never creates the shared memory file, which belongs to the helper and the window: it opens it
+// once it exists, and looks for it at most once a second until then. Only a program presenting
+// something the layer could work on takes part, and of those the one with the largest swapchain wins
+// the round (see injectBid in shm_protocol.h), so a launcher drawing in the background stays asleep.
+static void InjectPollAsleep(DeviceChain* dc) {
+    if (!dc->shm.hdr) {
+        static double nextLook = 0.0;
+        const double now = NowMs();
+        if (now < nextLook) return;
+        nextLook = now + 1000.0;
+        // Read the magic and the version first: ShmOpen re-initialises a header it does not
+        // recognise, and a copy that is asleep in some program must never reset the user's settings
+        // because the window or the helper is a different build.
+        const char* path = getenv("DLSSNR_SHM");
+        const int fd = open((path && *path) ? path : ShmDefaultPath().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return;
+        uint32_t head[2] = {0, 0};
+        const bool ours = pread(fd, head, sizeof(head), 0) == ssize_t(sizeof(head)) && head[0] == kShmMagic &&
+                          head[1] == kShmVersion;
+        close(fd);
+        if (!ours || !ShmOpen(dc->shm) || !dc->shm.hdr) return;
+        g_injectSeqSeen = dc->shm.hdr->injectSeq.load();  // a request made before this program looked is not for it
+    }
+    ShmHeader* h = dc->shm.hdr;
+    if (h->magic.load() != kShmMagic || h->version.load() != kShmVersion) return;
+
+    // What this program could offer: its largest swapchain the layer can work on.
+    uint64_t area = 0;
+    for (auto& kv : dc->swapchains)
+        if (!kv.second.passThrough) area = std::max<uint64_t>(area, uint64_t(kv.second.width) * kv.second.height);
+    const uint32_t myArea = uint32_t(std::min<uint64_t>(area, 0xFFFFFFFFull));
+
+    // The key starts a round, unless a program is awake or has just gone back to sleep on this press.
+    const uint32_t ikey = InjectKey(h);
+    if (ikey && g_hotkeys.Pressed(ikey) && myArea) {
+        const uint32_t now32 = MonoMs32();
+        const bool quiet = int32_t(h->injectQuietMs.load() - now32) > 0;
+        if (!quiet && !InjectOwnerFresh(h, h->injectOwner.load())) {
+            h->injectBid.store(0);
+            h->injectWant.store(1);
+            h->injectSeq.fetch_add(1);
+        }
+    }
+
+    // A new round: bid, and decide a quarter of a second later. A second round started meanwhile (two
+    // programs saw the same key) is simply joined again.
+    const uint32_t seq = h->injectSeq.load();
+    if (seq != g_injectSeqSeen) {
+        g_injectSeqSeen = seq;
+        g_injectDecideMs = 0.0;
+        if (h->injectWant.load() == 1 && myArea) {
+            uint32_t bid = h->injectBid.load();
+            while (bid < myArea && !h->injectBid.compare_exchange_weak(bid, myArea)) {}
+            g_injectArea = myArea;
+            g_injectDecideMs = NowMs() + 250.0;
+        }
+    }
+    if (g_injectDecideMs > 0.0 && NowMs() >= g_injectDecideMs) {
+        g_injectDecideMs = 0.0;
+        if (g_injectArea >= h->injectBid.load()) InjectWake(dc, "the inject key or the window's Inject button");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,6 +1567,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
             while (dc->repaintRun.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(60));
                 if (!dc->repaintRun.load(std::memory_order_relaxed)) break;
+                if (!Awake()) continue;
+                if (!EnvRequested() && dc->shm.hdr && dc->shm.hdr->injectOwner.load() == InjectToken())
+                    dc->shm.hdr->injectBeatMs.store(MonoMs32());
                 if (dc->inert.load() || !dc->shm.hdr || dc->shm.dead) continue;
 
                 // Idle: long enough that a player between frames is not mistaken for one that has
@@ -2964,8 +3164,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     std::unique_lock<std::mutex> lk;
     if (!dc->inert && LayerEnabled()) {
         lk = std::unique_lock<std::mutex>(dc->lock);
-        PollHotkeys(dc);
-        if (!ShmNeuralEnabled(dc->shm)) {
+        // Asleep (auto-inject, not yet woken): the frame goes straight through, after a look for the
+        // inject key and the window's button. A program just put back to sleep takes the labelled
+        // pass-through below until its ASLEEP label has faded.
+        if (!Awake()) {
+            InjectPollAsleep(dc);
+            if (!Awake() && NowMs() >= g_asleepLabelUntilMs) {
+                lk.unlock();
+                return dc->vkQueuePresentKHR(queue, pPresentInfo);
+            }
+        }
+        if (Awake()) PollHotkeys(dc);
+        if (!Awake() || !ShmNeuralEnabled(dc->shm)) {
             // Nothing is composed, but the frames still count for the OSD.
             for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
                 auto sit = dc->swapchains.find(pPresentInfo->pSwapchains[i]);
@@ -3052,7 +3262,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         // generation stops.
         const double held = holdUntilMs > 0.0 ? std::max(0.0, holdUntilMs - NowMs()) : 0.0;
         dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
-        if (dc->shm.hdr && LayerEnabled()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
+        if (dc->shm.hdr && LayerEnabled() && Awake()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
     }
     if (holdUntilMs > 0.0) {
         const bool had = lk.owns_lock();

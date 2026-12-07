@@ -17,8 +17,8 @@ namespace dlssnr {
 // in-game keys' labels (green letters with a silver border, no panel): NrOn / NrOff for the toggle key,
 // Compare* for the compare key. EnvMod is ENV_MOD's small one-line badge in the lower-right corner: a
 // switch, "ENV_MOD" and the hint text (the game's name and how many switches are ON).
-enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide, EnvMod };
-constexpr uint32_t kBadgeKinds = 7;
+enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide, EnvMod, FgOn, FgOff, Injected, Asleep };
+constexpr uint32_t kBadgeKinds = 11;
 
 class BadgeVk : public Shader_Vk {
   public:
@@ -55,6 +55,10 @@ class BadgeVk : public Shader_Vk {
             case BadgeKind::CompareOff: return "COMPARE OFF";
             case BadgeKind::CompareWipe: return "COMPARE WIPE";
             case BadgeKind::CompareSide: return "COMPARE SIDE BY SIDE";
+            case BadgeKind::FgOn: return "FRAME GEN 2X";
+            case BadgeKind::FgOff: return "FRAME GEN OFF";
+            case BadgeKind::Injected: return "DLSS5-NR INJECTED";
+            case BadgeKind::Asleep: return "DLSS5-NR ASLEEP";
             default: return "DLSS5-NR ON";
         }
     }
