@@ -3,6 +3,9 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBI_WRITE_NO_STDIO_STDLIB_DEFINED
+#ifdef _WIN32
+#define STBIW_WINDOWS_UTF8  // our paths are UTF-8; stb converts them for _wfopen
+#endif
 #include "../../core/stb_image_write.h"
 
 #include <vulkan/vulkan.h>
@@ -10,37 +13,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <dirent.h>
-#include <unistd.h>
 #include <vector>
 
 namespace dlssnr {
 namespace {
 
-void MakeDirs(const std::string& path) {
-    size_t pos = 1;
-    while ((pos = path.find('/', pos)) != std::string::npos) {
-        mkdir(path.substr(0, pos).c_str(), 0700);
-        ++pos;
-    }
-    mkdir(path.c_str(), 0700);
-}
-
 // Empties the directory without removing it. Only the files this writer makes are touched, so a
 // mistyped path cannot take anything else with it.
 void EmptyCaptureDir(const std::string& dir) {
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    while (dirent* e = readdir(d)) {
-        const std::string name = e->d_name;
-        if (name == "." || name == "..") continue;
+    for (const std::string& name : plat::ListFiles(dir)) {
         const bool ours = name.rfind("before_", 0) == 0 || name.rfind("after_", 0) == 0 ||
                           name == "manifest.txt";
-        if (ours) unlink((dir + "/" + name).c_str());
+        if (ours) plat::RemoveFile(dir + "/" + name);
     }
-    closedir(d);
 }
 
 // True when the format is four 8-bit channels, which is the only shape PNG can hold here.
@@ -74,7 +59,7 @@ void WritePng(const std::string& path, const void* pixels, uint32_t w, uint32_t 
 }
 
 void WriteRaw(const std::string& path, const void* pixels, size_t bytes) {
-    if (FILE* f = fopen(path.c_str(), "wb")) {
+    if (FILE* f = plat::OpenFile(path, "wb")) {
         fwrite(pixels, 1, bytes, f);
         fclose(f);
     } else {
@@ -85,17 +70,18 @@ void WriteRaw(const std::string& path, const void* pixels, size_t bytes) {
 }  // namespace
 
 std::string CaptureWriter::Directory() {
-    if (const char* state = getenv("XDG_STATE_HOME"); state && *state)
-        return std::string(state) + "/dlssnr/captures";
-    if (const char* home = getenv("HOME"); home && *home)
-        return std::string(home) + "/.local/state/dlssnr/captures";
+    const std::string state = plat::StateDir();
+    if (!state.empty()) return state + "/captures";
+#ifdef _WIN32
+    if (const char* tmp = getenv("TEMP"); tmp && *tmp) return std::string(tmp) + "\\dlssnr-captures";
+#endif
     return "/tmp/dlssnr-captures";
 }
 
 void CaptureWriter::Begin(uint32_t frames) {
     if (frames == 0) return;
     const std::string dir = Directory();
-    MakeDirs(dir);
+    plat::MakeDirs(dir);
     if (!_cleared) {
         EmptyCaptureDir(dir);
         _cleared = true;
@@ -138,7 +124,7 @@ void CaptureWriter::WriteFrame(const void* before, const void* after, uint32_t w
 
 void CaptureWriter::WriteManifest(uint32_t width, uint32_t height, uint32_t vkFormat, bool png) const {
     const std::string path = Directory() + "/manifest.txt";
-    FILE* f = fopen(path.c_str(), "wt");
+    FILE* f = plat::OpenFile(path, "wt");
     if (!f) return;
     std::fprintf(f, "frames %u\n", _index);
     std::fprintf(f, "width %u\nheight %u\n", width, height);

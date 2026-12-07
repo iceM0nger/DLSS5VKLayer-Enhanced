@@ -487,6 +487,20 @@ switched on while the game runs.
   the NR-off pass-through until it fades (`g_asleepLabelUntilMs`).
 - **The frame generation key** flips `fgMode` 0 <-> 1 and bumps `controlSeq`, exactly like the window's choice.
 
+## Windows port, stage 1: a platform layer (2026-12-07, branch `windows-port`, not built for Windows yet)
+
+`common/platform.h` (namespace `dlssnr::plat`) is the one place the layer asks the operating system for
+something: folders and files (UTF-8 paths, UTF-16 at the Win32 API), the process id and short name, the
+program name (`/proc/self/cmdline` or `GetModuleFileNameW`), the layer's own path (`dladdr` or
+`GetModuleHandleExW`), an image id (AT_RANDOM, or pid plus creation time), and the shared file
+(`ShmOpenFile` / `ShmMapView` / `ShmUnmapView` / `ShmReadHead`). On Windows views are 64 KiB aligned by the
+system, so the hint addresses only matter on Linux. `EnsurePrivateParent` keeps the Linux ownership and mode
+check; on Windows `%LOCALAPPDATA%` is already private to the user.
+
+`layer.cpp`, `log.h` and `capture.cpp` now use it. `AdoptPeerFd` returns -1 and `DmaBufEnabled` is false on
+Windows (stage 2 replaces dma-buf with Win32 handles). Checked: Linux syntax check of `layer.cpp`,
+`capture.cpp` and `composition.cpp` shows the same 68 old warnings and no new ones.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

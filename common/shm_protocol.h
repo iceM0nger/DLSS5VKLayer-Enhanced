@@ -205,14 +205,22 @@ inline std::string ShmRuntimeDir() {
     const char* uid = std::getenv("DLSSNR_UID");
     if (uid && *uid) return std::string("/tmp/dlssnr-") + uid;
 #ifdef _WIN32
-    // The helper is always handed DLSSNR_SHM by the launcher, so this is only ever a last resort.
+    // Native Windows: the user's own %LOCALAPPDATA%\dlssnr, which the layer, the helper and the window
+    // all see. The helper under Wine is always handed DLSSNR_SHM by the launcher, so for it this is
+    // never reached; /tmp/dlssnr stays the last resort when the variable is missing.
+    const char* local = std::getenv("LOCALAPPDATA");
+    if (local && *local) return std::string(local) + "\\dlssnr";
     return "/tmp/dlssnr";
 #else
     return "/tmp/dlssnr-" + std::to_string((unsigned) getuid());
 #endif
 }
 
+#ifdef _WIN32
+inline std::string ShmDefaultPath() { return ShmRuntimeDir() + "\\shm.bin"; }
+#else
 inline std::string ShmDefaultPath() { return ShmRuntimeDir() + "/shm.bin"; }
+#endif
 
 inline size_t ShmTotalBytes() { return kHeaderBytes + kMaxFrame * 2 + kGenFrame; }
 

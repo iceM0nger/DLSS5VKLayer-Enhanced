@@ -13,12 +13,13 @@
 #include <ctime>
 #include <mutex>
 #include <string>
-#include <sys/stat.h>
-#include <unistd.h>
+
+#include "../../common/platform.h"
 
 namespace dlssnr {
 
-// Where the layer writes. DLSSNR_LOG wins; otherwise ~/.local/state/dlssnr/layer.log, so the log can be
+// Where the layer writes. DLSSNR_LOG wins; otherwise ~/.local/state/dlssnr/layer.log (Windows:
+// %LOCALAPPDATA%\dlssnr\layer.log), so the log can be
 // read even when the program's own output goes nowhere -- a game inside the Steam Runtime container
 // (umu, Proton, pressure-vessel) shares the home folder but not a terminal. Many programs can load the
 // layer at once, so it is appended to, each line says which process wrote it, and a file past 8 MB is
@@ -26,34 +27,27 @@ namespace dlssnr {
 inline FILE* OpenLayerLog() {
     const char* p = getenv("DLSSNR_LOG");
     if (p && *p) {
-        FILE* f = fopen(p, "a");
+        FILE* f = plat::OpenFile(p, "a");
         return f ? f : stderr;
     }
-    const char* home = getenv("HOME");
-    if (!home || !*home) return stderr;
-    const char* state = getenv("XDG_STATE_HOME");
-    std::string dir = (state && *state) ? std::string(state) : std::string(home) + "/.local/state";
-    mkdir((std::string(home) + "/.local").c_str(), 0755);
-    mkdir(dir.c_str(), 0755);
-    dir += "/dlssnr";
-    mkdir(dir.c_str(), 0755);
+    const std::string dir = plat::StateDir();
+    if (dir.empty()) return stderr;
+    plat::MakeDirs(dir, 0755);
+#ifdef _WIN32
+    const std::string path = dir + "\\layer.log";
+#else
     const std::string path = dir + "/layer.log";
-    struct stat st{};
-    if (stat(path.c_str(), &st) == 0 && st.st_size > 8 * 1024 * 1024)
-        rename(path.c_str(), (path + ".old").c_str());
-    FILE* f = fopen(path.c_str(), "a");
+#endif
+    if (plat::FileSize(path) > 8 * 1024 * 1024) plat::RenameFile(path, path + ".old");
+    FILE* f = plat::OpenFile(path, "a");
     return f ? f : stderr;
 }
 
 // "12345 chiaki" -- which process a line came from.
 inline const char* ProcessTag() {
     static const std::string tag = [] {
-        char comm[64] = {0};
-        if (FILE* c = fopen("/proc/self/comm", "r")) {
-            if (fgets(comm, sizeof(comm), c)) comm[strcspn(comm, "\n")] = 0;
-            fclose(c);
-        }
-        return std::to_string(getpid()) + " " + (comm[0] ? comm : "?");
+        const std::string name = plat::ProcessShortName();
+        return std::to_string(plat::ProcessId()) + " " + (name.empty() ? std::string("?") : name);
     }();
     return tag.c_str();
 }
@@ -63,7 +57,7 @@ inline void WriteLogLine(FILE* f, const char* text) {
     char when[16] = "";
     const time_t now = time(nullptr);
     struct tm tmv{};
-    if (localtime_r(&now, &tmv)) strftime(when, sizeof(when), "%H:%M:%S", &tmv);
+    if (plat::LocalTime(now, &tmv)) strftime(when, sizeof(when), "%H:%M:%S", &tmv);
     fprintf(f, "%s [dlssnr-layer %s] %s\n", when, ProcessTag(), text);
     fflush(f);
     if (f != stderr) {

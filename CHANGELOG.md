@@ -13,6 +13,10 @@ Branch `windows-port` only.
 - Experimental: `DLSSNR_GPU` runs the model on a second NVIDIA card (frames cross through shared memory). Not yet
   tested with two cards.
 
+### Changed
+- Windows port, stage 1 (not usable yet): the layer's files, shared memory, log and process lookups go through
+  `common/platform.h`, which has Linux and Windows versions. Linux behaviour is unchanged.
+
 ## [0.5.4] — 2026-12-07 — Auto-inject
 
 Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer, the helper, the windows and

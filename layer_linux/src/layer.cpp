@@ -36,13 +36,13 @@
 #include "hotkey.h"
 #include "vk_table.h"
 
-#include <dlfcn.h>
+#include "../../common/platform.h"
+#ifndef _WIN32
 #include <fcntl.h>
-#include <sys/auxv.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#endif
 
 // The layer's name has to differ per architecture.
 //
@@ -144,7 +144,7 @@ struct ShmMap {
     // a tenth of it to a reservation it never touches. Both region offsets are page-aligned by
     // construction, so each can be mapped on its own at the size actually in use -- a few megabytes
     // for a real frame instead of 265.
-    int fd = -1;
+    dlssnr::plat::ShmFile file;
     ShmHeader* hdr = nullptr;
     uint8_t* inPixels = nullptr;
     uint8_t* outPixels = nullptr;
@@ -186,45 +186,24 @@ struct ShmMap {
     std::string path;
 };
 
-// The directory now lives under /tmp, which is world-writable, so it is worth checking that what we
-// are about to open really is ours: a directory, owned by this uid, with nothing granted to anyone
-// else. Anything else and we refuse rather than create the file inside it.
+// The folder the file lives in must really be ours: on Linux it is under /tmp, which anyone can write
+// (see EnsurePrivateParent in common/platform.h). Anything else and we refuse rather than create the
+// file inside it.
 static bool EnsureParentDir(const std::string& path) {
-    size_t slash = path.find_last_of('/');
-    if (slash == std::string::npos || slash == 0) return true;
-    std::string dir = path.substr(0, slash);
-    size_t pos = 1;
-    while ((pos = dir.find('/', pos)) != std::string::npos) {
-        mkdir(dir.substr(0, pos).c_str(), 0700);
-        pos += 1;
-    }
-    mkdir(dir.c_str(), 0700);
-
-    struct stat st{};
-    if (lstat(dir.c_str(), &st) != 0) { Log("[shm] %s is missing", dir.c_str()); return false; }
-    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
-        Log("[shm] refusing %s: it is not a private directory owned by this user", dir.c_str());
-        return false;
-    }
-    return true;
+    std::string why;
+    if (dlssnr::plat::EnsurePrivateParent(path, &why)) return true;
+    Log("[shm] %s", why.c_str());
+    return false;
 }
 
-// Maps a file range at a hint address, trying successive 2 MiB-aligned slots until one is free.
-// The hint is 64 KiB-aligned and MAP_FIXED_NOREPLACE either takes that exact address or fails, so
-// a success here is a pointer the driver will accept for VK_EXT_external_memory_host -- NVIDIA
-// demands minImportedHostPointerAlignment, which is 64 KiB. If every slot is taken the plain map
-// still works; the composition checks the pointer's alignment and falls back to staging.
-static void* ShmMapAligned(int fd, off_t offset, size_t want, uintptr_t hint) {
-#if defined(MAP_FIXED_NOREPLACE) && UINTPTR_MAX > 0xFFFFFFFFull
-    for (int i = 0; i < 128; ++i) {
-        void* p = mmap((void*) (hint + size_t(i) * (2u << 20)), want, PROT_READ | PROT_WRITE,
-                       MAP_SHARED | MAP_FIXED_NOREPLACE, fd, offset);
-        if (p != MAP_FAILED) return p;
-    }
-#else
-    (void) hint;
-#endif
-    return mmap(nullptr, want, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
+// Maps a file range, trying a hint address first (Linux, 64-bit): successive 2 MiB-aligned slots
+// until one is free. The hint is 64 KiB-aligned and MAP_FIXED_NOREPLACE either takes that exact
+// address or fails, so a success is a pointer the driver will accept for VK_EXT_external_memory_host
+// -- NVIDIA demands minImportedHostPointerAlignment, which is 64 KiB. If every slot is taken the
+// plain map still works; the composition checks the pointer's alignment and falls back to staging.
+// Windows puts every view on a 64 KiB boundary by itself.
+static void* ShmMapAligned(const dlssnr::plat::ShmFile& f, uint64_t offset, size_t want, uintptr_t hint) {
+    return dlssnr::plat::ShmMapView(f, offset, want, hint);
 }
 
 // Maps the two pixel regions at the size this frame needs, remapping when the size changes.
@@ -238,8 +217,8 @@ static bool ShmMapFrames(ShmMap& s, size_t bytes) {
     const size_t kImportAlign = 65536;
     const size_t want = ((bytes + kImportAlign - 1) / kImportAlign) * kImportAlign;
 
-    if (s.inPixels) munmap(s.inPixels, s.mappedFrameBytes);
-    if (s.outPixels) munmap(s.outPixels, s.mappedFrameBytes);
+    if (s.inPixels) dlssnr::plat::ShmUnmapView(s.inPixels, s.mappedFrameBytes);
+    if (s.outPixels) dlssnr::plat::ShmUnmapView(s.outPixels, s.mappedFrameBytes);
     s.inPixels = s.outPixels = nullptr;
     s.mappedFrameBytes = 0;
 
@@ -252,12 +231,12 @@ static bool ShmMapFrames(ShmMap& s, size_t bytes) {
     const uintptr_t kHint = 0, outHint = 0;
 #endif
 
-    void* in = ShmMapAligned(s.fd, (off_t) kHeaderBytes, want, kHint);
-    if (in == MAP_FAILED) { Log("[shm] could not map the input region (%zu bytes)", want); return false; }
+    void* in = ShmMapAligned(s.file, kHeaderBytes, want, kHint);
+    if (!in) { Log("[shm] could not map the input region (%zu bytes)", want); return false; }
 
-    void* out = ShmMapAligned(s.fd, (off_t) (kHeaderBytes + kMaxFrame), want, outHint);
-    if (out == MAP_FAILED) {
-        munmap(in, want);
+    void* out = ShmMapAligned(s.file, uint64_t(kHeaderBytes) + kMaxFrame, want, outHint);
+    if (!out) {
+        dlssnr::plat::ShmUnmapView(in, want);
         Log("[shm] could not map the output region (%zu bytes)", want);
         return false;
     }
@@ -271,13 +250,13 @@ static bool ShmMapFrames(ShmMap& s, size_t bytes) {
 // The generated frame's region, read-only in practice, mapped at the size this frame needs.
 static bool ShmMapGen(ShmMap& s, size_t bytes) {
     if (s.genPixels && s.genMappedBytes >= bytes) return true;
-    if (s.fd < 0 || bytes > kGenFrame) return false;
+    if (!s.file.Open() || bytes > kGenFrame) return false;
     const size_t want = ((bytes + 65535) / 65536) * 65536;
-    if (s.genPixels) munmap(s.genPixels, s.genMappedBytes);
+    if (s.genPixels) dlssnr::plat::ShmUnmapView(s.genPixels, s.genMappedBytes);
     s.genPixels = nullptr;
     s.genMappedBytes = 0;
-    void* p = mmap(nullptr, want, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, (off_t) kGenOffset);
-    if (p == MAP_FAILED) {
+    void* p = dlssnr::plat::ShmMapView(s.file, kGenOffset, want);
+    if (!p) {
         Log("[shm] could not map the generated frame's region (%zu bytes)", want);
         return false;
     }
@@ -291,19 +270,20 @@ static bool ShmOpen(ShmMap& s) {
     const char* path = getenv("DLSSNR_SHM");
     std::string p = (path && *path) ? path : ShmDefaultPath();
     if (!EnsureParentDir(p)) return false;
-    int fd = open(p.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-    if (fd < 0) { Log("[shm] open %s failed", p.c_str()); return false; }
     // The file still spans the whole protocol -- the offsets are fixed and both sides agree on them --
     // but it is sparse, so the size on disk is what has actually been written.
-    size_t total = ShmTotalBytes();
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < total) {
-        if (ftruncate(fd, (off_t)total) != 0) { close(fd); return false; }
+    dlssnr::plat::ShmFile file;
+    if (!dlssnr::plat::ShmOpenFile(p, ShmTotalBytes(), &file)) {
+        Log("[shm] open %s failed", p.c_str());
+        return false;
     }
-
-    void* m = mmap(nullptr, kHeaderBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { Log("[shm] mmap of the header failed"); close(fd); return false; }
-    s.fd = fd;
+    void* m = dlssnr::plat::ShmMapView(file, 0, kHeaderBytes);
+    if (!m) {
+        Log("[shm] mapping the header failed");
+        dlssnr::plat::ShmCloseFile(&file);
+        return false;
+    }
+    s.file = file;
     s.hdr = (ShmHeader*)m;
     // A mapping left by an older build has a different magic, a different version, or a header
     // laid out differently; re-initialising is the only safe reading of any of those.
@@ -373,6 +353,11 @@ static bool ShmNeuralEnabled(ShmMap& s) {
 // /proc/<pid>/fd/<n>) is kept as a fallback for kernels predating pidfd; it works for ordinary
 // files even though it cannot see dma-bufs. Both need the same uid and a permissive yama.
 static int AdoptPeerFd(uint32_t pid, uint32_t fd) {
+#ifdef _WIN32
+    (void) pid;
+    (void) fd;
+    return -1;  // no dma-buf on Windows; the composition copies through the file
+#else
     if (!pid || fd == 0 || fd > 1000000u) return -1;
 #ifdef __NR_pidfd_open
     const int pidfd = (int)syscall(__NR_pidfd_open, pid, 0);
@@ -385,14 +370,19 @@ static int AdoptPeerFd(uint32_t pid, uint32_t fd) {
     char p[64];
     snprintf(p, sizeof(p), "/proc/%u/fd/%u", pid, fd);
     return open(p, O_RDWR | O_CLOEXEC);
+#endif
 }
 
 // The exchange is on unless the environment says off; the helper and driver get the final say by
 // what they publish.
 static bool DmaBufEnabled() {
     static const bool on = [] {
+#ifdef _WIN32
+        return false;  // dma-buf is a Linux kernel object
+#else
         const char* v = getenv("DLSSNR_DMABUF");
         return !(v && !strcmp(v, "0"));
+#endif
     }();
     return on;
 }
@@ -901,10 +891,7 @@ static void ReleasePrimary(VkDevice device, VkSwapchainKHR swapchain) {
 
 // Where this copy of the layer was loaded from, for the duplicate check below.
 static std::string LayerObjectPath() {
-    Dl_info info{};
-    if (dladdr((const void*)&LayerObjectPath, &info) && info.dli_fname && *info.dli_fname)
-        return info.dli_fname;
-    return std::string();
+    return dlssnr::plat::ModulePath((const void*)&LayerObjectPath);
 }
 
 // True when a *different* copy of this layer is already in the chain.
@@ -924,14 +911,7 @@ static std::string LayerObjectPath() {
 static bool DuplicateLayerCopy() {
     static const bool dup = [] {
         const std::string self = LayerObjectPath();
-        std::string image;
-        const auto* random = reinterpret_cast<const unsigned char*>(getauxval(AT_RANDOM));
-        for (int i = 0; random && i < 16; i++) {
-            char hex[3];
-            snprintf(hex, sizeof(hex), "%02x", random[i]);
-            image += hex;
-        }
-        image += ":";
+        std::string image = dlssnr::plat::ImageId() + ":";
         const char* claimed = getenv("DLSSNR_LAYER_OBJECT");
         if (claimed && strncmp(claimed, image.c_str(), image.size()) == 0) {
             const char* other = claimed + image.size();
@@ -940,7 +920,13 @@ static bool DuplicateLayerCopy() {
                 "Remove one of the implicit-layer manifests.", other, self.c_str());
             return true;
         }
-        if (!self.empty()) setenv("DLSSNR_LAYER_OBJECT", (image + self).c_str(), 1);
+        if (!self.empty()) {
+#ifdef _WIN32
+            _putenv_s("DLSSNR_LAYER_OBJECT", (image + self).c_str());
+#else
+            setenv("DLSSNR_LAYER_OBJECT", (image + self).c_str(), 1);
+#endif
+        }
         return false;
     }();
     return dup;
@@ -1015,13 +1001,7 @@ static uint32_t InjectKey(const ShmHeader* hdr) {
 // random rather than the process id, because a program inside the Steam Runtime container sees its
 // own process ids.
 static uint32_t InjectToken() {
-    static const uint32_t token = [] {
-        uint32_t t = 0;
-        if (const auto* r = reinterpret_cast<const unsigned char*>(getauxval(AT_RANDOM)))
-            t = uint32_t(r[4]) | uint32_t(r[5]) << 8 | uint32_t(r[6]) << 16 | uint32_t(r[7]) << 24;
-        if (!t) t = uint32_t(getpid()) | 0x80000000u;
-        return t;
-    }();
+    static const uint32_t token = dlssnr::plat::ProcessToken();
     return token;
 }
 
@@ -1140,29 +1120,7 @@ static void PollHotkeys(DeviceChain* dc) {
 // The game's name for the interface: the executable's file name without its folder or ".exe". Under
 // Proton argv[0] is the Windows path of the game's .exe; a native game's is its binary.
 static const std::string& GameName() {
-    static const std::string name = [] {
-        std::string argv0;
-        if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
-            int c;
-            while ((c = std::fgetc(f)) != EOF && c != 0) argv0.push_back(char(c));
-            std::fclose(f);
-        }
-        if (argv0.empty()) {
-            if (FILE* f = std::fopen("/proc/self/comm", "rb")) {
-                int c;
-                while ((c = std::fgetc(f)) != EOF && c != '\n') argv0.push_back(char(c));
-                std::fclose(f);
-            }
-        }
-        const size_t slash = argv0.find_last_of("/\\");
-        std::string base = slash == std::string::npos ? argv0 : argv0.substr(slash + 1);
-        if (base.size() > 4) {
-            std::string ext = base.substr(base.size() - 4);
-            for (char& ch : ext) ch = char(std::tolower((unsigned char)ch));
-            if (ext == ".exe") base.resize(base.size() - 4);
-        }
-        return base;
-    }();
+    static const std::string name = dlssnr::plat::ProgramName();
     return name;
 }
 
@@ -1222,12 +1180,9 @@ static void InjectPollAsleep(DeviceChain* dc) {
         // recognise, and a copy that is asleep in some program must never reset the user's settings
         // because the window or the helper is a different build.
         const char* path = getenv("DLSSNR_SHM");
-        const int fd = open((path && *path) ? path : ShmDefaultPath().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return;
         uint32_t head[2] = {0, 0};
-        const bool ours = pread(fd, head, sizeof(head), 0) == ssize_t(sizeof(head)) && head[0] == kShmMagic &&
-                          head[1] == kShmVersion;
-        close(fd);
+        const bool ours = dlssnr::plat::ShmReadHead((path && *path) ? path : ShmDefaultPath(), head) &&
+                          head[0] == kShmMagic && head[1] == kShmVersion;
         if (!ours || !ShmOpen(dc->shm) || !dc->shm.hdr) return;
         g_injectSeqSeen = dc->shm.hdr->injectSeq.load();  // a request made before this program looked is not for it
     }
@@ -1773,7 +1728,7 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
     }
     // Say the layer has gone. A reader that finds a pid here checks it is alive, so a crash is
     // caught too, but an orderly exit should not need anyone to go looking.
-    if (dc->shm.hdr && dc->shm.hdr->layerPid.load() == uint32_t(getpid())) {
+    if (dc->shm.hdr && dc->shm.hdr->layerPid.load() == dlssnr::plat::ProcessId()) {
         dc->shm.hdr->layerPid.store(0);
         dc->shm.hdr->layerCompositionUp.store(0);
     }
@@ -2853,7 +2808,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         dc->shm.hdr->layerHeight.store(sc.height);
         dc->shm.hdr->layerFormat.store(uint32_t(sc.format));
         dc->shm.hdr->layerCompositionUp.store(1);
-        dc->shm.hdr->layerPid.store(uint32_t(getpid()));
+        dc->shm.hdr->layerPid.store(dlssnr::plat::ProcessId());
         PublishGameName(dc->shm.hdr);
         dc->shm.hdr->layerMsBits.store(FloatToBits(float(tReturn - t0)));
         dc->shm.hdr->layerMeasuredWhiteBits.store(FloatToBits(sc.comp->MeasuredWhitePoint()));
@@ -3003,14 +2958,14 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
         shm.hdr->layerHeight.store(sc.height);
         shm.hdr->layerFormat.store(uint32_t(sc.format));
         shm.hdr->layerCompositionUp.store(1);
-        shm.hdr->layerPid.store(uint32_t(getpid()));
+        shm.hdr->layerPid.store(dlssnr::plat::ProcessId());
         PublishGameName(shm.hdr);
         shm.hdr->layerMsBits.store(FloatToBits(float((time ? NowMs() : 0.0) - t0)));
         shm.hdr->layerMeasuredWhiteBits.store(FloatToBits(sc.comp->MeasuredWhitePoint()));
         shm.hdr->layerHeartbeat.fetch_add(1);
     } else if (shm.hdr) {
         // Attached and running, with no answer to compose yet: still a layer that is there.
-        shm.hdr->layerPid.store(uint32_t(getpid()));
+        shm.hdr->layerPid.store(dlssnr::plat::ProcessId());
         PublishGameName(shm.hdr);
         shm.hdr->layerHeartbeat.fetch_add(1);
     }

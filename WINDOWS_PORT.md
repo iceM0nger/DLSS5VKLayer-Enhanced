@@ -44,3 +44,10 @@ helper is already built. The output is copied to Windows and installed with `win
 - 2026-11-27: branch made, plan written. Linux-only code found in `layer.cpp` (shm, pidfd, `/proc`,
   `getauxval`), `composition.cpp` (dma-buf), `capture.cpp`, `log.h`, `hotkey.cpp`, `osd/sysstats.h`,
   `gui/mainwindow.cpp`, and the helper's Wine paths.
+- 2026-12-07: `enhanced` 0.5.4 (auto-inject, shm v27) merged in. Stage 1 started: `common/platform.h`
+  (namespace `dlssnr::plat`) wraps files, folders, the process id and name, the module path, the image id,
+  and the shared file (`CreateFileMappingW` + `MapViewOfFile` on Windows, `mmap` on Linux). On Windows the
+  shared file is `%LOCALAPPDATA%\dlssnr\shm.bin` and the log `%LOCALAPPDATA%\dlssnr\layer.log`.
+  `layer.cpp`, `log.h` and `capture.cpp` use it; dma-buf is off on Windows. Linux behaviour is unchanged
+  (syntax-checked here; Windows not compiled yet). Still Linux-only: `composition.cpp` (dma-buf fds),
+  `hotkey.cpp`, `osd/sysstats.h`, the DLL build and the install script.
