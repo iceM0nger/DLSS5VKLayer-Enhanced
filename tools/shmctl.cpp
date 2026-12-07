@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -84,6 +85,8 @@ const Setting kSettings[] = {
     { "fgmode", &ShmHeader::fgMode, false, "frame generation: 0 off, 1 2x (one generated frame per real one)" },
     { "osd", &ShmHeader::osdShown, false, "0/1 the in-game OSD" },
     { "osdkey", &ShmHeader::osdKey, false, "Linux KEY_ code that shows / hides the OSD, 0 for none" },
+    { "injectkey", &ShmHeader::injectKey, false, "Linux KEY_ code that wakes / puts to sleep an auto-injected game, 0 for none" },
+    { "fgkey", &ShmHeader::fgKey, false, "Linux KEY_ code that switches frame generation off / 2x, 0 for none" },
 };
 
 void Usage() {
@@ -97,6 +100,8 @@ void Usage() {
                  "  reset           re-initialise the whole header to defaults\n"
                  "  capture <n>     write n matched before/after frames\n"
                  "  toggle <key>    flip a setting between 0 and 1\n"
+                 "  inject [wake|sleep]  wake the auto-injected game, or put it back to sleep;\n"
+                 "                  with no argument, whichever it is not\n"
                  "  set <key> <v>   change one setting\n"
                  "  settings        list the settings and their current values\n"
                  "  restore <ini>   put a saved config.ini or profile back into the header\n");
@@ -281,6 +286,25 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "unknown setting: %s\n", argv[3]);
                 rc = 2;
             }
+        }
+    } else if (std::strcmp(cmd, "inject") == 0) {
+        // The window's Inject button, for a desktop shortcut: the same reasons as toggle above.
+        if (argc > 4 || (argc == 4 && std::strcmp(argv[3], "wake") != 0 && std::strcmp(argv[3], "sleep") != 0)) {
+            Usage();
+            rc = 2;
+        } else if (!Initialised(h)) {
+            std::fprintf(stderr, "nothing has attached to %s yet\n", path);
+            rc = 1;
+        } else {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            const uint32_t now = uint32_t(uint64_t(ts.tv_sec) * 1000u + uint64_t(ts.tv_nsec) / 1000000u);
+            const bool awake = h->injectOwner.load() != 0 && now - h->injectBeatMs.load() < 2000u;
+            const bool wake = argc == 4 ? std::strcmp(argv[3], "wake") == 0 : !awake;
+            h->injectBid.store(0);
+            h->injectWant.store(wake ? 1u : 2u);
+            h->injectSeq.fetch_add(1);
+            std::printf("inject=%s\n", wake ? "wake" : "sleep");
         }
     } else if (std::strcmp(cmd, "set") == 0) {
         if (argc != 5) { Usage(); rc = 2; }

@@ -232,7 +232,24 @@ For Steam:
 VKLayer_DLSS5=1 %command%
 ```
 
-The layer is disabled unless `VKLayer_DLSS5=1` is present.
+The layer is disabled unless `VKLayer_DLSS5=1` is present, or Auto-inject is on (below).
+
+### Auto-inject (no environment variable)
+
+In the GTK window, **Inspect -> Auto-inject** loads the layer into every Vulkan game you start from then on,
+**asleep**: it passes every frame through untouched. In the running game, wake it with:
+- the **Inject** button next to Start helper, or
+- the **Inject key** (same section), or
+- `dlssnr-shmctl <shm-path> inject` bound to a desktop shortcut.
+
+Click **Stop inject** or press the key again to put it back to sleep. Only one game is awake at a time.
+
+- Games started with `VKLayer_DLSS5=1` (ENV_MOD, launch options) are awake from their start, as before.
+- `DLSSNR_DISABLE=1 %command%` keeps the layer out of a game completely. Use it for games with anti-cheat.
+- Frame generation turned on after a wake skips some frames until the game recreates its swapchain (a resolution
+  change or a restart).
+- Turning the switch off removes the extra manifest (`VK_LAYER_NV_dlssnr_auto*.json` in
+  `~/.local/share/vulkan/implicit_layer.d`).
 
 The layer is intended to coexist with the Steam overlay. If a game crashes during Vulkan device creation, make sure you are using `0.2.1-3` or newer.
 

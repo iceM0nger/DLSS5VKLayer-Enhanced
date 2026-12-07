@@ -435,6 +435,58 @@ The user kept the current look over a MangoHud-style redesign, and asked for mor
   - the game's CPU share from utime+stime in /proc/self/stat, over the elapsed time, divided by online CPUs;
   - the GPU name from nvmlDeviceGetName and the CPU name from /proc/cpuinfo, written once before `namesReady`.
 
+## Auto-inject and the frame generation key (2026-12-07, 0.5.4, confirmed on the GTA 6 recomp through umu: woken and put to sleep by key, FG on and off by key, 0 skipped frames)
+
+The user wanted the layer in games started without `VKLayer_DLSS5=1` (testing without an ENV_MOD profile), and
+switched on while the game runs.
+- Real injection into a running process is not attempted: a layer has to see vkCreateInstance, vkCreateDevice
+  and the swapchain, and getting in later would mean ptrace and patching the game's dispatch tables.
+- Instead, a second manifest loads the layer everywhere, asleep:
+  - It is `VK_LAYER_NV_dlssnr_auto` (`_32_auto` for 32-bit), written by the GTK window from the installed
+    manifest. It has no `enable_environment`, so the loader always loads it.
+  - Its `disable_environment` is `VKLayer_DLSS5`. The loader disables an implicit layer when that variable is set
+    to any value, so a program that asks for the layer the ordinary way gets the ordinary manifest only, never
+    both.
+  - A relative `library_path` is made absolute, because the copy lives in another folder.
+  - The window remakes it at every start, so a reinstall to another place does not leave it pointing at nothing.
+    `packaging/uninstall.sh` removes it.
+- In the layer:
+  - `EnvRequested()` is the old check. `LayerEnabled()` is now true for an auto-loaded copy too, unless
+    `DLSSNR_DISABLE=1`.
+  - `Awake()` is `EnvRequested() || dlssnr::InjectedAwake()`. The flag lives in `log.h`, so every translation
+    unit's `Log` stays silent while asleep.
+- An asleep copy:
+  - still adds the device extensions and the swapchain's transfer usage, so it can wake without the game
+    recreating anything;
+  - asks for no extra frame-generation image (`FrameGenWanted` is false), so frame generation after a wake skips
+    frames until the swapchain is recreated;
+  - presents straight through after `InjectPollAsleep`;
+  - leaves the repaint thread idle.
+- It never creates the shared memory file, and checks the file's magic and version with `pread` before `ShmOpen`.
+  `ShmOpen` re-initialises a header it does not recognise, and an asleep copy in some random program must never
+  reset the user's settings.
+- **Protocol v27**, after `osdKey`:
+  - `injectKey`, `fgKey`;
+  - `injectSeq`, `injectWant` (1 wake, 2 sleep), `injectBid`, `injectQuietMs`;
+  - `injectOwner`, `injectBeatMs`.
+  - The status fields survive `ShmResetSettings`.
+- **Wake rounds.** The window, the CLI, or an asleep copy that saw the key does this: `injectBid=0`,
+  `injectWant=1`, `injectSeq++`.
+  - Every asleep copy that is presenting a workable swapchain raises `injectBid` to its area. After 250 ms, a copy
+    whose area is still the bid tries to wake: a compare-and-swap on `injectOwner`.
+  - Without the bid, a launcher drawing in the background could win.
+- **Owner.** It is a random token from `AT_RANDOM`, not the process id: programs in the Steam Runtime container
+  have their own process ids.
+  - The owner refreshes `injectBeatMs` (CLOCK_MONOTONIC ms) at each present, and from the repaint thread while
+    paused.
+  - The window and other copies treat a beat older than 2 s as nobody.
+  - An awake copy that sees another fresh owner goes back to sleep.
+- **Sleeping on the key** sets `injectQuietMs` 1 s ahead, before giving up ownership. Otherwise the same key press,
+  read by a launcher in the background, could start a new round.
+- **Labels** FgOn/FgOff/Injected/Asleep were added to `BadgeKind` (kBadgeKinds 11). The ASLEEP label is drawn through
+  the NR-off pass-through until it fades (`g_asleepLabelUntilMs`).
+- **The frame generation key** flips `fgMode` 0 <-> 1 and bumps `controlSeq`, exactly like the window's choice.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

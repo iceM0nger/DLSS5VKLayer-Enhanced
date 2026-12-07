@@ -7,9 +7,34 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+Branch `windows-port` only.
+
 ### Added
 - Experimental: `DLSSNR_GPU` runs the model on a second NVIDIA card (frames cross through shared memory). Not yet
   tested with two cards.
+
+## [0.5.4] — 2026-12-07 — Auto-inject
+
+Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer, the helper, the windows and
+`dlssnr-shmctl` together.
+
+### Added
+- **Auto-inject**: the layer in every Vulkan game without `VKLayer_DLSS5=1` or an ENV_MOD profile, asleep until you
+  wake it in the running game.
+  - GTK window, Inspect: an **Auto-inject** switch. It writes a second layer manifest (`VK_LAYER_NV_dlssnr_auto`)
+    into `~/.local/share/vulkan/implicit_layer.d`, made from the installed one. It reaches games started after it
+    is turned on.
+  - Asleep, the layer passes every frame through untouched and writes nothing to the log.
+  - An **Inject** button next to Start helper wakes it in the game that is running, and **Stop inject** puts it back
+    to sleep. Labels in game: DLSS5-NR INJECTED / ASLEEP.
+  - An **Inject key** (Inspect -> Auto-inject), and `dlssnr-shmctl <shm> inject [wake|sleep]` for a desktop
+    shortcut.
+  - Only one program is awake at a time. When several are drawing, the one with the largest window wins, so a
+    launcher stays asleep.
+  - Programs started with `VKLayer_DLSS5=1` (ENV_MOD, launch options) work as before. `DLSSNR_DISABLE=1` keeps a
+    program out completely, for games with anti-cheat.
+- A **Frame generation key** (Inspect -> In-game key) switches frame generation between off and 2x, with a
+  FRAME GEN 2X / OFF label. `DLSSNR_FG_KEY` sets it from the environment.
 - GTK window, Settings: a **Window Identity** section under Appearance. It shows the window class
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
