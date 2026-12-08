@@ -606,3 +606,14 @@ the three swapchain images, its fence never signalled while the game's own prese
 could not be released. A new `presentsInFlight` counter (held for the whole of `Hook_QueuePresentKHR`) keeps the
 repaint out while any present is running. Also seen in that log: on Windows the generated frames still cross
 through shared memory (no Win32 handle path for them yet), and FG's backbuffer format is 8-bit on an HDR10 swapchain.
+
+## Frame generation without the spare image deadlocks on Windows (2026-12-08)
+
+The second Doom Eternal run hung the same way with the idle-repaint fix in: the layer woke with FG 2x already
+set, showed one generated frame on a 3-image swapchain, and the game stopped. That swapchain was made while the
+auto-injected layer was asleep, and `FrameGenWanted` returns false while asleep, so no extra image was asked for.
+On Windows the driver frees a swapchain image only when a later frame is presented, so `PresentGenerated`'s
+zero-timeout acquire took the image the game's next acquire needed and nothing could present again. Two changes:
+`FrameGenWantedAtCreate` asks for the extra image whenever FG is set in shared memory, asleep or awake (one more
+image on a sleeping game costs nothing visible); and on `_WIN32` a swapchain without the extra image never shows
+generated frames, logging why. Linux keeps its old behaviour there, where it was not seen to hang.

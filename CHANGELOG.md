@@ -26,6 +26,10 @@ Branch `windows-port` only.
 - Fixed: turning frame generation on could hang the game. Its first frame made one present take 730 ms; the idle
   repaint thread took that for a paused game, acquired a swapchain image the game needed and could not give it
   back. The repaint now never runs while a present is still in progress. Shared code, Linux too.
+- Fixed (Windows): waking the layer with frame generation on froze the game. Frame generation needs a spare
+  swapchain image, asked for only when the game creates its swapchain, and an asleep auto-injected layer did not
+  ask. The spare image is now asked for whenever frame generation is set, asleep or not; a swapchain made without
+  it no longer shows generated frames on Windows (layer.log says to restart the game or switch window mode).
 - `install.ps1` no longer turns auto-inject off when run again without `-AutoInject` (an update kept the files but
   silently removed the auto-inject entry, so Inject then found nothing to wake).
 - The digit keys 0-9 now bind by name; "1" used to be read as raw key code 1 (Esc).

@@ -875,6 +875,19 @@ static bool FrameGenWanted(DeviceChain* dc) {
     return ShmOpen(dc->shm) && dc->shm.hdr->fgMode.load() >= 1;
 }
 
+// At swapchain creation: the spare image is also asked for while an auto-injected layer is still asleep
+// but frame generation is set, because the swapchain outlives the wake-up. Without it, waking the layer
+// with frame generation on hung Doom Eternal on Windows (see PresentGenerated).
+static bool FrameGenWantedAtCreate(DeviceChain* dc) {
+    if (FrameGenWanted(dc)) return true;
+    static const int env = [] {
+        const char* v = getenv("DLSSNR_MFG");
+        return v && *v ? atoi(v) : -1;
+    }();
+    if (env == 0) return false;
+    return ShmOpen(dc->shm) && dc->shm.hdr->fgMode.load() >= 1;
+}
+
 static bool ClaimPrimary(VkDevice device, VkSwapchainKHR swapchain, uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> lk(g_primaryMutex);
     const uint64_t area = uint64_t(w) * h;
@@ -1863,7 +1876,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     bool extraImage = false;
     if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat)) {
         std::lock_guard<std::mutex> lk(dc->lock);
-        extraImage = FrameGenWanted(dc);
+        extraImage = FrameGenWantedAtCreate(dc);
     }
     if (extraImage) m.minImageCount += 1;
 
@@ -3030,6 +3043,21 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         }
     }
 
+#ifdef _WIN32
+    // Without the extra image this is a deadlock on Windows, not a skipped frame: the acquire below
+    // can take the image the application's own next acquire is waiting for, and the driver frees one
+    // only when the next frame is presented -- which that application never gets to. Seen in Doom
+    // Eternal: the first generated frame went out and the game froze. Linux drivers release images
+    // differently and keep the old behaviour.
+    if (!sc.extraImage) {
+        Log("[mfg] frame generation needs a spare swapchain image, and this swapchain was made without one "
+            "(the layer was asleep or frame generation was off when the game started). Restart the game with "
+            "frame generation on, or switch its window mode or resolution once.");
+        if (dc->shm.hdr) dc->shm.hdr->layerGenSkipped.store(1);
+        sc.genOff = true;
+        return 0.0;
+    }
+#endif
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
     uint32_t index = 0;
     const VkResult acq = dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index);
