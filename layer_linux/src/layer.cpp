@@ -2853,6 +2853,21 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         const bool genHere = canPresentGen && !fs.pipelined && !repaint && FrameGenWanted(dc) && sc.comp->DmaBuf() &&
                              sc.comp->GeneratedImported() && sc.comp->CanShowGenerated();
         dc->shm.hdr->layerGenSeq.store(genHere ? dc->genSeqSeen : 0u);
+        if (FrameGenWanted(dc)) {
+            // Once per change: which condition keeps generated frames off the screen.
+            static uint32_t last = ~0u;
+            const uint32_t st = (canPresentGen ? 1u : 0u) | (fs.pipelined ? 2u : 0u) | (repaint ? 4u : 0u) |
+                                (sc.comp->DmaBuf() ? 8u : 0u) | (sc.comp->GeneratedImported() ? 16u : 0u) |
+                                (sc.comp->CanShowGenerated() ? 32u : 0u) | (genHere ? 64u : 0u);
+            if (st != last) {
+                last = st;
+                Log("[mfg] generated frames %s: spare image %d, pipelined %d, repaint %d, GPU exchange %d, "
+                    "generated image imported %d, swapchain can show it %d (seq held %u)",
+                    genHere ? "asked for GPU to GPU" : "NOT asked for", canPresentGen ? 1 : 0, fs.pipelined ? 1 : 0,
+                    repaint ? 1 : 0, sc.comp->DmaBuf() ? 1 : 0, sc.comp->GeneratedImported() ? 1 : 0,
+                    sc.comp->CanShowGenerated() ? 1 : 0, dc->genSeqSeen);
+            }
+        }
         // Without the dma-buf (this program cannot open the helper's -- inside the Steam Runtime
         // container, for one), ask for it through the shared-memory file instead.
         const bool genShm = canPresentGen && !genHere && !fs.pipelined && !repaint && FrameGenWanted(dc) &&
