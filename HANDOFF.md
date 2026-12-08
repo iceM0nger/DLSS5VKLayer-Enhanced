@@ -87,6 +87,12 @@ The Linux build uses meson. Windows pieces are cross-built on Linux with `meson/
 targeting mingw); the helper is built this way already (`windows/meson.build`). A cloud session may lack these
 toolchains too, so check before promising a build.
 
+## Back on Linux (the user asked not to forget)
+
+Key combinations and the "Hooked via" Info row are in shared code on `windows-port`; the user confirmed the key
+combos on Windows. When the user is back on Linux, build `windows-port` there and check both on Linux (evdev and
+X11 key paths, the GTK key-capture button), then bring them to `enhanced`.
+
 ## Next steps (Windows port, from `WINDOWS_PORT.md`)
 
 Stage 1's code is done and **the first VM test passed** (vkcube, OSD on F9). **Stage 2 (GPU memory through Win32

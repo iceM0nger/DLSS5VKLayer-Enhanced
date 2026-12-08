@@ -10,10 +10,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
-- In-game keys can be combinations: Ctrl, Alt, Shift and Super with any key (Ctrl+Alt+N, Shift+F5). In the GTK
+- In-game keys can be combinations (confirmed working on Windows): Ctrl, Alt, Shift and Super with any key (Ctrl+Alt+N, Shift+F5). In the GTK
   window each key row is now a button: click it and press the keys; the clear button unbinds. Modifiers must match
   exactly (F9 does not fire on Ctrl+F9). Stored in the same setting, so old single keys and profiles still work.
   `DLSSNR_*_KEY` variables take the same names.
+- Info tab: a "Hooked via" row says how the tool is in the game (today the Vulkan layer; DX12/DX11 games only
+  through DXVK/vkd3d-proton). On Windows "Frame transport" says Win32 handles instead of dma-buf.
 - layer.log gets one line when the auto-injected layer loads asleep, so "not loaded" and "asleep" can be told apart.
 - Experimental: `DLSSNR_GPU` runs the model on a second NVIDIA card (frames cross through shared memory). Not yet
   tested with two cards.

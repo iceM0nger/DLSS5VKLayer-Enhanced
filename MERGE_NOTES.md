@@ -562,7 +562,7 @@ row and adds the mark as a suffix; both do nothing on Linux).
 | NVML | `nvml.dll` from System32, then NVSMI. |
 
 
-## Key combinations (2026-12-08, built, not run yet)
+## Key combinations (2026-12-08, confirmed working on Windows)
 
 A binding is one `uint32_t`, as before: the Linux `KEY_` code in the low 16 bits, `kModCtrl/Alt/Shift/Super` in bits
 16-19 (`hotkey.h`). Plain keys keep their old values, so `shm.bin`, config.ini and profiles are unchanged and no
@@ -579,3 +579,11 @@ the per-platform `BaseKeyCodeFromName`/`BaseKeyNameFromCode` tables. Matching is
 - Fixed in passing: `BaseKeyCodeFromName` checked "all digits" before the table, so "1".."9" became raw codes 1-9.
 - The Qt window still offers single keys; it shows a combination set elsewhere as no selection.
 
+
+## Info tab: "Hooked via" (2026-12-08)
+
+A new Info row says how the tool reached the game. Only one way exists today, the Vulkan layer, so the row needs no
+shared-memory field and the protocol stays v27: when a layer is alive, it is the Vulkan layer. A DX12/DX11 game is
+seen only through DXVK/vkd3d-proton (Proton on Linux). The planned DX12 hook (a `dxgi.dll` proxy, technique borrowed
+from ReShade) will need a field so the row can tell the two apart. The same row block now says "Win32 handles"
+instead of "dma-buf" for the fast frame path on native Windows.

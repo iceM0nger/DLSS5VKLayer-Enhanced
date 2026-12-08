@@ -238,7 +238,7 @@ struct PassRow {
 
 struct InfoLabels {
     GtkWidget *statusDot, *statusBig, *statusDetail;
-    GtkWidget *game, *process, *resolution, *format, *hdr, *layerMs, *transport, *composition,
+    GtkWidget *game, *process, *hook, *resolution, *format, *hdr, *layerMs, *transport, *composition,
         *layerSays;
     GtkWidget *nr, *compare, *frameGen, *model, *mode, *passes, *evalMs, *uploadMs, *answers, *vram, *whitePoint;
     GtkWidget *runner, *binaries, *shm, *log, *version;
@@ -2436,6 +2436,7 @@ void BuildInfo(GtkWidget* stack) {
         Section s = AddSection(page, "Game", "blue");
         I.game = InfoRow(s, "Game");
         I.process = InfoRow(s, "Process");
+        I.hook = InfoRow(s, "Hooked via");
         I.resolution = InfoRow(s, "Resolution");
         I.format = InfoRow(s, "Swapchain format");
         I.hdr = InfoRow(s, "HDR");
@@ -2525,6 +2526,10 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
         const std::string game = ShmLoadString(h->gameNameSeq, h->gameName, kNameBytes);
         SetText(I.game, game.empty() ? std::string("(unnamed)") : game);
         SetText(I.process, Fmt("pid %u", h->layerPid.load()));
+        // Only the Vulkan layer exists today. A DX12 game reaches it through DXVK/vkd3d-proton (Proton on
+        // Linux), so the layer still sees Vulkan. The planned DX12 hook (dxgi.dll) will need its own value here.
+        SetText(I.hook, kNativeWindows ? "Vulkan layer (implicit layer). DX12/DX11 games only through DXVK/vkd3d-proton"
+                                       : "Vulkan layer (implicit layer). DX12/DX11 games through Proton's DXVK/vkd3d-proton");
         const uint32_t w = h->layerWidth.load(), ht = h->layerHeight.load();
         SetText(I.resolution, w && ht ? Fmt("%u × %u", w, ht) : dash);
         const uint32_t fmt = h->layerFormat.load();
@@ -2536,13 +2541,14 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
         SetText(I.layerMs, layerMs > 0.0f ? Fmt("%.2f ms", double(layerMs))
                                           : std::string("not measured (launch with DLSSNR_TIME=1)"));
         const uint32_t proxySeq = h->layerProxySeq.load();
-        SetText(I.transport, proxySeq != 0 && proxySeq == h->proxyExportSeq.load() ? "dma-buf (GPU to GPU, no copy)"
+        SetText(I.transport, proxySeq != 0 && proxySeq == h->proxyExportSeq.load()
+                                 ? (kNativeWindows ? "Win32 handles (GPU to GPU, no copy)" : "dma-buf (GPU to GPU, no copy)")
                                                                                    : "shared memory copy");
         SetText(I.composition, h->layerCompositionUp.load() ? "up" : "not built");
         const std::string says = ShmLoadString(h->layerReasonSeq, h->layerReason, kReasonBytes);
         SetText(I.layerSays, says.empty() ? dash : says);
     } else {
-        for (GtkWidget* l : {I.game, I.process, I.resolution, I.format, I.hdr, I.layerMs, I.transport,
+        for (GtkWidget* l : {I.game, I.process, I.hook, I.resolution, I.format, I.hdr, I.layerMs, I.transport,
                              I.composition, I.layerSays})
             SetText(l, dash);
     }
