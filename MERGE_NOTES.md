@@ -712,3 +712,9 @@ decides. This turns on a path that has never run (composition.cpp dmaAnswer bran
 branch with its FOREIGN acquire/release). The helper only puts generated frames on the GPU path inside the
 fdAnswer branch, so FG depended on this too. FG also hung right after its first generated frame through
 shared memory in this run (log ends there); not explained yet.
+
+With the answer fix everything crosses GPU to GPU (proxy, answer, generated frame imported) and nothing
+hangs, but FG gave no extra frames: the game started with FG off, so no spare image, so the
+`canPresentGen` gate (added earlier today) kept layerGenSeq/layerGenShm at 0 and nothing was shown --
+silently, since PresentGenerated's message is no longer reached. On Windows every swapchain now asks for
+the spare image (DLSSNR_SPARE_IMAGE=0 to go back), and the gate logs once when it blocks.

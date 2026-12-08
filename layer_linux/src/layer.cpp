@@ -1965,8 +1965,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     // that refuses the larger count gets the application's request unchanged.
     bool extraImage = false;
     if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat)) {
+#ifdef _WIN32
+        // Windows: always, so frame generation can be switched on later without restarting the game
+        // (a generated frame needs the spare image there; see PresentGenerated). One more swapchain
+        // image is all it costs. DLSSNR_SPARE_IMAGE=0 asks only when frame generation is on.
+        static const bool always = [] {
+            const char* v = getenv("DLSSNR_SPARE_IMAGE");
+            return !(v && v[0] == '0');
+        }();
+        if (always) {
+            extraImage = true;
+        } else {
+            std::lock_guard<std::mutex> lk(dc->lock);
+            extraImage = FrameGenWantedAtCreate(dc);
+        }
+#else
         std::lock_guard<std::mutex> lk(dc->lock);
         extraImage = FrameGenWantedAtCreate(dc);
+#endif
     }
     if (extraImage) m.minImageCount += 1;
 
@@ -2825,6 +2841,12 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         // Windows: a generated frame is only shown with the spare image (see PresentGenerated); without
         // it, asking for one only costs the helper a 20 MB read-back per frame for nothing.
         const bool canPresentGen = sc.extraImage;
+        if (!canPresentGen && FrameGenWanted(dc)) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                Log("[mfg] frame generation is on, but this swapchain has no spare image to show generated frames "
+                    "(made while DLSSNR_SPARE_IMAGE=0 or the surface refused one); restart the game");
+        }
 #else
         const bool canPresentGen = true;
 #endif
