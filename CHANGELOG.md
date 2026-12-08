@@ -21,6 +21,10 @@ Branch `windows-port` only.
   off). In-game keys through `GetAsyncKeyState`, only while the game has focus; OSD stats from Windows (no CPU power
   or temperature there). The helper runs natively: its shared file, log and NVIDIA DLLs default to
   `%LOCALAPPDATA%\dlssnr`.
+- Native Windows: the OSD key defaults to **F9**. F10 is Windows' menu key; a window that hands it to Windows stops
+  drawing until the next key (vkcube froze on every other press). Linux, Proton included, keeps F10.
+- The helper on native Windows no longer crashes at start (its exception guard read thread-local storage that was
+  not set up for the thread it ran on).
 
 ## [0.5.4] — 2026-12-07 — Auto-inject
 

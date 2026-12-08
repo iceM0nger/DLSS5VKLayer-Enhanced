@@ -82,3 +82,8 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
   path (seq 2347), the badge showed NEURAL RENDERING ACTIVE. Not yet tried: F10 OSD, a real game, frame
   generation, the inject key. Installing the Vulkan SDK through winget failed (exit code 1); the installer from
   vulkan.lunarg.com worked.
+- 2026-12-08, later still: F10 toggled the OSD in vkcube but froze it on every other press. Not the layer (OSD built
+  in 1.2 ms, NVML init 10 ms, no slow present; vkcube simply stopped presenting): F10 is Windows' menu key and
+  vkcube's window entered menu mode. With `DLSSNR_OSD_KEY=F9` nothing froze. `ShmInitDefaults` now picks F9 on native
+  Windows (`ShmNativeWindows()`: `_WIN32` and no Wine `wine_get_version`), F10 elsewhere. An existing `shm.bin`
+  keeps its key until it is deleted with the helper stopped.

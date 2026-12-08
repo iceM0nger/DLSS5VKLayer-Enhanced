@@ -29,6 +29,14 @@
 #include <string>
 #ifndef _WIN32
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 // 'GNR2'. Bumped from the v1 magic on purpose: a stale v1 mapping left in XDG_RUNTIME_DIR must be
@@ -813,6 +821,20 @@ inline void ShmResetSettings(ShmHeader* h) {
     h->tuningSeq.store(v.tuningSeq + 1);
 }
 
+// True on native Windows; false on Linux and under Wine/Proton, where the helper is a Windows program
+// too but the keyboard and the defaults are Linux ones. Wine's ntdll exports wine_get_version.
+inline bool ShmNativeWindows() {
+#ifdef _WIN32
+    static const bool native = [] {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return !(ntdll && GetProcAddress(ntdll, "wine_get_version"));
+    }();
+    return native;
+#else
+    return false;
+#endif
+}
+
 inline void ShmInitDefaults(ShmHeader* h) {
     // The header is marked invalid first and valid last. Between the two, every setting passes
     // through zero on its way to its default, and a reader that copied the settings in that window
@@ -826,7 +848,9 @@ inline void ShmInitDefaults(ShmHeader* h) {
     h->format.store(1);
     h->passes.store(1);
     h->enabled.store(1);
-    h->osdKey.store(68);  // KEY_F10
+    // KEY_F10; KEY_F9 on native Windows, where F10 is the menu key: a window that hands it to Windows
+    // enters menu mode and stops drawing until the next key (vkcube froze on every other press).
+    h->osdKey.store(ShmNativeWindows() ? 67 : 68);
     h->autoMask.store(1);
     h->intensityBits.store(FloatToBits(1.0f));
     h->localToneBits.store(FloatToBits(1.0f));
