@@ -49,6 +49,9 @@ struct Readings {
     char gpuName[64] = {0};
     char cpuName[64] = {0};
     std::atomic<bool> namesReady{false};
+    // How long opening the sources took, for the log (written before namesReady): loading NVIDIA's
+    // management library, and its init.
+    float nvmlLoadMs = -1, nvmlInitMs = -1;
 };
 
 inline Readings& Now() {
@@ -102,11 +105,18 @@ inline State& S() {
 }
 
 // NVML's entry points, looked up in whichever library the platform has.
+inline float MsSince(std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
 template <typename Lookup>
 inline void OpenNvml(State& s, Lookup sym) {
     auto init = reinterpret_cast<int (*)()>(sym("nvmlInit_v2"));
     auto handle = reinterpret_cast<int (*)(unsigned int, void**)>(sym("nvmlDeviceGetHandleByIndex_v2"));
-    if (init && handle && init() == 0 && handle(0, &s.dev) == 0) {
+    const auto t = std::chrono::steady_clock::now();
+    const bool ok = init && init() == 0;
+    Now().nvmlInitMs = MsSince(t);
+    if (ok && handle && handle(0, &s.dev) == 0) {
         s.util = reinterpret_cast<decltype(s.util)>(sym("nvmlDeviceGetUtilizationRates"));
         s.power = reinterpret_cast<decltype(s.power)>(sym("nvmlDeviceGetPowerUsage"));
         s.limit = reinterpret_cast<decltype(s.limit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
@@ -144,9 +154,11 @@ inline unsigned long long FileTime100ns(const FILETIME& t) {
 
 inline void OpenSources(State& s) {
     // The driver installs nvml.dll in System32; older drivers kept it under NVSMI only.
+    const auto t = std::chrono::steady_clock::now();
     HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) lib = LoadLibraryExW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll", nullptr,
                                    LOAD_WITH_ALTERED_SEARCH_PATH);
+    Now().nvmlLoadMs = MsSince(t);
     if (lib) OpenNvml(s, [lib](const char* n) { return reinterpret_cast<void*>(GetProcAddress(lib, n)); });
     // "AMD Ryzen 9 9950X3D 16-Core Processor", as Windows records the first processor.
     DWORD size = sizeof(Now().cpuName) - 1;
@@ -202,8 +214,10 @@ inline void Sample(State& s) {
 #else
 
 inline void OpenSources(State& s) {
-    if (void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL))
-        OpenNvml(s, [lib](const char* n) { return dlsym(lib, n); });
+    const auto t = std::chrono::steady_clock::now();
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    Now().nvmlLoadMs = MsSince(t);
+    if (lib) OpenNvml(s, [lib](const char* n) { return dlsym(lib, n); });
     // "AMD Ryzen 9 9950X3D 16-Core Processor": the first CPU's model name.
     if (FILE* f = std::fopen("/proc/cpuinfo", "r")) {
         char line[256];

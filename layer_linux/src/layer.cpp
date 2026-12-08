@@ -2330,8 +2330,10 @@ static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, V
     }
     if (!sc.osd) {
         if (!dc->instance) { sc.osdOff = true; return; }
+        const double t0 = NowMs();
         sc.osd = std::make_unique<dlssnr::OsdVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
                                                  sc.format, sc.width, sc.height);
+        Log("[osd] built in %.1f ms", NowMs() - t0);
         if (!sc.osd->Usable()) {
             Log("[osd] unavailable: %s", sc.osd->Reason());
             sc.osd.reset();
@@ -2340,6 +2342,14 @@ static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, V
         }
     }
     dlssnr::sysstats::Start();
+    {
+        // Once: how long the stats thread took to open NVML (it runs beside the game; a long time here
+        // with the game frozen means the driver made the present wait for it).
+        static std::atomic<bool> said{false};
+        const auto& r = dlssnr::sysstats::Now();
+        if (r.namesReady.load(std::memory_order_acquire) && !said.exchange(true))
+            Log("[osd] stats sources open: nvml load %.1f ms, init %.1f ms", double(r.nvmlLoadMs), double(r.nvmlInitMs));
+    }
     const double now = NowMs();
     if (now >= sc.osdNextMs) {
         sc.osdNextMs = now + 250.0;
@@ -3102,7 +3112,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         }
     }
     if (!dc || !dc->vkQueuePresentKHR) return VK_ERROR_INITIALIZATION_FAILED;
-    dc->lastPresentMs.store(NowMs(), std::memory_order_relaxed);
+    const double enterMs = NowMs();
+    const double prevMs = dc->lastPresentMs.exchange(enterMs, std::memory_order_relaxed);
+    // A frozen picture, found: a present more than a second after the one before, and a present that
+    // itself took more than half a second (this hook and the driver's present together).
+    if (prevMs > 0.0 && enterMs - prevMs > 1000.0 && Awake())
+        Log("[present] %.0f ms since the previous present", enterMs - prevMs);
+    struct SlowPresent {
+        double start;
+        ~SlowPresent() {
+            const double took = NowMs() - start;
+            if (took > 500.0 && Awake()) Log("[present] this present took %.0f ms", took);
+        }
+    } slowPresent{enterMs};
 
     // Whether this call's wait semaphores have already been consumed by a submit of ours. They are
     // handed to the first swapchain we actually process; every path after that presents with none,
