@@ -718,3 +718,14 @@ hangs, but FG gave no extra frames: the game started with FG off, so no spare im
 `canPresentGen` gate (added earlier today) kept layerGenSeq/layerGenShm at 0 and nothing was shown --
 silently, since PresentGenerated's message is no longer reached. On Windows every swapchain now asks for
 the spare image (DLSSNR_SPARE_IMAGE=0 to go back), and the gate logs once when it blocks.
+
+## FG hang: the acquire hook held dc->lock (2026-12-08)
+
+With the GPU path working, FG still hung right after "first generated frame on screen", NR on or off, with
+nothing logged after it. Hook_AcquireNextImageKHR took dc->lock (since 4dc63ab, for the idle repaint) and
+then called the driver with the application's timeout. Doom acquires on another thread; once the generated
+frame takes the spare image, its acquire blocks inside the driver while holding dc->lock, and the present
+that would free an image blocks on dc->lock. Acquires now use DeviceChain::acquireLock. The application's
+acquire takes it normally; PresentGenerated and the idle repaint only try_lock it and skip on contention,
+so the layer never waits for an image while the application does. The repaint drops it right after its
+acquire, so it is never held with an image wait inside dc->lock.

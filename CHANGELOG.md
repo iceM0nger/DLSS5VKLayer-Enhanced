@@ -87,6 +87,9 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
 ### Fixed
+- Turning frame generation on hung the game (Doom Eternal, Windows) right after the first generated frame.
+  The game's wait for a free image held the layer's lock, and the present that frees an image needed that
+  lock. Image acquires now use their own lock, and the layer skips a generated frame instead of waiting.
 
 - GPU crash markers (VK_NV_device_diagnostic_checkpoints): after a DEVICE_LOST the log lists the last layer step the GPU reached. Opt-in with `DLSSNR_CHECKPOINTS=1` (on by default they seemed to stop Doom Eternal importing the helper's images).
 - Windows: frame generation no longer asks the helper for generated frames when the swapchain has no spare image to show them (it cost a 20 MB read-back per frame for nothing).

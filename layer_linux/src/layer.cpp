@@ -818,6 +818,12 @@ struct DeviceChain {
 #undef X
     std::atomic<bool> inert{false};
     std::mutex lock;
+    // Held around every vkAcquireNextImageKHR on this device, the application's and the layer's own.
+    // Separate from `lock` because the application's acquire may block until a present frees an
+    // image, and that present takes `lock`: holding `lock` across it hung Doom Eternal the moment
+    // frame generation took the spare image. The layer's own acquires only try it, and skip when the
+    // application is already waiting for an image.
+    std::mutex acquireLock;
 
     // Composing a still frame again when the settings move under it. See the thread in
     // Hook_CreateDevice.
@@ -1735,6 +1741,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                         continue;
                 }
                 uint32_t index = 0;
+                // Only if the application is not in an acquire of its own: waiting for it here, with
+                // dc->lock held, would stop the present that frees its image.
+                std::unique_lock<std::mutex> acqLk(dc->acquireLock, std::try_to_lock);
+                if (!acqLk.owns_lock()) continue;
                 // Long enough for a window nobody is looking at, short enough not to be felt.
                 //
                 // An image is released when the presentation engine finishes displaying one, and a
@@ -1748,6 +1758,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                                                                150ull * 1000ull * 1000ull,
                                                                VK_NULL_HANDLE, sc->repaintFence,
                                                                &index);
+                acqLk.unlock();
                 if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
                     static std::atomic<uint32_t> n{0};
                     const uint32_t k = n.fetch_add(1);
@@ -3262,7 +3273,13 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
 #endif
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
     uint32_t index = 0;
-    const VkResult acq = dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index);
+    // The application's own acquire may be waiting right now (on another thread) for the image this
+    // would take. Leave it to the application: the generated frame is skipped.
+    std::unique_lock<std::mutex> acqLk(dc->acquireLock, std::try_to_lock);
+    const VkResult acq = acqLk.owns_lock()
+        ? dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index)
+        : VK_NOT_READY;
+    if (acqLk.owns_lock()) acqLk.unlock();
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         ++sc.genMissed;
         if (dc->shm.hdr) dc->shm.hdr->layerGenSkipped.store(uint32_t(sc.genMissed));
@@ -3556,7 +3573,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
         if (it != g_devices.end()) dc = it->second;
     }
     if (!dc || !dc->vkAcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
-    std::lock_guard<std::mutex> lk(dc->lock);
+    // Not dc->lock: this may block until a present frees an image, and the present takes that lock.
+    std::lock_guard<std::mutex> lk(dc->acquireLock);
     return dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
 }
 
