@@ -20,7 +20,19 @@ ENV_MOD stays Linux only.
 ## Building
 
 Everything Windows is cross-built on Linux with the existing `meson/cross-clang-mingw64.ini`, the way the
-helper is already built. The output is copied to Windows and installed with `windows/install.ps1`.
+helper is already built. `build/windows/windows/` then holds the whole Windows install: `VkLayer_NV_dlssnr.dll`,
+`dlssnr_helper.exe`, the two manifests, `install.ps1` and `uninstall.ps1`. Copy that folder to Windows and run
+
+    powershell -ExecutionPolicy Bypass -File install.ps1
+
+(`-AutoInject` also registers the always-loaded, asleep manifest). It installs to `%LOCALAPPDATA%\dlssnr\layer`
+and registers under `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers`; no Administrator. The NVIDIA DLLs go in
+`%LOCALAPPDATA%\dlssnr\binaries`. `-Dwindows_layer=false` builds the helper only, as before.
+
+Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + clang 18): the layer needs
+`-femulated-tls` (MinGW's libstdc++ keeps `std::call_once` state in emulated TLS) and
+`-Wl,--allow-multiple-definition` (GCC 13's `_M_replace_cold` is emitted twice); both are in
+`windows/meson.build`. Ubuntu's default "win32" thread model lacks `std::call_once`; the posix one is needed.
 
 ## Stages
 
@@ -31,6 +43,9 @@ helper is already built. The output is copied to Windows and installed with `win
 2. **Fast path.** GPU memory shared through Win32 handles instead of dma-buf. Test on a real RTX PC.
 3. **Helper and window.** The helper's Wine-only parts (runner, `Z:\` paths, `/proc` through Wine) are
    skipped on Windows; the Qt window builds for Windows and can start and stop the helper.
+   **The user's rule: no new interface for Windows.** The existing window is reused as it is; every
+   Linux-only function (ENV_MOD, Proton runner, evdev, dma-buf, the autostart entry, and the like) stays
+   in place but is greyed out and marked **LINUX ONLY**.
 4. **Package.** A zip with the DLLs, the helper, the window, the manifest and `install.ps1` /
    `uninstall.ps1`; a short Windows section in the README.
 
@@ -51,3 +66,13 @@ helper is already built. The output is copied to Windows and installed with `win
   `layer.cpp`, `log.h` and `capture.cpp` use it; dma-buf is off on Windows. Linux behaviour is unchanged
   (syntax-checked here; Windows not compiled yet). Still Linux-only: `composition.cpp` (dma-buf fds),
   `hotkey.cpp`, `osd/sysstats.h`, the DLL build and the install script.
+- 2026-12-08: stage 1's code is complete and **cross-builds** (cloud session: `VkLayer_NV_dlssnr.dll` exports only
+  the five loader entry points and imports only system DLLs; the Linux layer still builds). Added: `hotkey_win.cpp`
+  (`GetAsyncKeyState`, Linux key codes kept so profiles work on both, keys count only while the game has focus);
+  Windows `osd/sysstats.h` (NVML from `nvml.dll`, `GetSystemTimes`, `GlobalMemoryStatusEx`,
+  `K32GetProcessMemoryInfo`, `GetProcessTimes`, CPU name from the registry; no CPU power/temperature on Windows);
+  `composition.cpp` dma-buf duplicate guarded; `windows/meson.build` builds the DLL (`.def` exports); manifests,
+  `install.ps1`, `uninstall.ps1`. Helper: `DLSSNR_SHM` only translated to `Z:\` when it is a POSIX path, default
+  log `%LOCALAPPDATA%\dlssnr\helper.log` on native Windows, NVIDIA DLLs also looked up in
+  `%LOCALAPPDATA%\dlssnr\binaries`, frame generation's `_nvngx.dll` from the registry (`NGXCore\FullPath`).
+  **Not run on Windows yet.** Next: the first test in `win_11-gpu` (vkcube with `VKLayer_DLSS5=1`).

@@ -10,17 +10,33 @@
 // present must never wait for. The present only reads the atomics. Started when the OSD is first shown,
 // stopped when the device goes away. A program inside the Steam Runtime container sees the same /proc
 // and /sys, and the container imports the driver's NVML.
+//
+// On native Windows: NVML from nvml.dll, the machine's CPU time from GetSystemTimes, memory from
+// GlobalMemoryStatusEx, the game's from GetProcessMemoryInfo and GetProcessTimes, and the CPU's name from
+// the registry. Windows has no plain API for the CPU's package power or temperature (both need a kernel
+// driver), so those two stay unset there and the OSD leaves them out.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <dlfcn.h>
 #include <unistd.h>
+#endif
 
 namespace dlssnr {
 namespace sysstats {
@@ -75,6 +91,9 @@ struct State {
     unsigned long long energyRange = 0, lastEnergy = 0, lastIdle = 0, lastTotal = 0;
     std::chrono::steady_clock::time_point last{};
     bool primed = false;
+#ifdef _WIN32
+    unsigned long long lastGameTime100ns = 0;
+#endif
 };
 
 inline State& S() {
@@ -82,23 +101,109 @@ inline State& S() {
     return s;
 }
 
-inline void OpenSources(State& s) {
-    if (void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)) {
-        auto init = reinterpret_cast<int (*)()>(dlsym(lib, "nvmlInit_v2"));
-        auto handle = reinterpret_cast<int (*)(unsigned int, void**)>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
-        if (init && handle && init() == 0 && handle(0, &s.dev) == 0) {
-            s.util = reinterpret_cast<decltype(s.util)>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
-            s.power = reinterpret_cast<decltype(s.power)>(dlsym(lib, "nvmlDeviceGetPowerUsage"));
-            s.limit = reinterpret_cast<decltype(s.limit)>(dlsym(lib, "nvmlDeviceGetEnforcedPowerLimit"));
-            s.temp = reinterpret_cast<decltype(s.temp)>(dlsym(lib, "nvmlDeviceGetTemperature"));
-            s.clock = reinterpret_cast<decltype(s.clock)>(dlsym(lib, "nvmlDeviceGetClockInfo"));
-            s.mem = reinterpret_cast<decltype(s.mem)>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
-            auto name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(dlsym(lib, "nvmlDeviceGetName"));
-            if (name) name(s.dev, Now().gpuName, sizeof(Now().gpuName) - 1);
-        } else {
-            s.dev = nullptr;
-        }
+// NVML's entry points, looked up in whichever library the platform has.
+template <typename Lookup>
+inline void OpenNvml(State& s, Lookup sym) {
+    auto init = reinterpret_cast<int (*)()>(sym("nvmlInit_v2"));
+    auto handle = reinterpret_cast<int (*)(unsigned int, void**)>(sym("nvmlDeviceGetHandleByIndex_v2"));
+    if (init && handle && init() == 0 && handle(0, &s.dev) == 0) {
+        s.util = reinterpret_cast<decltype(s.util)>(sym("nvmlDeviceGetUtilizationRates"));
+        s.power = reinterpret_cast<decltype(s.power)>(sym("nvmlDeviceGetPowerUsage"));
+        s.limit = reinterpret_cast<decltype(s.limit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
+        s.temp = reinterpret_cast<decltype(s.temp)>(sym("nvmlDeviceGetTemperature"));
+        s.clock = reinterpret_cast<decltype(s.clock)>(sym("nvmlDeviceGetClockInfo"));
+        s.mem = reinterpret_cast<decltype(s.mem)>(sym("nvmlDeviceGetMemoryInfo"));
+        auto name = reinterpret_cast<int (*)(void*, char*, unsigned int)>(sym("nvmlDeviceGetName"));
+        if (name) name(s.dev, Now().gpuName, sizeof(Now().gpuName) - 1);
+    } else {
+        s.dev = nullptr;
     }
+}
+
+inline void SampleNvml(State& s, Readings& r) {
+    if (!s.dev) return;
+    NvmlUtil u{};
+    unsigned int v = 0;
+    if (s.util && s.util(s.dev, &u) == 0) r.gpuPct = float(u.gpu);
+    if (s.power && s.power(s.dev, &v) == 0) r.gpuW = v / 1000.0f;
+    if (s.limit && s.limit(s.dev, &v) == 0) r.gpuLimitW = v / 1000.0f;
+    if (s.temp && s.temp(s.dev, 0, &v) == 0) r.gpuTempC = float(v);
+    if (s.clock && s.clock(s.dev, 0, &v) == 0) r.gpuMHz = float(v);
+    NvmlMem m{};
+    if (s.mem && s.mem(s.dev, &m) == 0) {
+        r.vramUsedGB = float(double(m.used) / 1073741824.0);
+        r.vramTotalGB = float(double(m.total) / 1073741824.0);
+    }
+}
+
+#ifdef _WIN32
+
+inline unsigned long long FileTime100ns(const FILETIME& t) {
+    return (static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+}
+
+inline void OpenSources(State& s) {
+    // The driver installs nvml.dll in System32; older drivers kept it under NVSMI only.
+    HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) lib = LoadLibraryExW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll", nullptr,
+                                   LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (lib) OpenNvml(s, [lib](const char* n) { return reinterpret_cast<void*>(GetProcAddress(lib, n)); });
+    // "AMD Ryzen 9 9950X3D 16-Core Processor", as Windows records the first processor.
+    DWORD size = sizeof(Now().cpuName) - 1;
+    if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                     "ProcessorNameString", RRF_RT_REG_SZ, nullptr, Now().cpuName, &size) != ERROR_SUCCESS)
+        Now().cpuName[0] = 0;
+    // Windows pads the name with trailing spaces on some CPUs.
+    for (size_t n = std::strlen(Now().cpuName); n && Now().cpuName[n - 1] == ' '; --n) Now().cpuName[n - 1] = 0;
+    s.cpus = std::max(1L, static_cast<long>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+    Now().namesReady.store(true, std::memory_order_release);
+}
+
+inline void Sample(State& s) {
+    Readings& r = Now();
+    SampleNvml(s, r);
+    // The whole machine: kernel time includes idle time, as /proc/stat's total does.
+    FILETIME idleT{}, kernelT{}, userT{};
+    unsigned long long idle = 0, total = 0;
+    if (GetSystemTimes(&idleT, &kernelT, &userT)) {
+        idle = FileTime100ns(idleT);
+        total = FileTime100ns(kernelT) + FileTime100ns(userT);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (s.primed && total > s.lastTotal && idle >= s.lastIdle)
+        r.cpuPct = float(100.0 * (1.0 - double(idle - s.lastIdle) / double(total - s.lastTotal)));
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys) {
+        r.ramTotalGB = float(double(ms.ullTotalPhys) / 1073741824.0);
+        r.ramUsedGB = float(double(ms.ullTotalPhys - std::min(ms.ullAvailPhys, ms.ullTotalPhys)) / 1073741824.0);
+    }
+    // The game: its working set, and its CPU time as a share of the whole machine (all cores = 100 %).
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        r.gameRamGB = float(double(pmc.WorkingSetSize) / 1073741824.0);
+    FILETIME createT{}, exitT{}, pKernelT{}, pUserT{};
+    unsigned long long gameTime = 0;
+    if (GetProcessTimes(GetCurrentProcess(), &createT, &exitT, &pKernelT, &pUserT))
+        gameTime = FileTime100ns(pKernelT) + FileTime100ns(pUserT);
+    if (s.primed && gameTime >= s.lastGameTime100ns) {
+        const double dt = std::chrono::duration<double>(now - s.last).count();
+        if (dt > 0.0)
+            r.gameCpuPct = float(100.0 * double(gameTime - s.lastGameTime100ns) / 1e7 / dt / double(s.cpus));
+    }
+    s.lastGameTime100ns = gameTime;
+    s.lastIdle = idle;
+    s.lastTotal = total;
+    s.last = now;
+    s.primed = true;
+}
+
+#else
+
+inline void OpenSources(State& s) {
+    if (void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL))
+        OpenNvml(s, [lib](const char* n) { return dlsym(lib, n); });
     // "AMD Ryzen 9 9950X3D 16-Core Processor": the first CPU's model name.
     if (FILE* f = std::fopen("/proc/cpuinfo", "r")) {
         char line[256];
@@ -138,20 +243,7 @@ inline void OpenSources(State& s) {
 
 inline void Sample(State& s) {
     Readings& r = Now();
-    if (s.dev) {
-        NvmlUtil u{};
-        unsigned int v = 0;
-        if (s.util && s.util(s.dev, &u) == 0) r.gpuPct = float(u.gpu);
-        if (s.power && s.power(s.dev, &v) == 0) r.gpuW = v / 1000.0f;
-        if (s.limit && s.limit(s.dev, &v) == 0) r.gpuLimitW = v / 1000.0f;
-        if (s.temp && s.temp(s.dev, 0, &v) == 0) r.gpuTempC = float(v);
-        if (s.clock && s.clock(s.dev, 0, &v) == 0) r.gpuMHz = float(v);
-        NvmlMem m{};
-        if (s.mem && s.mem(s.dev, &m) == 0) {
-            r.vramUsedGB = float(double(m.used) / 1073741824.0);
-            r.vramTotalGB = float(double(m.total) / 1073741824.0);
-        }
-    }
+    SampleNvml(s, r);
     unsigned long long v[8] = {};
     if (FILE* f = std::fopen("/proc/stat", "r")) {
         if (std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5],
@@ -229,6 +321,8 @@ inline void Sample(State& s) {
         if (!t.empty()) r.cpuTempC = float(std::strtod(t.c_str(), nullptr) / 1000.0);
     }
 }
+
+#endif  // _WIN32
 
 }  // namespace detail
 

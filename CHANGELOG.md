@@ -16,6 +16,11 @@ Branch `windows-port` only.
 ### Changed
 - Windows port, stage 1 (not usable yet): the layer's files, shared memory, log and process lookups go through
   `common/platform.h`, which has Linux and Windows versions. Linux behaviour is unchanged.
+- Windows port, stage 1 complete, not yet tested on Windows: the Windows cross build also makes the layer
+  (`VkLayer_NV_dlssnr.dll`), its manifests and `install.ps1` / `uninstall.ps1` (`-Dwindows_layer=false` turns this
+  off). In-game keys through `GetAsyncKeyState`, only while the game has focus; OSD stats from Windows (no CPU power
+  or temperature there). The helper runs natively: its shared file, log and NVIDIA DLLs default to
+  `%LOCALAPPDATA%\dlssnr`.
 
 ## [0.5.4] — 2026-12-07 — Auto-inject
 

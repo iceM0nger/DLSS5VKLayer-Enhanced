@@ -1,0 +1,12 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_NV_dlssnr_auto",
+    "type": "GLOBAL",
+    "library_path": ".\\VkLayer_NV_dlssnr.dll",
+    "api_version": "1.3.277",
+    "implementation_version": "1",
+    "description": "DLSS 5 Neural Rendering injection layer (Windows, auto-inject: asleep until woken)",
+    "disable_environment": { "VKLayer_DLSS5": "1" }
+  }
+}

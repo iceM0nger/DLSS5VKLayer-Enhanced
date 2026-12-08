@@ -8,7 +8,22 @@
 #include <cstddef>
 #include <vector>
 #include <unistd.h>
+#ifndef _WIN32
 #include <fcntl.h>
+#endif
+
+namespace {
+// A close-on-exec duplicate of a dma-buf descriptor. Windows has no dma-buf (stage 2 shares Win32
+// handles instead) and the layer never holds such a descriptor there: AdoptPeerFd returns -1.
+int DupFdCloexec(int fd) {
+#ifdef _WIN32
+    (void)fd;
+    return -1;
+#else
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#endif
+}
+}  // namespace
 
 namespace dlssnr {
 
@@ -942,7 +957,7 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
 bool Composition::ImportFdMemory(int fd, VkImage image, const VkMemoryRequirements& req, VkDeviceMemory* out) {
     for (uint32_t type = 0; type < 32; ++type) {
         if (!(req.memoryTypeBits & (1u << type))) continue;
-        const int dup = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        const int dup = DupFdCloexec(fd);
         if (dup < 0) return false;
         VkImportMemoryFdInfoKHR imp{};
         imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;

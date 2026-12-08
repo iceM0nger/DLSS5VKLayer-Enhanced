@@ -185,6 +185,12 @@ static std::wstring ResolveBinDir() {
     std::wstring dir = ModuleDir();
     if (FileExists(dir + L"\\nvngx_dlssnr.dll")) return dir;
     if (FileExists(dir + L"\\binaries\\nvngx_dlssnr.dll")) return dir + L"\\binaries";
+    // Native Windows: the binaries folder beside the shared file and the logs.
+    wchar_t local[MAX_PATH];
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) > 0) {
+        const std::wstring bin = std::wstring(local) + L"\\dlssnr\\binaries";
+        if (FileExists(bin + L"\\nvngx_dlssnr.dll")) return bin;
+    }
     return L"";
 }
 
@@ -262,7 +268,18 @@ bool NgxLoadAndInit(NgxSnippet& s, VkInstance instance, VkPhysicalDevice pd, VkD
         wchar_t sys[MAX_PATH] = {};
         GetSystemDirectoryW(sys, MAX_PATH);
         const std::wstring real = std::wstring(sys) + L"\\_nvngx.dll";
-        if (FileExists(real)) corePath = real;
+        if (FileExists(real)) {
+            corePath = real;
+        } else {
+            // Native Windows: the driver keeps _nvngx.dll in its DriverStore folder and records the
+            // folder in the registry.
+            wchar_t dir[MAX_PATH] = {};
+            DWORD size = sizeof(dir);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath",
+                             RRF_RT_REG_SZ, nullptr, dir, &size) == ERROR_SUCCESS &&
+                FileExists(std::wstring(dir) + L"\\_nvngx.dll"))
+                corePath = std::wstring(dir) + L"\\_nvngx.dll";
+        }
         Log("[mfg] core module: %ls", corePath.c_str());
     }
     if (FileExists(corePath)) {

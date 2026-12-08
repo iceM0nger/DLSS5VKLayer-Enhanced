@@ -104,12 +104,20 @@ struct ShmMap {
 };
 
 static bool ShmOpen(ShmMap& s) {
-    // DLSSNR_SHM holds the POSIX path (used by the Linux layer); translate to
-    // the Wine-visible drive path (Z:\...) for CreateFileW.
-    const char* posix = getenv("DLSSNR_SHM");
-    std::string p = (posix && *posix) ? posix : ShmDefaultPath();
-    std::wstring winPath = L"Z:";
-    for (char c : p) winPath += (c == '/') ? L'\\' : (wchar_t)c;
+    // Under Wine, DLSSNR_SHM holds the POSIX path the Linux layer uses; it is reached through the
+    // Wine-visible drive (Z:\...). On native Windows the path is already a Windows one
+    // (%LOCALAPPDATA%\dlssnr\shm.bin by default) and is used as it is.
+    const char* env = getenv("DLSSNR_SHM");
+    std::string p = (env && *env) ? env : ShmDefaultPath();
+    std::wstring winPath;
+    if (!p.empty() && p[0] == '/') {
+        winPath = L"Z:";
+        for (char c : p) winPath += (c == '/') ? L'\\' : (wchar_t)c;
+    } else {
+        // getenv hands back the ANSI code page's bytes.
+        winPath.resize(p.size());
+        winPath.resize(size_t(MultiByteToWideChar(CP_ACP, 0, p.data(), int(p.size()), &winPath[0], int(p.size()))));
+    }
     std::wstring dir = winPath;
     size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) {
@@ -2712,6 +2720,13 @@ static bool MfgEnabled() {
 static std::string MfgDumpPath(const char* name) {
     const char* log = getenv("DLSSNR_LOG");
     std::string dir = (log && *log) ? std::string(log) : std::string();
+    // Native Windows: the log's own folder, or %LOCALAPPDATA%\dlssnr where the log goes by default.
+    if (!dlssnr::IsWine()) {
+        const size_t bs = dir.find_last_of("\\/");
+        if (bs != std::string::npos) return dir.substr(0, bs) + "\\" + name;
+        const char* local = getenv("LOCALAPPDATA");
+        return std::string(local ? local : ".") + "\\dlssnr\\" + name;
+    }
     const size_t slash = dir.find_last_of('/');
     dir = slash == std::string::npos ? std::string("/tmp") : dir.substr(0, slash);
     std::string out = "Z:";

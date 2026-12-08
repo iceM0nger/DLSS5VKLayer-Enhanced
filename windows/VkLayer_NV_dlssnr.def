@@ -1,0 +1,8 @@
+; Only the loader's entry points leave the DLL (the Windows counterpart of layer_linux/dlssnr.map).
+LIBRARY VkLayer_NV_dlssnr
+EXPORTS
+    vkNegotiateLoaderLayerInterfaceVersion
+    vkGetInstanceProcAddr
+    vkGetDeviceProcAddr
+    vkEnumerateInstanceLayerProperties
+    vkEnumerateInstanceExtensionProperties

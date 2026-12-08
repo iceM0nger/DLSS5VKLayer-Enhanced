@@ -50,8 +50,8 @@ Linux only. Do not port it.**
 - **`DLSSNR_GPU`** (helper, on this branch only) runs the model on a second NVIDIA card.
   - It is written but **never tested with two cards**.
   - It turns dma-buf off unless `DLSSNR_DMABUF=1` is set.
-- **Windows port:** stage 1 has started (commit `159ce86`): `common/platform.h` exists and `layer.cpp`, `log.h`,
-  `capture.cpp` use it. Linux syntax-checks clean; **nothing has been compiled for Windows yet.**
+- **Windows port:** stage 1's code is complete and **cross-builds** (layer DLL, helper, manifests, install scripts;
+  see the 2026-12-08 entry in `WINDOWS_PORT.md`). **Nothing has run on Windows yet.**
 - Frame generation 3x/4x needs a faster monitor than the user's 165 Hz one to be useful (an AW3426DW may come).
 
 ## Test environment
@@ -72,34 +72,31 @@ Linux only. Do not port it.**
 
 ## Building
 
-**Claude cannot compile on the user's PC:** the sandbox has no meson or compilers. The user builds in **Konsole**, not
+**Claude cannot compile on the user's PC:** the sandbox has no meson or compilers. **A cloud session can:** install
+`mingw-w64` and `meson` (apt/pip), switch mingw to the posix thread model and hide
+`/usr/lib/gcc/x86_64-w64-mingw32/13-win32` so clang uses `13-posix`, then cross-build with
+`meson/cross-clang-mingw64.ini`. The user builds in **Konsole**, not
 with `!` in the chat, and reports errors. After installing, the game must be restarted.
 
 The Linux build uses meson. Windows pieces are cross-built on Linux with `meson/cross-clang-mingw64.ini` (clang
 targeting mingw); the helper is built this way already (`windows/meson.build`). A cloud session may lack these
 toolchains too, so check before promising a build.
 
-## Next steps (Windows port, Stage 1, from `WINDOWS_PORT.md`)
+## Next steps (Windows port, from `WINDOWS_PORT.md`)
 
-1. ~~**Platform layer.**~~ Done: `common/platform.h`.
-2. ~~**`layer.cpp`.**~~ Done. dma-buf is off on Windows (`AdoptPeerFd` returns -1, `DmaBufEnabled` false).
-3. ~~**`log.h`, `capture.cpp`.**~~ Done (logs in `%LOCALAPPDATA%\dlssnr\layer.log`).
-   Still left in the layer: `composition.cpp` closes dma-buf fds with `close()` (guard it for Windows).
-4. **`hotkey.cpp`.** A `GetAsyncKeyState` backend for Windows.
-5. **`osd/sysstats.h`.** Windows versions:
-   - NVML from `nvml.dll`;
-   - `GetSystemTimes`, `GlobalMemoryStatusEx`, `GetProcessMemoryInfo` and `GetProcessTimes`;
-   - the CPU name from the registry.
-6. **Build and install.**
-   - `windows/meson.build` builds `VkLayer_NV_dlssnr.dll`, with `__declspec(dllexport)` on the entry points.
-   - A JSON manifest.
-   - `windows/install.ps1` registers it under `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers`.
-7. **Helper.** On native Windows, skip the `Z:\` / POSIX path translation of `DLSSNR_SHM` (`helper/main.cpp` around
-   line 106) and the `Z:\proc` reads.
+Stage 1's code is done (platform layer, layer DLL, Windows hotkeys and OSD stats, manifests, `install.ps1`, helper
+paths). Next is **the first test in the VM `win_11-gpu`**:
+
+1. On Linux: build the Windows side (`build/windows`, as for the helper), copy `build/windows/windows/` to the NAS.
+2. In the VM: copy the folder locally, `powershell -ExecutionPolicy Bypass -File install.ps1`.
+3. Start `dlssnr_helper.exe` from `%LOCALAPPDATA%\dlssnr\layer`, then `vkcube` (Vulkan SDK) with
+   `$env:VKLayer_DLSS5=1` in the same PowerShell.
+4. Read `%LOCALAPPDATA%\dlssnr\layer.log` and `helper.log`, fix what they show.
 
 **Later stages:**
 - **Stage 2:** GPU sharing with `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` and `DuplicateHandle`.
-- **Stage 3:** the Qt window on Windows.
+- **Stage 3:** the existing window on Windows. **No new interface:** Linux-only functions stay, greyed out and
+  marked **LINUX ONLY** (the user's rule).
 - **Stage 4:** a zip package.
 - **DirectX games:** the user puts DXVK / vkd3d-proton beside the game.
 
