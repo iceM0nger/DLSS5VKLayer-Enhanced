@@ -3,7 +3,7 @@
 Context for a fresh Claude session (local or claude.ai/code) continuing **DLSS5-NR-VKLayer Enhanced**. Read this, then
 `WINDOWS_PORT.md` (the current task), then `CHANGELOG.md` and `MERGE_NOTES.md` as needed.
 
-Last updated: 2026-12-01, on branch `windows-port`.
+Last updated: 2026-12-08, on branch `windows-port`.
 
 ## Goal
 
@@ -17,14 +17,15 @@ frames of any Vulkan game on Linux. Proton games are included: DXVK and VKD3D tu
 
 | Piece | Where | What it does |
 |---|---|---|
-| Vulkan layer | `layer_linux/src/` (`layer.cpp`, `composition.cpp`, …) | An implicit layer inside the game, turned on with `VKLayer_DLSS5=1`. It hooks present, sends a proxy of each frame to the helper, composes the model's answer back, presents generated frames, and draws the in-game badges and the F10 OSD. |
+| Vulkan layer | `layer_linux/src/` (`layer.cpp`, `composition.cpp`, …) | An implicit layer inside the game, turned on with `VKLayer_DLSS5=1`, or loaded asleep by auto-inject and woken with a key (0.5.4). It hooks present, sends a proxy of each frame to the helper, composes the model's answer back, presents generated frames, and draws the in-game badges and the F10 OSD. |
 | Helper | `helper/main.cpp`, `core/ngx_snippet.cpp` | A **Windows** program (NGX is a Windows DLL). On Linux it runs under Proton/Wine. It loads `nvngx_dlssnr.dll` (the model) and `nvngx_dlssg.dll` (frame generation, NGX feature 11). |
-| Shared memory | `common/shm_protocol.h` (**protocol v26**) | A file, `/tmp/dlssnr-UID/shm.bin`, mapped by the layer, the helper and the windows. It holds every setting, plus the pixel regions used when the fast path is unavailable. |
+| Shared memory | `common/shm_protocol.h` (**protocol v27**) | A file, `/tmp/dlssnr-UID/shm.bin` (Windows: `%LOCALAPPDATA%\dlssnr\shm.bin`), mapped by the layer, the helper and the windows. It holds every setting, plus the pixel regions used when the fast path is unavailable. |
 | Fast frame path | `composition.cpp`, helper | GPU memory shared as dma-buf. The helper exports it and the layer takes it with `pidfd_getfd`. |
 | Settings windows | `gui_gtk/main.cpp` (GTK4/libadwaita, the main one), `gui/` (Qt, older, has the zh_CN translation) | Bound to the shared memory. They save `~/.config/dlssnr/config.ini` and named profiles in `~/.config/dlssnr/profiles/`. |
 | Helper launcher | `dlssnr-helper` (bash) | Subcommands: `start`, `stop`, `restart`, `status`, `apply --profile NAME --fg off\|2x --game NAME`, `profiles`. |
 | CLI | `tools/shmctl.cpp` → `dlssnr-shmctl` | Example: `dlssnr-shmctl set style 2`. |
-| NVIDIA DLLs | `~/.local/share/dlssnr/binaries/` | Not in git. All at 310.9.16 since 2026-11-27; backups are named `*.310.7.129`. |
+| Platform layer | `common/platform.h` (`dlssnr::plat`) | Linux and Win32 versions of files, folders, the shared file, process id/name, module path. Used by `layer.cpp`, `log.h`, `capture.cpp`. |
+| NVIDIA DLLs | `~/.local/share/dlssnr/binaries/` (Windows: `%LOCALAPPDATA%\dlssnr\binaries\`) | Not in git; copy them to the VM through the NAS. All at 310.9.16 since 2026-11-27; backups are named `*.310.7.129`. |
 
 **ENV_MOD** is a separate repo (`iceM0nger/ENV_MOD`, local `~/.DEV/.scripts/ENV_MOD`). It's the user's per-game
 environment launcher, and it starts the helper and applies DLSS5 profiles per game. **It is Linux only and will stay
@@ -32,25 +33,26 @@ Linux only. Do not port it.**
 
 ## What works (confirmed by the user on Linux)
 
-- **0.5.3** is released: the F10 OSD with a frame-time graph, 1% / 0.1% lows, GPU/CPU/RAM stats and card names.
+- **0.5.4** is released (2026-12-07): **auto-inject**. The window writes a second implicit-layer manifest
+  (`VK_LAYER_NV_dlssnr_auto`) that loads the layer asleep in every Vulkan program; the inject key (F7 by default)
+  wakes it in the biggest-window program, and the frame generation key (F8) turns FG on and off. Confirmed on the
+  GTA 6 recomp through umu.
 - Earlier releases:
+  - **0.5.3:** the F10 OSD with a frame-time graph, 1% / 0.1% lows, GPU/CPU/RAM stats and card names.
   - **0.5.2:** the OSD works with NR off.
   - **0.5.1:** ENV_MOD's in-game badge.
   - **0.5.0:** the ENV_MOD connection.
 - Frame generation 2x (about 120 → 165 fps in TotK). The neural rendering styles Default, Natural and Cinematic are
   simply `DLSSNR.Style` 0/1/2; the model's internals are closed.
-- Unreleased, on top of 0.5.3 (see `CHANGELOG.md`):
-  - the Window Identity section;
-  - the Rearrange-mode drop fix;
-  - the chiaki-ng size reset button.
 
 ## Not working, or not tested
 
-- **`DLSSNR_GPU`** (helper, uncommitted until this handoff) runs the model on a second NVIDIA card.
+- **`DLSSNR_GPU`** (helper, on this branch only) runs the model on a second NVIDIA card.
   - It is written but **never tested with two cards**.
   - It turns dma-buf off unless `DLSSNR_DMABUF=1` is set.
-- **Windows port:** only the plan exists so far. **No code is written yet.**
-- Frame generation 3x/4x (multi-frame) needs RTX 50. It can't be tested on the RTX 4080 Super test card.
+- **Windows port:** stage 1 has started (commit `159ce86`): `common/platform.h` exists and `layer.cpp`, `log.h`,
+  `capture.cpp` use it. Linux syntax-checks clean; **nothing has been compiled for Windows yet.**
+- Frame generation 3x/4x needs a faster monitor than the user's 165 Hz one to be useful (an AW3426DW may come).
 
 ## Test environment
 
@@ -58,13 +60,14 @@ Linux only. Do not port it.**
   - Monitors: Lenovo 165 Hz and HP 60 Hz.
   - IOMMU is on; the 5080 is alone in IOMMU group 14.
   - PSU: RaidMax RX-1200AE-B (1200 W).
-- **Windows test rig (being set up):** the old **RTX 4080 Super** goes in a second slot, bound to `vfio-pci`, and is
-  passed to a Windows 11 VM in virt-manager. The 5080 stays with Linux.
-  - As of 2026-12-01 the card is **not installed yet**; only the 5080 shows in `/sys/bus/pci`.
-  - Next: the user installs it and sends `lspci -nn | grep -i nvidia`.
-  - Expected IDs are `10de:2702` (GPU) and `10de:22bb` (audio); check them against the user's output.
-  - Then write the VFIO steps (`vfio-pci.ids=` plus early loading in mkinitcpio) and the VM steps (OVMF, swtpm, PCI
-    passthrough, OpenSSH Server in Windows, so Claude can copy builds and read logs).
+- **Windows test rig: the libvirt VM `win_11-gpu`** with **single-GPU passthrough of the RTX 5080** (PCI 01:00.0).
+  The user set this up on purpose and it works (they play Diablo IV in it); do not warn about it.
+  - 40 GiB RAM, 16 vCPUs pinned to the V-Cache CCD (host 0-7 and 16-23).
+  - Its system disk is shared with the VM `win_11`: never run both. Game disk `BlizzarD.qcow2`.
+  - Shared folder (virtiofs, tag `hostshare`): the NAS `DownLoads` folder.
+  - **Sync is through GitHub:** the VM clones this private repo onto a local disk with Git for Windows ("checkout
+    as-is, commit as-is"), pulls before work, commits and pushes after. The NAS is only for big non-git files.
+  - The old RTX 4080 Super plan was dropped.
 - A friend's RTX PC may come later, for real-hardware checks.
 
 ## Building
@@ -78,13 +81,10 @@ toolchains too, so check before promising a build.
 
 ## Next steps (Windows port, Stage 1, from `WINDOWS_PORT.md`)
 
-1. **Platform layer.** Add `common/platform.h`, with Windows and POSIX versions of:
-   - opening and mapping the shared file (`CreateFileW` + `CreateFileMappingW` + `MapViewOfFile`, offsets aligned
-     to 64 KiB);
-   - the process id, the state/log directory (`%LOCALAPPDATA%\dlssnr`), and the process name.
-2. **`layer.cpp`.** Use the platform layer in `ShmOpen`, `ShmMapFrames` and `ShmMapGen`. Remove `getauxval`, the
-   `/proc/self/*` reads and `pidfd` on Windows. Keep dma-buf off on Windows (the shared-memory fallback).
-3. **`log.h`, `capture.cpp`.** Windows paths and `localtime_s`.
+1. ~~**Platform layer.**~~ Done: `common/platform.h`.
+2. ~~**`layer.cpp`.**~~ Done. dma-buf is off on Windows (`AdoptPeerFd` returns -1, `DmaBufEnabled` false).
+3. ~~**`log.h`, `capture.cpp`.**~~ Done (logs in `%LOCALAPPDATA%\dlssnr\layer.log`).
+   Still left in the layer: `composition.cpp` closes dma-buf fds with `close()` (guard it for Windows).
 4. **`hotkey.cpp`.** A `GetAsyncKeyState` backend for Windows.
 5. **`osd/sysstats.h`.** Windows versions:
    - NVML from `nvml.dll`;
@@ -117,7 +117,7 @@ toolchains too, so check before promising a build.
   - The version lives in `common/version.h`, `meson.build`, `packaging/PKGBUILD`, `make-deb.sh`, `make-dist.sh`,
     `dlssnr.spec` and `dlssnr-personal.spec`.
   - Update `CHANGELOG.md` with every change, and `MERGE_NOTES.md` for the technical why.
-- **The shared-memory protocol** stays at **v26** unless a change really needs a bump. Every component must then be
+- **The shared-memory protocol** stays at **v27** unless a change really needs a bump. Every component must then be
   updated together.
 - The user writes short, informal English (sometimes Russian-influenced). Answer plainly, explain what to run, and
   put each command in its own code block.
