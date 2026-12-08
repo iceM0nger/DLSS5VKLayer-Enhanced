@@ -86,7 +86,8 @@ toolchains too, so check before promising a build.
 
 ## Next steps (Windows port, from `WINDOWS_PORT.md`)
 
-Stage 1's code is done and **the first VM test passed** (vkcube, OSD on F9). Remaining checks before stage 2: a real
+Stage 1's code is done and **the first VM test passed** (vkcube, OSD on F9). **Stage 2 (GPU memory through Win32
+handles) is written and cross-builds; not run yet**, see `WINDOWS_PORT.md`. Remaining checks before stage 2: a real
 Vulkan game, frame generation 2x, the inject key. A cloud session can build the Windows files and send them as a zip
 (the user downloads it in the VM), or the user builds on Linux. The steps, for reference:
 

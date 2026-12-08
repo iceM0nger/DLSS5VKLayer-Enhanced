@@ -8,21 +8,60 @@
 #include <cstddef>
 #include <vector>
 #include <unistd.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#else
 #include <fcntl.h>
 #endif
 
 namespace {
-// A close-on-exec duplicate of a dma-buf descriptor. Windows has no dma-buf (stage 2 shares Win32
-// handles instead) and the layer never holds such a descriptor there: AdoptPeerFd returns -1.
+// The GPU-memory exchange with the helper: dma-buf descriptors on Linux, NT handles to opaque driver
+// memory on Windows (WINDOWS_PORT.md stage 2). Both travel as an int: a Win32 handle's significant bits
+// fit in 32, which is also what lets it ride in the header's uint32 fd fields unchanged.
+#ifdef _WIN32
+constexpr VkExternalMemoryHandleTypeFlagBits kXferHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+// Another process's driver is an external queue family; FOREIGN_EXT is the dma-buf extension's own.
+constexpr uint32_t kXferQueueFamily = VK_QUEUE_FAMILY_EXTERNAL;
+#else
+constexpr VkExternalMemoryHandleTypeFlagBits kXferHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+constexpr uint32_t kXferQueueFamily = VK_QUEUE_FAMILY_FOREIGN_EXT;
+#endif
+
+// A duplicate of an exchange handle: close-on-exec for a descriptor, a second handle on Windows.
 int DupFdCloexec(int fd) {
 #ifdef _WIN32
-    (void)fd;
-    return -1;
+    HANDLE out = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)),
+                         GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return -1;
+    return static_cast<int>(reinterpret_cast<intptr_t>(out));
 #else
     return fcntl(fd, F_DUPFD_CLOEXEC, 0);
 #endif
 }
+
+void CloseXferFd(int fd) {
+    if (fd < 0) return;
+#ifdef _WIN32
+    CloseHandle(reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)));
+#else
+    close(fd);
+#endif
+}
+
+constexpr const char* kXferName =
+#ifdef _WIN32
+    "Win32 handle";
+#else
+    "dma-buf";
+#endif
 }  // namespace
 
 namespace dlssnr {
@@ -959,28 +998,49 @@ bool Composition::ImportFdMemory(int fd, VkImage image, const VkMemoryRequiremen
         if (!(req.memoryTypeBits & (1u << type))) continue;
         const int dup = DupFdCloexec(fd);
         if (dup < 0) return false;
-        VkImportMemoryFdInfoKHR imp{};
-        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
-        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-        imp.fd = dup;
         VkMemoryAllocateInfo mai{};
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        mai.pNext = &imp;
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = type;
+#ifdef _WIN32
+        // The helper allocates each image dedicated, and an import must match that. A Win32 handle
+        // import does not take the handle over, so the duplicate is closed whatever happens.
+        VkMemoryDedicatedAllocateInfo ded{};
+        ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        ded.image = image;
+        VkImportMemoryWin32HandleInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+        imp.pNext = &ded;
+        imp.handleType = kXferHandleType;
+        imp.handle = reinterpret_cast<HANDLE>(static_cast<intptr_t>(dup));
+        mai.pNext = &imp;
+        const VkResult r = _vk->vkAllocateMemory(_device, &mai, nullptr, out);
+        CloseXferFd(dup);
+        if (r == VK_SUCCESS) {
+            if (_vk->vkBindImageMemory(_device, image, *out, 0) == VK_SUCCESS) return true;
+            _vk->vkFreeMemory(_device, *out, nullptr);
+            *out = VK_NULL_HANDLE;
+        }
+#else
+        VkImportMemoryFdInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.handleType = kXferHandleType;
+        imp.fd = dup;
+        mai.pNext = &imp;
         if (_vk->vkAllocateMemory(_device, &mai, nullptr, out) == VK_SUCCESS) {
             if (_vk->vkBindImageMemory(_device, image, *out, 0) == VK_SUCCESS) return true;
             _vk->vkFreeMemory(_device, *out, nullptr);
             *out = VK_NULL_HANDLE;
         }
         close(dup);
+#endif
     }
     return false;
 }
 
 bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
     if (fd < 0 || !_vk->vkAllocateMemory || !w || !h) {
-        if (fd >= 0) close(fd);
+        if (fd >= 0) CloseXferFd(fd);
         return false;
     }
     // A new descriptor is a new image -- a restarted helper names a fresh buffer behind the same
@@ -993,7 +1053,7 @@ bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
     // dma-buf rather than an opaque driver object.
     VkExternalMemoryImageCreateInfo ext{};
     ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    ext.handleTypes = kXferHandleType;
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = &ext;
@@ -1012,7 +1072,7 @@ bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
     ci.pQueueFamilyIndices = nullptr;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (_vk->vkCreateImage(_device, &ci, nullptr, &_proxyXfer.image) != VK_SUCCESS) {
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
     _proxyXfer.format = ci.format;
@@ -1023,10 +1083,10 @@ bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
     _vk->vkGetImageMemoryRequirements(_device, _proxyXfer.image, &req);
     if (!ImportFdMemory(fd, _proxyXfer.image, req, &_proxyXfer.memory)) {
         DropImage(_proxyXfer);
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
-    close(fd);  // the winning duplicate holds its own reference
+    CloseXferFd(fd);  // the winning duplicate holds its own reference
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = _proxyXfer.image;
@@ -1038,12 +1098,12 @@ bool Composition::ImportProxy(int fd, uint32_t w, uint32_t h) {
         return false;
     }
     _proxyXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    Log("[comp] proxy imported at %ux%u (dma-buf)", w, h);
+    Log("[comp] proxy imported at %ux%u (%s)", w, h, kXferName);
     return true;
 }
 bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
     if (fd < 0 || !_vk->vkAllocateMemory || !w || !h) {
-        if (fd >= 0) close(fd);
+        if (fd >= 0) CloseXferFd(fd);
         return false;
     }
     // As with the proxy: a new descriptor names a new image, and the old import must not outlive
@@ -1056,7 +1116,7 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
     // the handle type says the fd is a dma-buf rather than an opaque driver object.
     VkExternalMemoryImageCreateInfo ext{};
     ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    ext.handleTypes = kXferHandleType;
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = &ext;
@@ -1073,7 +1133,7 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
     ci.pQueueFamilyIndices = nullptr;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (_vk->vkCreateImage(_device, &ci, nullptr, &_answerXfer.image) != VK_SUCCESS) {
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
     _answerXfer.format = ci.format;
@@ -1084,10 +1144,10 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
     _vk->vkGetImageMemoryRequirements(_device, _answerXfer.image, &req);
     if (!ImportFdMemory(fd, _answerXfer.image, req, &_answerXfer.memory)) {
         DropImage(_answerXfer);
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
-    close(fd);  // the winning duplicate holds its own reference
+    CloseXferFd(fd);  // the winning duplicate holds its own reference
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = _answerXfer.image;
@@ -1099,7 +1159,7 @@ bool Composition::ImportAnswerFd(int fd, uint32_t w, uint32_t h) {
         return false;
     }
     _answerXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    Log("[comp] answer imported at %ux%u (dma-buf)", w, h);
+    Log("[comp] answer imported at %ux%u (%s)", w, h, kXferName);
     return true;
 }
 
@@ -1131,7 +1191,7 @@ bool Composition::CanShowGenerated() const {
 
 bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     if (fd < 0 || !_vk->vkAllocateMemory || !w || !h) {
-        if (fd >= 0) close(fd);
+        if (fd >= 0) CloseXferFd(fd);
         return false;
     }
     if (_genXfer.image && _vk->vkDeviceWaitIdle) _vk->vkDeviceWaitIdle(_device);
@@ -1142,7 +1202,7 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     // and re-encodes the same curve and the bytes arrive unchanged; on a UNORM one nothing converts.
     VkExternalMemoryImageCreateInfo ext{};
     ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    ext.handleTypes = kXferHandleType;
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = &ext;
@@ -1157,7 +1217,7 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (_vk->vkCreateImage(_device, &ci, nullptr, &_genXfer.image) != VK_SUCCESS) {
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
     _genXfer.format = ci.format;
@@ -1167,10 +1227,10 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     _vk->vkGetImageMemoryRequirements(_device, _genXfer.image, &req);
     if (!ImportFdMemory(fd, _genXfer.image, req, &_genXfer.memory)) {
         DropImage(_genXfer);
-        close(fd);
+        CloseXferFd(fd);
         return false;
     }
-    close(fd);
+    CloseXferFd(fd);
     _genXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     Log("[comp] generated frame imported at %ux%u (dma-buf, %s)", w, h,
         ci.format == VK_FORMAT_R8G8B8A8_SRGB ? "sRGB" : "UNORM");
@@ -1270,7 +1330,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     in[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     in[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     in[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    in[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    in[0].srcQueueFamilyIndex = kXferQueueFamily;
     in[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     in[0].image = _genXfer.image;
     in[0].subresourceRange = range;
@@ -1312,7 +1372,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     out[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     out[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
     out[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    out[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    out[1].dstQueueFamilyIndex = kXferQueueFamily;
     out[1].image = _genXfer.image;
     out[1].subresourceRange = range;
     _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
@@ -1630,7 +1690,7 @@ bool Composition::RecordSend(VkCommandBuffer cb, const FrameSettings& s) {
         pacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         pacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         pacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        pacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        pacq.srcQueueFamilyIndex = kXferQueueFamily;
         pacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pacq.image = _proxyXfer.image;
         pacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -1653,7 +1713,7 @@ bool Composition::RecordSend(VkCommandBuffer cb, const FrameSettings& s) {
         rel.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        rel.dstQueueFamilyIndex = kXferQueueFamily;
         rel.image = _proxyXfer.image;
         rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -1696,7 +1756,7 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
         acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         acq.newLayout = rawCopy ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                                 : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        acq.srcQueueFamilyIndex = kXferQueueFamily;
         acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         acq.image = _answerXfer.image;
         acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -1736,7 +1796,7 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
             rel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            rel.dstQueueFamilyIndex = kXferQueueFamily;
             rel.image = _answerXfer.image;
             rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1800,7 +1860,7 @@ bool Composition::RecordCompose(VkCommandBuffer cb, VkImage swapchainImage, cons
         rel.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        rel.dstQueueFamilyIndex = kXferQueueFamily;
         rel.image = _answerXfer.image;
         rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1966,7 +2026,7 @@ bool Composition::RecordComposePipelined(VkCommandBuffer cb, VkImage swapchainIm
             acq.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             acq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            acq.srcQueueFamilyIndex = kXferQueueFamily;
             acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             acq.image = _answerXfer.image;
             acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -1989,7 +2049,7 @@ bool Composition::RecordComposePipelined(VkCommandBuffer cb, VkImage swapchainIm
             rel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            rel.dstQueueFamilyIndex = kXferQueueFamily;
             rel.image = _answerXfer.image;
             rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,

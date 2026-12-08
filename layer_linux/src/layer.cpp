@@ -354,9 +354,16 @@ static bool ShmNeuralEnabled(ShmMap& s) {
 // files even though it cannot see dma-bufs. Both need the same uid and a permissive yama.
 static int AdoptPeerFd(uint32_t pid, uint32_t fd) {
 #ifdef _WIN32
-    (void) pid;
-    (void) fd;
-    return -1;  // no dma-buf on Windows; the composition copies through the file
+    // Windows: the helper's NT handle to its exported memory, duplicated into this process. Same user,
+    // so PROCESS_DUP_HANDLE is granted; the handle value rides in the header's fd field.
+    if (!pid || fd == 0) return -1;
+    HANDLE helper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
+    if (!helper) return -1;
+    HANDLE out = nullptr;
+    const BOOL ok = DuplicateHandle(helper, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(fd)),
+                                    GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CloseHandle(helper);
+    return ok ? static_cast<int>(reinterpret_cast<intptr_t>(out)) : -1;
 #else
     if (!pid || fd == 0 || fd > 1000000u) return -1;
 #ifdef __NR_pidfd_open
@@ -376,13 +383,10 @@ static int AdoptPeerFd(uint32_t pid, uint32_t fd) {
 // The exchange is on unless the environment says off; the helper and driver get the final say by
 // what they publish.
 static bool DmaBufEnabled() {
+    // On Windows the same switch covers the Win32-handle exchange that stands in for dma-buf.
     static const bool on = [] {
-#ifdef _WIN32
-        return false;  // dma-buf is a Linux kernel object
-#else
         const char* v = getenv("DLSSNR_DMABUF");
         return !(v && !strcmp(v, "0"));
-#endif
     }();
     return on;
 }
@@ -1388,9 +1392,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
     // the device enables, but a layer may add to that list on the way down -- and does, when the
     // pass is on, the device offers them, and the app did not already enable them. If any of that
     // is false the composition falls back to the next transport down.
+    // On Windows the exchange is VK_KHR_external_memory_win32 instead of the fd and dma-buf pair.
     static const char* const kWantExts[] = { VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+#ifdef _WIN32
+                                              "VK_KHR_external_memory_win32",
+#else
                                               VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
                                               VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+#endif
                                               // The repaint's, for handing an image back unpresented.
                                               VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
     constexpr size_t kWantCount = sizeof(kWantExts) / sizeof(kWantExts[0]);

@@ -87,3 +87,14 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
   vkcube's window entered menu mode. With `DLSSNR_OSD_KEY=F9` nothing froze. `ShmInitDefaults` now picks F9 on native
   Windows (`ShmNativeWindows()`: `_WIN32` and no Wine `wine_get_version`), F10 elsewhere. An existing `shm.bin`
   keeps its key until it is deleted with the helper stopped. **Confirmed in the VM: F9 toggles the OSD, no freeze.**
+- 2026-12-08: **stage 2 written, cross-builds, not run yet.** The helper on native Windows (`!IsWine()`) exports the
+  proxy, answer and generated images as `OPAQUE_WIN32` (dedicated allocations, `EXCLUSIVE` like the layer's images)
+  and publishes its Windows pid and the handle value in the same header fields (`proxyPid`/`proxyFd`, ...); no
+  protocol change. The layer's `AdoptPeerFd` duplicates the handle with `OpenProcess(PROCESS_DUP_HANDLE)` +
+  `DuplicateHandle`, imports it with `VkImportMemoryWin32HandleInfoKHR` + a dedicated allocation (the import does not
+  own the handle, so the duplicate is closed), and asks for `VK_KHR_external_memory_win32` on the game's device. The
+  ownership barriers use `VK_QUEUE_FAMILY_EXTERNAL` where Linux uses `FOREIGN_EXT`; the other side stays `IGNORED`
+  as on Linux. `DLSSNR_DMABUF=0` turns the exchange off on Windows too. Under Wine the helper does exactly what it did.
+  Things to watch on the first run: `[fd] Win32 handle exchange ready` in helper.log, `[comp] proxy imported ...
+  (Win32 handle)` in layer.log; a game whose instance is Vulkan 1.0 without `VK_KHR_dedicated_allocation` may refuse
+  the dedicated import (then it falls back to shared memory).

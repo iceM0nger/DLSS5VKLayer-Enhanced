@@ -8,6 +8,7 @@
 #include "../common/shm_protocol.h"
 #include "../common/version.h"
 #include "mvec_deadzone_spv.h"
+#include <vulkan/vulkan_win32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -205,7 +206,7 @@ VK_FN(vkGetImageSubresourceLayout)
 VK_FN(vkCreateBuffer) VK_FN(vkDestroyBuffer) VK_FN(vkGetBufferMemoryRequirements)
 VK_FN(vkBindBufferMemory) VK_FN(vkCmdCopyBufferToImage) VK_FN(vkCmdCopyImageToBuffer)
 VK_FN(vkGetMemoryHostPointerPropertiesEXT)
-VK_FN(vkGetMemoryFdKHR) VK_FN(vkGetMemoryFdPropertiesKHR)
+VK_FN(vkGetMemoryFdKHR) VK_FN(vkGetMemoryFdPropertiesKHR) VK_FN(vkGetMemoryWin32HandleKHR)
 VK_FN(vkCmdCopyImage) VK_FN(vkCmdPipelineBarrier) VK_FN(vkDeviceWaitIdle)
 VK_FN(vkGetPhysicalDeviceProperties2) VK_FN(vkGetPhysicalDeviceOpticalFlowImageFormatsNV)
 VK_FN(vkCreateOpticalFlowSessionNV) VK_FN(vkDestroyOpticalFlowSessionNV)
@@ -378,7 +379,7 @@ static bool CreateContext(VkCtx& c) {
     LOAD(vkBindImageMemory) LOAD(vkGetImageSubresourceLayout) LOAD(vkCreateBuffer) LOAD(vkDestroyBuffer)
     LOAD(vkGetBufferMemoryRequirements) LOAD(vkBindBufferMemory) LOAD(vkCmdCopyBufferToImage)
     LOAD(vkCmdCopyImageToBuffer) LOAD(vkCmdCopyImage) LOAD(vkCmdPipelineBarrier) LOAD(vkDeviceWaitIdle)
-    LOAD(vkGetMemoryHostPointerPropertiesEXT) LOAD(vkGetMemoryFdKHR) LOAD(vkGetMemoryFdPropertiesKHR)
+    LOAD(vkGetMemoryHostPointerPropertiesEXT) LOAD(vkGetMemoryFdKHR) LOAD(vkGetMemoryFdPropertiesKHR) LOAD(vkGetMemoryWin32HandleKHR)
     LOAD(vkGetPhysicalDeviceProperties2) LOAD(vkGetPhysicalDeviceOpticalFlowImageFormatsNV)
     LOAD(vkCreateOpticalFlowSessionNV) LOAD(vkDestroyOpticalFlowSessionNV)
     LOAD(vkBindOpticalFlowSessionImageNV) LOAD(vkCmdOpticalFlowExecuteNV) LOAD(vkCmdBlitImage)
@@ -476,7 +477,8 @@ static bool CreateContext(VkCtx& c) {
                            "VK_KHR_synchronization2", VK_NV_OPTICAL_FLOW_EXTENSION_NAME,
                            VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
                            VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-                           VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME })
+                           VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                           VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME })
         if (HasDeviceExt(c.physical, e)) enabled.push_back(e);
     c.sync2 = HasDeviceExt(c.physical, "VK_KHR_synchronization2");
     VkPhysicalDeviceOpticalFlowFeaturesNV flowFeatures{};
@@ -808,6 +810,28 @@ static bool ImportTransport(VkCtx& c, void* in, void* out, size_t bytes) {
 // from FOREIGN before its first write and releases it back before this process reads it, and the
 // answer is released to FOREIGN before the answer number moves.
 
+// Native Windows (WINDOWS_PORT.md stage 2): the same exchange with NT handles to opaque driver memory
+// instead of dma-bufs. The handle value rides in the same int and the same header fields; the layer
+// duplicates it into the game with OpenProcess + DuplicateHandle where Linux uses pidfd_getfd.
+static bool Win32Exchange() { return !dlssnr::IsWine(); }
+
+static VkExternalMemoryHandleTypeFlagBits XferHandleType() {
+    return Win32Exchange() ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+                           : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+}
+
+// The other process's driver: an external queue family on Windows, FOREIGN_EXT for a dma-buf.
+static uint32_t XferQueueFamily() {
+    return Win32Exchange() ? VK_QUEUE_FAMILY_EXTERNAL : VK_QUEUE_FAMILY_FOREIGN_EXT;
+}
+
+static void CloseExport(int& fd) {
+    if (fd < 0) return;
+    if (Win32Exchange()) CloseHandle(reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)));
+    else close(fd);
+    fd = -1;
+}
+
 // Build an RGBA8 image in memory that can leave this process as a dma-buf, and hand out the fd.
 // The fd stays open here: the layer opens its own reference through /proc, and the number must
 // stay meaningful until the image is rebuilt.
@@ -816,13 +840,13 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     if (img.image && img.width == w && img.height == h && img.format == fmt && exportFd >= 0)
         return true;
     DestroyImage2D(c, img);
-    if (exportFd >= 0) close(exportFd);
-    exportFd = -1;
-    if (!vkGetMemoryFdKHR || !w || !h) return false;
+    CloseExport(exportFd);
+    const bool win32 = Win32Exchange();
+    if ((win32 ? !vkGetMemoryWin32HandleKHR : !vkGetMemoryFdKHR) || !w || !h) return false;
 
     VkExternalMemoryImageCreateInfo ext{};
     ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    ext.handleTypes = XferHandleType();
     VkImageCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = &ext;
@@ -833,7 +857,10 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                VK_IMAGE_USAGE_SAMPLED_BIT;
-    ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+    // Windows: EXCLUSIVE, as the layer creates its side; opaque memory is only promised to import into
+    // an image made the same way. (CONCURRENT without a family list is what the dma-buf path has
+    // always used, and is left alone there.)
+    ci.sharingMode = win32 ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(c.device, &ci, nullptr, &img.image) != VK_SUCCESS) return false;
     img.format = fmt;
@@ -845,7 +872,12 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     if (type == UINT32_MAX) { DestroyImage2D(c, img); return false; }
     VkExportMemoryAllocateInfo exp{};
     exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
-    exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    exp.handleTypes = XferHandleType();
+    // Windows: one allocation per image, which the layer's import matches.
+    VkMemoryDedicatedAllocateInfo ded{};
+    ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    ded.image = img.image;
+    if (win32) exp.pNext = &ded;
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.pNext = &exp;
@@ -866,14 +898,28 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
         DestroyImage2D(c, img);
         return false;
     }
-    VkMemoryGetFdInfoKHR gfi{};
-    gfi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
-    gfi.memory = img.memory;
-    gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-    if (vkGetMemoryFdKHR(c.device, &gfi, &exportFd) != VK_SUCCESS) {
-        DestroyImage2D(c, img);
-        exportFd = -1;
-        return false;
+    if (win32) {
+        VkMemoryGetWin32HandleInfoKHR ghi{};
+        ghi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+        ghi.memory = img.memory;
+        ghi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        HANDLE handle = nullptr;
+        if (vkGetMemoryWin32HandleKHR(c.device, &ghi, &handle) != VK_SUCCESS || !handle) {
+            DestroyImage2D(c, img);
+            exportFd = -1;
+            return false;
+        }
+        exportFd = static_cast<int>(reinterpret_cast<intptr_t>(handle));
+    } else {
+        VkMemoryGetFdInfoKHR gfi{};
+        gfi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        gfi.memory = img.memory;
+        gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        if (vkGetMemoryFdKHR(c.device, &gfi, &exportFd) != VK_SUCCESS) {
+            DestroyImage2D(c, img);
+            exportFd = -1;
+            return false;
+        }
     }
     Log("[fd] %s exportable %ux%u fd=%d", what, w, h, exportFd);
     return true;
@@ -1956,7 +2002,7 @@ static void RecordProxyToColorIn(NeuralState& ns, VkCommandBuffer cb) {
     acq.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     acq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     acq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    acq.srcQueueFamilyIndex = XferQueueFamily();
     acq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     acq.image = ns.vk.proxyIn.image;
     acq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -1980,7 +2026,7 @@ static void RecordProxyToColorIn(NeuralState& ns, VkCommandBuffer cb) {
     prel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     prel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     prel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    prel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    prel.dstQueueFamilyIndex = XferQueueFamily();
     prel.image = ns.vk.proxyIn.image;
     prel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
@@ -3357,7 +3403,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         aacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         aacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         aacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        aacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        aacq.srcQueueFamilyIndex = XferQueueFamily();
         aacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         aacq.image = ns.vk.answerOut.image;
         aacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -3380,7 +3426,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         rel.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         rel.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         rel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        rel.dstQueueFamilyIndex = XferQueueFamily();
         rel.image = ns.vk.answerOut.image;
         rel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -3401,7 +3447,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
             gacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             gacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             gacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            gacq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            gacq.srcQueueFamilyIndex = XferQueueFamily();
             gacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             gacq.image = ns.vk.genOut.image;
             gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -3419,7 +3465,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
             grel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             grel.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             grel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            grel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+            grel.dstQueueFamilyIndex = XferQueueFamily();
             grel.image = ns.vk.genOut.image;
             grel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
@@ -3546,7 +3592,16 @@ int main() {
         const bool want = !(env && !_stricmp(env, "0")) && (!ns.vk.gpuChosen || forced);
         if (ns.vk.gpuChosen && !forced)
             Log("[fd] DLSSNR_GPU is set: dma-buf off, shared memory transport");
-        if (want && vkGetMemoryFdKHR &&
+        if (want && Win32Exchange()) {
+            // Native Windows: the layer opens this process by its Windows pid to duplicate handles.
+            if (vkGetMemoryWin32HandleKHR && HasDeviceExt(ns.vk.physical, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
+                ns.vk.linuxPid = GetCurrentProcessId();
+                ns.vk.dmaBuf = true;
+                Log("[fd] Win32 handle exchange ready (pid %u)", ns.vk.linuxPid);
+            } else {
+                Log("[fd] no VK_KHR_external_memory_win32; shared memory transport stays");
+            }
+        } else if (want && vkGetMemoryFdKHR &&
             HasDeviceExt(ns.vk.physical, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
             HasDeviceExt(ns.vk.physical, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME)) {
             ns.vk.linuxPid = ReadLinuxPid();
@@ -3642,12 +3697,12 @@ int main() {
     if (ns.fgDumpMem) vkFreeMemory(ns.vk.device, ns.fgDumpMem, nullptr);
     DestroyImage2D(ns.vk, ns.vk.proxyIn);
     DestroyImage2D(ns.vk, ns.vk.answerOut);
-    if (ns.vk.proxyExportFd >= 0) close(ns.vk.proxyExportFd);
-    if (ns.vk.answerExportFd >= 0) close(ns.vk.answerExportFd);
+    CloseExport(ns.vk.proxyExportFd);
+    CloseExport(ns.vk.answerExportFd);
     shm.hdr->genExportSeq.store(0);
     shm.hdr->genReq.store(0);
     DestroyImage2D(ns.vk, ns.vk.genOut);
-    if (ns.vk.genExportFd >= 0) close(ns.vk.genExportFd);
+    CloseExport(ns.vk.genExportFd);
     DestroyOpticalFlow(ns.vk, ns.flow);
     if (ns.vk.mvPipeLayout && vkDestroyPipelineLayout) vkDestroyPipelineLayout(ns.vk.device, ns.vk.mvPipeLayout, nullptr);
     if (ns.vk.mvDescLayout && vkDestroyDescriptorSetLayout) vkDestroyDescriptorSetLayout(ns.vk.device, ns.vk.mvDescLayout, nullptr);

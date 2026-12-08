@@ -529,3 +529,13 @@ slot it read was null there, so the handler faulted, re-entered itself and overf
 it. `core/guard.{h,cpp}` now keep the per-thread state in a Win32 TLS slot (`TlsAlloc`, `GuardState`, created on
 first `Guarded` call) and drop debug-print exceptions before any lookup.
 
+
+## Windows port, stage 2: GPU memory through Win32 handles (2026-12-08, cross-built, not run yet)
+
+| Area | Change and why |
+|---|---|
+| `helper/main.cpp` | `Win32Exchange()` = not under Wine (the helper is the same binary on both). `CreateExportable` exports `OPAQUE_WIN32` there, with a dedicated allocation and `EXCLUSIVE` sharing so the image matches the layer's import side (opaque memory is only promised to import into an image made the same way); `vkGetMemoryWin32HandleKHR` gives an NT handle kept in the existing int and closed with `CloseHandle`. The exchange turns on with `VK_KHR_external_memory_win32` and publishes `GetCurrentProcessId()` in the pid fields. Barriers use `XferQueueFamily()` (EXTERNAL on Windows, FOREIGN_EXT for dma-buf). |
+| `layer_linux/src/layer.cpp` | `AdoptPeerFd` on Windows: `OpenProcess(PROCESS_DUP_HANDLE)` + `DuplicateHandle` (same user). `DmaBufEnabled` honours `DLSSNR_DMABUF` on Windows too. The device gets `VK_KHR_external_memory_win32` instead of the fd/dma-buf pair. |
+| `layer_linux/src/composition.cpp` | `kXferHandleType`, `kXferQueueFamily`, `DupFdCloexec` (DuplicateHandle in-process) and `CloseXferFd` per platform. `ImportFdMemory` on Windows: `VkImportMemoryWin32HandleInfoKHR` + `VkMemoryDedicatedAllocateInfo`; a Win32 import does not take ownership, so the duplicate is always closed. |
+
+No shared-memory protocol change: a Win32 handle value has 32 significant bits and fits the `*Fd` fields.
