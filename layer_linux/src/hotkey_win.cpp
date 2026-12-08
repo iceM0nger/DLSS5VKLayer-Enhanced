@@ -56,6 +56,18 @@ int VirtualKeyFor(uint32_t code) {
     return 0;
 }
 
+bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+// The modifiers held now, as binding bits.
+uint32_t ModsHeld() {
+    uint32_t m = 0;
+    if (Down(VK_CONTROL)) m |= kModCtrl;
+    if (Down(VK_MENU)) m |= kModAlt;
+    if (Down(VK_SHIFT)) m |= kModShift;
+    if (Down(VK_LWIN) || Down(VK_RWIN)) m |= kModSuper;
+    return m;
+}
+
 // True when the foreground window belongs to this (the game's) process.
 bool GameHasFocus() {
     HWND w = GetForegroundWindow();
@@ -67,22 +79,23 @@ bool GameHasFocus() {
 
 }  // namespace
 
-uint32_t KeyCodeFromName(const std::string& name) {
+uint32_t BaseKeyCodeFromName(const std::string& name) {
     if (name.empty()) return 0;
-    // A bare number is a Linux key code, as on Linux.
-    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); }))
-        return uint32_t(std::stoul(name));
     std::string upper;
     upper.reserve(name.size());
     for (char c : name) upper.push_back(char(std::toupper((unsigned char) c)));
     if (upper.rfind("KEY_", 0) == 0) upper.erase(0, 4);
+    // Names first: "1" is the 1 key, not raw code 1 (Esc).
     for (const auto& k : kKeys) {
         if (upper == k.name) return k.code;
     }
+    // Any other number is a Linux key code, so a key with no name here is still reachable.
+    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); }))
+        return uint32_t(std::stoul(name));
     return 0;
 }
 
-const char* KeyNameFromCode(uint32_t code) {
+const char* BaseKeyNameFromCode(uint32_t code) {
     for (const auto& k : kKeys) {
         if (k.code == code) return k.name;
     }
@@ -98,14 +111,15 @@ void Hotkeys::Open() {
     Log("[hotkey] watching the keyboard through GetAsyncKeyState");
 }
 
-// Edges, not levels: a key counts on the frame it goes down, while the game has focus. _pending holds
-// the keys seen held on the last ask, so holding a key does not repeat it.
+// Edges, not levels: a binding counts on the frame its key goes down, with exactly its modifiers held,
+// while the game has focus. _pending holds the bindings whose key was seen held on the last ask, so
+// holding a key does not repeat it.
 bool Hotkeys::Pressed(uint32_t keyCode) {
     if (keyCode == 0) return false;
     Open();
-    const int vk = VirtualKeyFor(keyCode);
+    const int vk = VirtualKeyFor(keyCode & kKeyMask);
     if (!vk) return false;
-    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool down = Down(vk);
     const auto held = std::find(_pending.begin(), _pending.end(), keyCode);
     if (!down) {
         if (held != _pending.end()) _pending.erase(held);
@@ -113,7 +127,7 @@ bool Hotkeys::Pressed(uint32_t keyCode) {
     }
     if (held != _pending.end()) return false;
     _pending.push_back(keyCode);
-    return GameHasFocus();
+    return ModsHeld() == (keyCode & kModMask) && GameHasFocus();
 }
 
 }  // namespace dlssnr

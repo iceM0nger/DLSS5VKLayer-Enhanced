@@ -561,3 +561,21 @@ row and adds the mark as a suffix; both do nothing on Linux).
 | Crash log | `signal()` for SEGV/FPE/ILL/ABRT, no `backtrace()`; the log points at Event Viewer. |
 | NVML | `nvml.dll` from System32, then NVSMI. |
 
+
+## Key combinations (2026-12-08, built, not run yet)
+
+A binding is one `uint32_t`, as before: the Linux `KEY_` code in the low 16 bits, `kModCtrl/Alt/Shift/Super` in bits
+16-19 (`hotkey.h`). Plain keys keep their old values, so `shm.bin`, config.ini and profiles are unchanged and no
+protocol bump. `KeyCodeFromName`/`KeyNameFromCode` (inline in `hotkey.h`) parse and print "Ctrl+Alt+N" on top of
+the per-platform `BaseKeyCodeFromName`/`BaseKeyNameFromCode` tables. Matching is exact.
+
+- Linux: `NoteKey` sees every key event from evdev and XInput2 (raw releases now selected too) and keeps the eight
+  modifier keys' state; a key going down is queued as `code | modifiers held then`, so the modifier may be released
+  before the next present asks. `Pressed` finds the exact value in the queue.
+- Windows: on the frame the key goes down, `GetAsyncKeyState` of Ctrl/Alt/Shift/LWin/RWin must equal the binding's.
+- GTK window: the five key rows are a button plus a clear button. A capture-phase `GtkEventControllerKey` on the window
+  takes the next key press while a button waits: modifier presses alone are skipped, Esc cancels, the key is
+  translated without modifiers (`gdk_display_translate_key`, so Shift+1 is not "!") and named like the table.
+- Fixed in passing: `BaseKeyCodeFromName` checked "all digits" before the table, so "1".."9" became raw codes 1-9.
+- The Qt window still offers single keys; it shows a combination set elsewhere as no selection.
+

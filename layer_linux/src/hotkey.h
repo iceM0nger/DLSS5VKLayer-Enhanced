@@ -24,8 +24,10 @@
 // XQueryKeymap, which is what vkBasalt uses, was tried first and does not work here: on an XWayland
 // session it reports nothing for a real key press. It is fine on a true Xorg session and that is
 // increasingly not what people run.
+#include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <map>
 #include <set>
 #include <string>
@@ -34,10 +36,61 @@
 
 namespace dlssnr {
 
-// A Linux KEY_* code, or 0 for unbound. Names are the KEY_ names without the prefix, case-insensitive:
-// "F10", "Home", "N". Returns 0 for anything unrecognised.
-uint32_t KeyCodeFromName(const std::string& name);
-const char* KeyNameFromCode(uint32_t code);
+// A key binding: a Linux KEY_* code in the low 16 bits, and the modifiers that must be held with it in
+// the bits above (Ctrl+Alt+N is KEY_N | kModCtrl | kModAlt). A plain key is just its KEY_ code, as it
+// always was, so stored settings and profiles keep their meaning. The modifiers must match exactly: a
+// binding of F9 does not fire on Ctrl+F9. 0 is unbound.
+constexpr uint32_t kKeyMask = 0xFFFFu;
+constexpr uint32_t kModCtrl = 1u << 16;
+constexpr uint32_t kModAlt = 1u << 17;
+constexpr uint32_t kModShift = 1u << 18;
+constexpr uint32_t kModSuper = 1u << 19;
+constexpr uint32_t kModMask = kModCtrl | kModAlt | kModShift | kModSuper;
+
+// One key's name and back, per platform table (hotkey.cpp, hotkey_win.cpp). Names are the KEY_ names
+// without the prefix, case-insensitive: "F10", "Home", "N". 0 / "?" for anything unrecognised.
+uint32_t BaseKeyCodeFromName(const std::string& name);
+const char* BaseKeyNameFromCode(uint32_t code);
+
+// A whole binding: "F10", "Ctrl+Alt+N", "Shift+Super+F5". Modifier words: Ctrl (Control), Alt, Shift,
+// Super (Win, Meta, Logo). A bare number is a raw binding value. Returns 0 for anything unrecognised.
+inline uint32_t KeyCodeFromName(const std::string& name) {
+    uint32_t mods = 0;
+    size_t start = 0;
+    for (;;) {
+        const size_t plus = name.find('+', start);
+        if (plus == std::string::npos || plus + 1 >= name.size()) break;
+        std::string word;
+        for (size_t i = start; i < plus; ++i) word.push_back(char(std::toupper((unsigned char) name[i])));
+        if (word == "CTRL" || word == "CONTROL") mods |= kModCtrl;
+        else if (word == "ALT") mods |= kModAlt;
+        else if (word == "SHIFT") mods |= kModShift;
+        else if (word == "SUPER" || word == "WIN" || word == "META" || word == "LOGO") mods |= kModSuper;
+        else return 0;
+        start = plus + 1;
+    }
+    const uint32_t base = BaseKeyCodeFromName(name.substr(start));
+    return base ? (base | mods) : 0;
+}
+
+// The binding's name, e.g. "Ctrl+Alt+N". The pointer stays valid for the life of the process.
+inline const char* KeyNameFromCode(uint32_t code) {
+    if (!(code & kModMask)) return BaseKeyNameFromCode(code);
+    static std::mutex m;
+    static std::map<uint32_t, std::string> names;
+    std::lock_guard<std::mutex> lk(m);
+    auto it = names.find(code);
+    if (it == names.end()) {
+        std::string s;
+        if (code & kModCtrl) s += "Ctrl+";
+        if (code & kModAlt) s += "Alt+";
+        if (code & kModShift) s += "Shift+";
+        if (code & kModSuper) s += "Super+";
+        s += BaseKeyNameFromCode(code & kKeyMask);
+        it = names.emplace(code, s).first;
+    }
+    return it->second.c_str();
+}
 
 class Hotkeys {
   public:
@@ -63,7 +116,11 @@ class Hotkeys {
     const char* _backend = "none";
 
     std::vector<int> _fds;              // evdev keyboards
-    std::vector<uint32_t> _pending;     // codes seen down since the last ask
+    std::vector<uint32_t> _pending;     // bindings seen down since the last ask: key | modifiers held then
+    uint32_t _modsHeld = 0;             // evdev / X11: kMod* bits of the modifier keys held now
+    uint8_t _modKeysDown[8] = {};       // ... per physical modifier key, left and right counted apart
+
+    void NoteKey(uint32_t code, int value);  // evdev / X11: one key event (1 down, 0 up, 2 repeat)
 
     // Which device files are already open, so a rescan is cheap and does not double-open.
     std::set<std::string> _known;

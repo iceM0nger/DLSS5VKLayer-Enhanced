@@ -10,10 +10,16 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- In-game keys can be combinations: Ctrl, Alt, Shift and Super with any key (Ctrl+Alt+N, Shift+F5). In the GTK
+  window each key row is now a button: click it and press the keys; the clear button unbinds. Modifiers must match
+  exactly (F9 does not fire on Ctrl+F9). Stored in the same setting, so old single keys and profiles still work.
+  `DLSSNR_*_KEY` variables take the same names.
+- layer.log gets one line when the auto-injected layer loads asleep, so "not loaded" and "asleep" can be told apart.
 - Experimental: `DLSSNR_GPU` runs the model on a second NVIDIA card (frames cross through shared memory). Not yet
   tested with two cards.
 
 ### Changed
+- The digit keys 0-9 now bind by name; "1" used to be read as raw key code 1 (Esc).
 - Windows port, stage 1 (not usable yet): the layer's files, shared memory, log and process lookups go through
   `common/platform.h`, which has Linux and Windows versions. Linux behaviour is unchanged.
 - Windows port, stage 1 complete, not yet tested on Windows: the Windows cross build also makes the layer

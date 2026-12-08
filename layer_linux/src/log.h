@@ -105,6 +105,18 @@ inline void Log(const char* fmt, ...) {
     WriteLogLine(LogSink(), buf);
 }
 
+// One line whatever the state: only for the auto-injected copy's single "loaded, asleep" line, so a
+// program the layer is in can always be told from one it never reached.
+inline void LogAlways(const char* fmt, ...) {
+    char buf[2048];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    std::lock_guard<std::mutex> lk(LogMutex());
+    WriteLogLine(LogSink(), buf);
+}
+
 inline bool Verbose() {
     static const bool v = [] {
         const char* p = getenv("DLSSNR_VERBOSE");

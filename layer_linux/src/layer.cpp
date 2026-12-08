@@ -3378,7 +3378,8 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v) {
         const char* mixed = getenv("VKLayer_DLSS5");
         const char* upper = getenv("VKLAYER_DLSS5");
         const char* value = mixed ? mixed : upper;
-        Log("=== %s loaded (VKLayer_DLSS5=%s) ===", VK_LAYER_NAME, value ? value : "(unset)");
+        if (dlssnr::LayerRequested()) Log("=== %s loaded (VKLayer_DLSS5=%s) ===", VK_LAYER_NAME, value ? value : "(unset)");
+        else dlssnr::LogAlways("=== %s loaded asleep (auto-inject): Inject or the inject key wakes it ===", VK_LAYER_NAME);
     });
     return VK_SUCCESS;
 }

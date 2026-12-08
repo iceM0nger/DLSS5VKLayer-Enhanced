@@ -74,9 +74,6 @@ using dlssnr_cfg::kPassSettings;
 using dlssnr_cfg::SettingRaw;
 using dlssnr_cfg::ApplyPassSetting;
 
-const char* const kToggleKeys[] = {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11",
-                                   "F12", "HOME", "END", "INSERT", "DELETE", "PAGEUP", "PAGEDOWN",
-                                   "PAUSE", "SCROLLLOCK", "GRAVE"};
 
 // ── small helpers ────────────────────────────────────────────────────────────────────────────────
 std::string Env(const char* name, const std::string& fallback = std::string()) {
@@ -2716,17 +2713,26 @@ void BuildComposition(GtkWidget* page) {
 }
 
 // ── Inspect ─────────────────────────────────────────────────────────────────────────────────────
-// The key rows hold "None" then kToggleKeys; the header holds a Linux KEY_ code.
+// The key rows: a button showing the binding ("Ctrl+Alt+N", or "None"); click it, then press the key
+// with any modifiers. The header holds a binding: a Linux KEY_ code plus modifier bits (hotkey.h).
+GtkWidget* g_keyCapture = nullptr;  // the button waiting for a key, or nullptr
+
+Field KeyField(intptr_t which) {
+    return which == 4   ? &ShmHeader::fgKey
+           : which == 3 ? &ShmHeader::injectKey
+           : which == 2 ? &ShmHeader::osdKey
+           : which == 1 ? &ShmHeader::compareKey
+                        : &ShmHeader::toggleKey;
+}
+
+std::string KeyLabel(uint32_t code) { return code ? dlssnr::KeyNameFromCode(code) : "None"; }
+
 void ReloadKeyRow(GtkWidget* row, uint32_t key) {
     if (!row) return;
-    guint idx = 0;
-    for (guint i = 0; i < G_N_ELEMENTS(kToggleKeys); ++i)
-        if (dlssnr::KeyCodeFromName(kToggleKeys[i]) == key) idx = i + 1;
-    if (adw_combo_row_get_selected(ADW_COMBO_ROW(row)) != idx) {
-        A.reloading = true;
-        adw_combo_row_set_selected(ADW_COMBO_ROW(row), idx);
-        A.reloading = false;
-    }
+    GtkWidget* b = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(row), "dlssnr-keybtn"));
+    if (!b || b == g_keyCapture) return;
+    const std::string label = KeyLabel(key);
+    if (label != gtk_button_get_label(GTK_BUTTON(b))) gtk_button_set_label(GTK_BUTTON(b), label.c_str());
 }
 
 void ReloadToggleKey() {
@@ -2738,18 +2744,108 @@ void ReloadToggleKey() {
     ReloadKeyRow(A.fgKeyRow, A.hdr->fgKey.load());
 }
 
-void OnKeyRow(GObject* o, GParamSpec*, gpointer data) {
-    if (!A.hdr || A.reloading) return;
-    const guint s = adw_combo_row_get_selected(ADW_COMBO_ROW(o));
-    if (s == GTK_INVALID_LIST_POSITION) return;
-    const intptr_t which = reinterpret_cast<intptr_t>(data);
-    const Field field = which == 4   ? &ShmHeader::fgKey
-                        : which == 3 ? &ShmHeader::injectKey
-                        : which == 2 ? &ShmHeader::osdKey
-                        : which == 1 ? &ShmHeader::compareKey
-                                     : &ShmHeader::toggleKey;
-    (A.hdr->*field).store(s == 0 ? 0u : dlssnr::KeyCodeFromName(kToggleKeys[s - 1]));
+void StoreKey(GtkWidget* btn, uint32_t code) {
+    if (!A.hdr) return;
+    const intptr_t which = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "dlssnr-which"));
+    (A.hdr->*KeyField(which)).store(code);
     A.hdr->controlSeq.fetch_add(1);
+}
+
+void StopKeyCapture() {
+    if (!g_keyCapture) return;
+    gtk_widget_remove_css_class(g_keyCapture, "suggested-action");
+    g_keyCapture = nullptr;
+    ReloadToggleKey();
+}
+
+void OnKeyButton(GtkButton* b, gpointer) {
+    const bool same = g_keyCapture == GTK_WIDGET(b);
+    StopKeyCapture();
+    if (same) return;  // a second click cancels
+    g_keyCapture = GTK_WIDGET(b);
+    gtk_button_set_label(b, "Press keys…");
+    gtk_widget_add_css_class(g_keyCapture, "suggested-action");
+}
+
+void OnKeyClear(GtkButton* b, gpointer row) {
+    StopKeyCapture();
+    GtkWidget* key = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(row), "dlssnr-keybtn"));
+    if (key) StoreKey(key, 0);
+    ReloadToggleKey();
+    (void)b;
+}
+
+// The binding for a key event: the key as it is without Shift (so Shift+1 is "Shift+1", not "!"),
+// named the way hotkey.cpp names it, and the modifiers held. 0 when the key is not one it knows.
+uint32_t BindingFromKey(GtkEventControllerKey* c, guint keyval, guint keycode, GdkModifierType state) {
+    GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(c));
+    guint plain = keyval;
+    if (ev) {
+        guint k = 0;
+        if (gdk_display_translate_key(gdk_event_get_display(ev), keycode, GdkModifierType(0),
+                                      int(gdk_key_event_get_layout(ev)), &k, nullptr, nullptr, nullptr))
+            plain = k;
+    }
+    plain = gdk_keyval_to_upper(plain);
+    const char* n = gdk_keyval_name(plain);
+    if (!n) return 0;
+    std::string name;
+    for (const char* p = n; *p; ++p)
+        if (*p != '_') name.push_back(char(g_ascii_toupper(*p)));
+    if (name == "PRINT") name = "SYSRQ";
+    if (name == "PRIOR") name = "PAGEUP";
+    if (name == "NEXT") name = "PAGEDOWN";
+    if (name == "DEAD_GRAVE") name = "GRAVE";
+    const uint32_t base = dlssnr::BaseKeyCodeFromName(name);
+    if (!base) return 0;
+    uint32_t mods = 0;
+    if (state & GDK_CONTROL_MASK) mods |= dlssnr::kModCtrl;
+    if (state & GDK_ALT_MASK) mods |= dlssnr::kModAlt;
+    if (state & GDK_SHIFT_MASK) mods |= dlssnr::kModShift;
+    if (state & (GDK_SUPER_MASK | GDK_META_MASK)) mods |= dlssnr::kModSuper;
+    return base | mods;
+}
+
+gboolean OnCaptureKey(GtkEventControllerKey* c, guint keyval, guint keycode, GdkModifierType state, gpointer) {
+    if (!g_keyCapture) return FALSE;
+    GdkEvent* ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(c));
+    if (ev && gdk_key_event_is_modifier(ev)) return TRUE;  // wait for the key itself
+    const GdkModifierType mods = GdkModifierType(state & gtk_accelerator_get_default_mod_mask());
+    if (keyval == GDK_KEY_Escape && !mods) {
+        StopKeyCapture();
+        return TRUE;
+    }
+    const uint32_t code = BindingFromKey(c, keyval, keycode, mods);
+    if (!code) {
+        Toast("That key cannot be used in game: try F1-F12, a letter, a digit, or Home/End/Insert/Delete/Page");
+        return TRUE;
+    }
+    GtkWidget* b = g_keyCapture;
+    StopKeyCapture();
+    StoreKey(b, code);
+    ReloadToggleKey();
+    Toast(std::string("Key set: ") + dlssnr::KeyNameFromCode(code));
+    return TRUE;
+}
+
+// A key row: title and help, the binding button, and a button that clears it.
+GtkWidget* KeyRow(Section& s, const char* title, const char* help, intptr_t which, uint32_t current) {
+    GtkWidget* row = Append(s, Titled(adw_action_row_new(), title, help));
+    GtkWidget* b = gtk_button_new_with_label(KeyLabel(current).c_str());
+    gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(b, "Click, then press the key, with Ctrl, Alt, Shift or Super if you want them. "
+                                   "Esc or a second click cancels.");
+    g_object_set_data(G_OBJECT(b), "dlssnr-which", GINT_TO_POINTER(int(which)));
+    g_object_set_data(G_OBJECT(row), "dlssnr-keybtn", b);
+    g_signal_connect(b, "clicked", G_CALLBACK(OnKeyButton), nullptr);
+    GtkWidget* clear = gtk_button_new_from_icon_name("edit-clear-symbolic");
+    gtk_widget_add_css_class(clear, "flat");
+    gtk_widget_set_valign(clear, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(clear, "No key");
+    g_signal_connect(clear, "clicked", G_CALLBACK(OnKeyClear), row);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), b);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), clear);
+    return row;
 }
 
 // ── auto-inject ──
@@ -3031,14 +3127,14 @@ void BuildInspect(GtkWidget* stack) {
         AddBool(s, "Show the OSD", &ShmHeader::osdShown,
                 "The OSD key below does the same in game.\n"
                 "Drawn on every frame, generated ones included. Not on HDR swapchains.");
-        std::vector<const char*> keys{"None"};
-        for (const char* k : kToggleKeys) keys.push_back(k);
-        A.osdKeyRow = Append(s, Titled(ComboRow(keys), "OSD key",
-                                       "Shows and hides the OSD in game. F10 unless you pick another.\n"
-                                       "Same rules as the toggle key (Inspect -> In-game key). Use a different key "
-                                       "for each."));
-        ReloadKeyRow(A.osdKeyRow, A.hdr ? A.hdr->osdKey.load() : 0u);
-        g_signal_connect(A.osdKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(2));
+        A.osdKeyRow = KeyRow(s, "OSD key",
+                             kNativeWindows ? "Shows and hides the OSD in game. F9 unless you pick another.\n"
+                                              "Same rules as the toggle key (Inspect -> In-game key). Use a "
+                                              "different key for each."
+                                            : "Shows and hides the OSD in game. F10 unless you pick another.\n"
+                                              "Same rules as the toggle key (Inspect -> In-game key). Use a "
+                                              "different key for each.",
+                             2, A.hdr ? A.hdr->osdKey.load() : 0u);
     }
     {
         Section s = AddSection(page, "Inspect", "blue", "Tools for looking at what the model does.");
@@ -3082,15 +3178,11 @@ void BuildInspect(GtkWidget* stack) {
                                            "completely: use it for games with anti-cheat."));
         g_signal_connect(A.autoInjectRow, "notify::active", G_CALLBACK(OnAutoInjectSwitch), nullptr);
         A.injectStateRow = ActionRow(s, "Now");
-        std::vector<const char*> keys{"None"};
-        for (const char* k : kToggleKeys) keys.push_back(k);
-        A.injectKeyRow = Append(s, Titled(ComboRow(keys), "Inject key",
-                                          "Wakes the layer in the game you are playing, and puts it back to sleep, "
-                                          "with an INJECTED / ASLEEP label.\n"
-                                          "Same rules as the toggle key (In-game key, below). Use a different key "
-                                          "for each."));
-        ReloadKeyRow(A.injectKeyRow, A.hdr ? A.hdr->injectKey.load() : 0u);
-        g_signal_connect(A.injectKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(3));
+        A.injectKeyRow = KeyRow(s, "Inject key",
+                                "Wakes the layer in the game you are playing, and puts it back to sleep, with an "
+                                "INJECTED / ASLEEP label.\n"
+                                "Same rules as the toggle key (In-game key, below). Use a different key for each.",
+                                3, A.hdr ? A.hdr->injectKey.load() : 0u);
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s inject", A.shmPath.c_str()).c_str());
@@ -3105,30 +3197,27 @@ void BuildInspect(GtkWidget* stack) {
     }
     {
         Section s = AddSection(page, "In-game key", "orange");
-        std::vector<const char*> keys{"None"};
-        for (const char* k : kToggleKeys) keys.push_back(k);
-        A.keyRow = Append(s, Titled(ComboRow(keys), "Toggle key",
+        A.keyRow = KeyRow(s, "Toggle key",
                                     kNativeWindows
                                         ? "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
                                           "Works while the game's window is in front. Not F10: Windows uses it "
                                           "for the menu bar."
                                         : "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
                                           "Works on an X11 or XWayland session, and anywhere you are in the 'input' "
-                                          "group. Not for games presenting through winewayland."));
-        A.compareKeyRow = Append(s, Titled(ComboRow(keys), "Compare key",
+                                          "group. Not for games presenting through winewayland.",
+                                    0, A.hdr ? A.hdr->toggleKey.load() : 0u);
+        A.compareKeyRow = KeyRow(s, "Compare key",
                                            "Switches the compare view: off, or back to the last compare mode used "
                                            "(wipe until one has been), with a COMPARE label.\n"
-                                           "Same rules as the toggle key. Use a different key for each."));
-        A.fgKeyRow = Append(s, Titled(ComboRow(keys), "Frame generation key",
+                                           "Same rules as the toggle key. Use a different key for each.",
+                                 1, A.hdr ? A.hdr->compareKey.load() : 0u);
+        A.fgKeyRow = KeyRow(s, "Frame generation key",
                                       "Switches frame generation between off and 2x, with a FRAME GEN label.\n"
                                       "A game started with frame generation off gets its spare swapchain image only "
                                       "when it recreates its swapchain: if frames are skipped, change the resolution "
                                       "once or restart the game.\n"
-                                      "Same rules as the toggle key. Use a different key for each."));
-        ReloadToggleKey();
-        g_signal_connect(A.keyRow, "notify::selected", G_CALLBACK(OnKeyRow), nullptr);
-        g_signal_connect(A.compareKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(1));
-        g_signal_connect(A.fgKeyRow, "notify::selected", G_CALLBACK(OnKeyRow), GINT_TO_POINTER(4));
+                                      "Same rules as the toggle key. Use a different key for each.",
+                            4, A.hdr ? A.hdr->fgKey.load() : 0u);
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());
@@ -5169,6 +5258,13 @@ void Activate(GtkApplication* app, gpointer) {
     ApplyOpacity(A.opacity);
 
     A.win = adw_application_window_new(app);
+    {
+        // The key rows' capture: while one waits for a key, every key press goes to it first.
+        GtkEventController* keys = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+        g_signal_connect(keys, "key-pressed", G_CALLBACK(OnCaptureKey), nullptr);
+        gtk_widget_add_controller(A.win, keys);
+    }
     gtk_window_set_title(GTK_WINDOW(A.win), "DLSS5-NR-VKLayer Enhanced");
     gtk_window_set_default_size(GTK_WINDOW(A.win), A.gtkW, A.gtkH);
     gtk_widget_set_size_request(A.win, 560, 480);

@@ -69,25 +69,23 @@ bool LooksLikeAKeyboard(int fd) {
 
 }  // namespace
 
-uint32_t KeyCodeFromName(const std::string& name) {
+uint32_t BaseKeyCodeFromName(const std::string& name) {
     if (name.empty()) return 0;
-
-    // A bare number is a Linux key code, so a key with no name here is still reachable.
-    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); }))
-        return uint32_t(std::stoul(name));
-
     std::string upper;
     upper.reserve(name.size());
     for (char c : name) upper.push_back(char(std::toupper((unsigned char) c)));
     if (upper.rfind("KEY_", 0) == 0) upper.erase(0, 4);
-
+    // Names first: "1" is the 1 key, not raw code 1 (Esc).
     for (const auto& k : kKeys) {
         if (upper == k.name) return k.code;
     }
+    // Any other number is a Linux key code, so a key with no name here is still reachable.
+    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); }))
+        return uint32_t(std::stoul(name));
     return 0;
 }
 
-const char* KeyNameFromCode(uint32_t code) {
+const char* BaseKeyNameFromCode(uint32_t code) {
     for (const auto& k : kKeys) {
         if (k.code == code) return k.name;
     }
@@ -237,6 +235,7 @@ bool Hotkeys::OpenX11() {
     // whole point: the layer has no window and the game may not even be an X client.
     unsigned char mask[4] = {};
     mask[XI_RawKeyPress / 8] |= (1u << (XI_RawKeyPress % 8));
+    mask[XI_RawKeyRelease / 8] |= (1u << (XI_RawKeyRelease % 8));  // to know which modifiers are held
     XIEventMask em{};
     em.deviceid = 1;  // XIAllMasterDevices
     em.mask_len = sizeof(mask);
@@ -246,6 +245,29 @@ bool Hotkeys::OpenX11() {
     _xiSelectEvents(_display, (unsigned long) DefaultRootWindow(dpy), &em, 1);
     _xFlush(_display);
     return true;
+}
+
+// The modifier keys, left and right, and the binding bit each one stands for.
+static const struct { uint32_t code; uint32_t mod; } kModKeys[8] = {
+    { KEY_LEFTCTRL, kModCtrl },   { KEY_RIGHTCTRL, kModCtrl },   { KEY_LEFTALT, kModAlt },
+    { KEY_RIGHTALT, kModAlt },    { KEY_LEFTSHIFT, kModShift },  { KEY_RIGHTSHIFT, kModShift },
+    { KEY_LEFTMETA, kModSuper },  { KEY_RIGHTMETA, kModSuper },
+};
+
+// One key event from either backend. Modifiers update what is held; any other key going down is
+// remembered together with the modifiers held at that moment, so Ctrl+N is still Ctrl+N if Ctrl is
+// let go before the next frame asks.
+void Hotkeys::NoteKey(uint32_t code, int value) {
+    for (int i = 0; i < 8; ++i) {
+        if (kModKeys[i].code != code) continue;
+        if (value == 1) _modKeysDown[i] = 1;
+        else if (value == 0) _modKeysDown[i] = 0;
+        _modsHeld = 0;
+        for (int j = 0; j < 8; ++j)
+            if (_modKeysDown[j]) _modsHeld |= kModKeys[j].mod;
+        return;
+    }
+    if (value == 1) _pending.push_back(code | _modsHeld);
 }
 
 // Drains everything the keyboards have to say and remembers which keys went down. Draining rather
@@ -270,8 +292,7 @@ bool Hotkeys::PressedEvdev(uint32_t keyCode) {
             if (n <= 0) break;
             const size_t count = size_t(n) / sizeof(input_event);
             for (size_t i = 0; i < count; ++i) {
-                if (events[i].type == EV_KEY && events[i].value == 1)
-                    _pending.push_back(events[i].code);
+                if (events[i].type == EV_KEY) NoteKey(events[i].code, events[i].value);
             }
             if (n < ssize_t(sizeof(events))) break;
         }
@@ -287,7 +308,7 @@ bool Hotkeys::PressedEvdev(uint32_t keyCode) {
     return true;
 }
 
-// Raw key presses are already edges, so there is no held state to track. The X keycode for an evdev
+// Raw key presses are already edges; releases are read only to know which modifiers are held. The X keycode for an evdev
 // code is that code plus eight on every X server driven by evdev, which is all of them on Linux.
 bool Hotkeys::PressedX11(uint32_t keyCode) {
     if (!_display) return false;
@@ -298,9 +319,9 @@ bool Hotkeys::PressedX11(uint32_t keyCode) {
         XGenericEventCookie* cookie = &event.xcookie;
         if (cookie->type != GenericEvent || cookie->extension != _xiOpcode) continue;
         if (!_xGetEventData(_display, cookie)) continue;
-        if (cookie->evtype == XI_RawKeyPress) {
+        if (cookie->evtype == XI_RawKeyPress || cookie->evtype == XI_RawKeyRelease) {
             const XIRawEvent* raw = (const XIRawEvent*) cookie->data;
-            if (raw->detail >= 8) _pending.push_back(uint32_t(raw->detail) - 8);
+            if (raw->detail >= 8) NoteKey(uint32_t(raw->detail) - 8, cookie->evtype == XI_RawKeyPress ? 1 : 0);
         }
         _xFreeEventData(_display, cookie);
     }
