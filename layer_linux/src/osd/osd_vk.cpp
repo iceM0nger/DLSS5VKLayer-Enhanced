@@ -399,6 +399,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
         _vk->vkCmdPipelineBarrier(cb, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
     };
 
+    GpuMark(cb, "osd: start");
     // New text: into the panel image, after whatever earlier frame was still blending the old one.
     if (_pending >= 0) {
         barrier(_panel, _panelInitialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -420,6 +421,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
         const char* e = getenv("DLSSNR_OSD_STEP");
         return e ? std::atoi(e) : 0;
     }();
+    GpuMark(cb, "osd: panel uploaded");
     if (step == 1) return true;
     const auto backToPresent = [&] {
         barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -447,6 +449,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     blit.dstOffsets[1] = { int32_t(_w), int32_t(_h), 1 };
     _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                         VK_FILTER_NEAREST);
+    GpuMark(cb, "osd: corner read");
     if (step == 2) return backToPresent();
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -455,6 +458,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     _vk->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &_descriptorSets[slot],
                                  0, nullptr);
     _vk->vkCmdDispatch(cb, (_w + 7) / 8, (_h + 7) / 8, 1);
+    GpuMark(cb, "osd: blended");
     if (step == 3) return backToPresent();
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -466,6 +470,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
                         VK_FILTER_NEAREST);
     barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    GpuMark(cb, "osd: done");
     return true;
 }
 

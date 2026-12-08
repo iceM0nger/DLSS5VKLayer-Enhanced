@@ -657,3 +657,9 @@ run before (labels were skipped on HDR, then turned off). The composition, which
 swapchain image through TRANSFER_SRC/DST_OPTIMAL; the overlays used GENERAL for both blits. They now use the
 transfer layouts too. Not yet confirmed on the user's machine. `DLSSNR_OSD_STEP` (1 = panel upload only,
 2 = + read the corner, 3 = + blend, no write back) narrows it down if it still crashes.
+
+The transfer-layout change did not fix it: the device is still lost as soon as the OSD is drawn in Doom
+(though once it stayed up about 7 s). Added VK_NV_device_diagnostic_checkpoints markers around the layer's
+command buffers (sync legs, pipelined pass, overlay submit, each OSD step); NoteVk logs each queue's last
+markers on DEVICE_LOST as `[gpu] ...`. Default on for `_WIN32` while this is chased; remove the default
+once found.

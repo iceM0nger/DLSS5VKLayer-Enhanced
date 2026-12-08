@@ -14,6 +14,12 @@
 
 namespace dlssnr {
 
+// GPU crash markers (VK_NV_device_diagnostic_checkpoints), set by the layer when the extension is on.
+// Each call leaves a marker in the command buffer; after a DEVICE_LOST the layer logs the last ones the
+// GPU reached. The tag must be a string literal: the driver keeps the pointer.
+inline void (*g_gpuMark)(VkCommandBuffer cb, const char* tag) = nullptr;
+inline void GpuMark(VkCommandBuffer cb, const char* tag) { if (g_gpuMark) g_gpuMark(cb, tag); }
+
 struct OsdLine {
     std::string label;   // green, in the left column (a title: the whole line, across both columns)
     std::string value;   // white

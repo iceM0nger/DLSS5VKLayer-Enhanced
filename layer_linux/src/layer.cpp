@@ -835,6 +835,9 @@ struct DeviceChain {
     double repaintNextMs = 0.0;
     bool repaintWasEnabled = true;   // so switching the effect off is itself a change to answer
     bool releaseImages = false;      // VK_EXT_swapchain_maintenance1 was enabled
+    // VK_NV_device_diagnostic_checkpoints, for finding where the GPU was when the device was lost.
+    PFN_vkCmdSetCheckpointNV vkCmdSetCheckpointNV = nullptr;
+    PFN_vkGetQueueCheckpointDataNV vkGetQueueCheckpointDataNV = nullptr;
     std::unordered_map<VkSwapchainKHR, SwapchainState> swapchains;
     std::unordered_map<VkQueue, uint32_t> queueFamilies;
     ShmMap shm;
@@ -1395,6 +1398,19 @@ static bool RestorePresent(DeviceChain* dc, SwapchainState& sc, VkImage swapchai
     }
     return true;
 }
+// GPU crash markers: on by default on Windows while the Doom Eternal DEVICE_LOST is being chased
+// (DLSSNR_CHECKPOINTS=0 turns them off), off on Linux unless DLSSNR_CHECKPOINTS=1.
+static bool CheckpointsWanted() {
+    const char* e = getenv("DLSSNR_CHECKPOINTS");
+    if (e && e[0]) return e[0] == '1';
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+static std::atomic<DeviceChain*> g_markDevice{nullptr};
+
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
     VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
@@ -1445,7 +1461,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                                               VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
 #endif
                                               // The repaint's, for handing an image back unpresented.
-                                              VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME };
+                                              VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
+                                              // GPU crash markers; see CheckpointsWanted.
+                                              VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME };
     constexpr size_t kWantCount = sizeof(kWantExts) / sizeof(kWantExts[0]);
     constexpr size_t kExternalMemoryFd = 1;
     const VkDeviceCreateInfo* effective = pCreateInfo;
@@ -1469,6 +1487,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
         for (size_t k = 0; k < kWantCount; ++k) {
             if (!ic->surfaceMaintenance1 &&
                 !std::strcmp(kWantExts[k], VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
+                continue;
+            if (!CheckpointsWanted() &&
+                !std::strcmp(kWantExts[k], VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
                 continue;
             if (!available[k] || enabled[k]) continue;
             // VK_EXT_external_memory_dma_buf requires this device extension.
@@ -1509,6 +1530,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
             (int) res);
         link->u.pLayerInfo = nextLayerInfo;
         addedSwapMaint = false;
+        effective = pCreateInfo;
         res = create(physicalDevice, pCreateInfo, pAllocator, pDevice);
     }
     if (res != VK_SUCCESS) return res;
@@ -1525,6 +1547,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
     dc->table.next_dpa = next_dpa;
     dc->table.Load(*pDevice);
     dc->releaseImages = addedSwapMaint && dc->vkReleaseSwapchainImagesEXT != nullptr;
+    {
+        bool checkpoints = false;
+        for (uint32_t i = 0; i < effective->enabledExtensionCount && res == VK_SUCCESS; ++i)
+            if (!std::strcmp(effective->ppEnabledExtensionNames[i], VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
+                checkpoints = true;
+        if (checkpoints) {
+            dc->vkCmdSetCheckpointNV = (PFN_vkCmdSetCheckpointNV) next_dpa(*pDevice, "vkCmdSetCheckpointNV");
+            dc->vkGetQueueCheckpointDataNV =
+                (PFN_vkGetQueueCheckpointDataNV) next_dpa(*pDevice, "vkGetQueueCheckpointDataNV");
+        }
+        if (dc->vkCmdSetCheckpointNV && dc->vkGetQueueCheckpointDataNV) {
+            g_markDevice = dc;
+            dlssnr::g_gpuMark = [](VkCommandBuffer cb, const char* tag) {
+                DeviceChain* m = g_markDevice;
+                if (m && m->vkCmdSetCheckpointNV) m->vkCmdSetCheckpointNV(cb, tag);
+            };
+            Log("[layer] GPU crash markers on (VK_NV_device_diagnostic_checkpoints)");
+        }
+    }
     if (!dc->vkQueuePresentKHR || !dc->vkCreateSwapchainKHR || !ic) dc->inert = true;
 
     // Neural Rendering is an NGX feature and the helper only ever creates its own device on an
@@ -2070,10 +2111,36 @@ static bool CreateResources(DeviceChain* dc, SwapchainState& sc, uint32_t family
 //
 // Losing the device also latches the layer inert, because after that point the fail-open path is the
 // only correct one and it costs nothing to take it directly.
+// After a DEVICE_LOST: the last crash markers each queue reached, oldest first. A marker logged at
+// TOP_OF_PIPE only was started but not finished; the GPU died between it and the next one.
+static void LogCheckpoints(DeviceChain* dc) {
+    if (!dc->vkGetQueueCheckpointDataNV) return;
+    std::vector<VkQueue> queues;
+    {
+        // Possibly called with the lock held further up; the queue list only grows at device setup.
+        std::unique_lock<std::mutex> lk(dc->lock, std::try_to_lock);
+        for (const auto& kv : dc->queueFamilies) queues.push_back(kv.first);
+    }
+    for (VkQueue q : queues) {
+        uint32_t n = 0;
+        dc->vkGetQueueCheckpointDataNV(q, &n, nullptr);
+        if (!n) continue;
+        std::vector<VkCheckpointDataNV> data(n);
+        for (auto& d : data) d.sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
+        dc->vkGetQueueCheckpointDataNV(q, &n, data.data());
+        for (uint32_t i = 0; i < n; ++i)
+            Log("[gpu] queue %p: '%s' reached stage %#x", (void*) q,
+                data[i].pCheckpointMarker ? (const char*) data[i].pCheckpointMarker : "?", (unsigned) data[i].stage);
+    }
+}
+
 static bool NoteVk(DeviceChain* dc, VkResult r, const char* what) {
     if (r == VK_SUCCESS) return true;
     if (r == VK_ERROR_DEVICE_LOST) {
-        if (!dc->inert.exchange(true)) Log("[layer] %s -> DEVICE_LOST; layer inert for this device", what);
+        if (!dc->inert.exchange(true)) {
+            Log("[layer] %s -> DEVICE_LOST; layer inert for this device", what);
+            LogCheckpoints(dc);
+        }
         return false;
     }
     static std::atomic<uint32_t> reported{0};
@@ -2522,11 +2589,13 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (dc->vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return;
+        dlssnr::GpuMark(cb, "overlay submit: start");
         if (labelToDraw) {
             labelToDraw->SetHdrMode(OverlayHdrMode(sc));
             labelToDraw->Record(cb, sc.images[pi->pImageIndices[i]], fade);
         }
         if (osd) RecordOsd(dc, sc, cb, sc.images[pi->pImageIndices[i]]);
+        dlssnr::GpuMark(cb, "overlay submit: end");
         if (dc->vkEndCommandBuffer(cb) != VK_SUCCESS) return;
 
         const uint32_t waitCount = *waitsConsumed ? 0u : pi->waitSemaphoreCount;
@@ -2818,6 +2887,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     };
 
     const auto endAndSubmit = [&](VkFence fence) {
+        dlssnr::GpuMark(cb, "sync leg: end");
         if (!NoteVk(dc, dc->vkEndCommandBuffer(cb), "vkEndCommandBuffer")) return false;
         if (!NoteVk(dc, dc->vkQueueSubmit(queue, 1, &si, fence), "vkQueueSubmit")) return false;
         if (waitsConsumed && si.waitSemaphoreCount != 0) *waitsConsumed = true;
@@ -2832,6 +2902,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
 
     // ---- leg 1: the frame the model is shown ----
     if (!NoteVk(dc, dc->vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer")) return false;
+    dlssnr::GpuMark(cb, "sync leg 1: start");
     if (!sc.comp->RecordCapture(cb, swapchainImage, fs)) {
         dc->vkEndCommandBuffer(cb);
         return false;
@@ -2873,6 +2944,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
 
     // ---- leg 2: the answer, composed back ----
     if (!NoteVk(dc, dc->vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer")) return false;
+    dlssnr::GpuMark(cb, "sync leg 2: start");
     if (!sc.comp->RecordCompose(cb, swapchainImage, fs)) {
         dc->vkEndCommandBuffer(cb);
         return false;
@@ -2968,6 +3040,7 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (!NoteVk(dc, dc->vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer")) return false;
+    dlssnr::GpuMark(cb, "pipelined: start");
 
     // Grabbed and encoded every frame: the encode makes the keep, and the keep is the frame the
     // composition works on. Only the send is gated.
@@ -2989,6 +3062,7 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
         }
         sending = true;
     }
+    dlssnr::GpuMark(cb, "pipelined: end");
     if (!NoteVk(dc, dc->vkEndCommandBuffer(cb), "vkEndCommandBuffer")) return false;
 
     // The game's present semaphores are waited on here, by the only submit this frame makes.
