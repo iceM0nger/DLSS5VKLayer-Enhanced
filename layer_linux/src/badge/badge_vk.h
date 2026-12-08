@@ -28,6 +28,8 @@ class BadgeVk : public Shader_Vk {
     ~BadgeVk() override;
 
     bool Usable() const { return CanRender() && _ready; }
+    // What the frame's numbers mean (badge.comp): 0 SDR, 1 HDR10 PQ, 2 scRGB linear.
+    void SetHdrMode(uint32_t mode) { _hdrMode = mode; }
     const char* Reason() const { return _reason; }
 
     // Lays the badge over `image` at the given opacity (0..1). The image must be in
@@ -42,6 +44,7 @@ class BadgeVk : public Shader_Vk {
         uint32_t pad;
     };
     // One dispatch a frame against at most three frames in flight; eight leaves headroom.
+    uint32_t _hdrMode = 0;
     static constexpr uint32_t kSlots = 8;
 
     bool MakeImage(VkFormat format, VkImageUsageFlags usage, VkImage* image, VkDeviceMemory* memory,

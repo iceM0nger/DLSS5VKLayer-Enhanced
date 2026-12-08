@@ -415,7 +415,7 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
 
     const uint32_t slot = _slot;
     _slot = (_slot + 1) % kSlots;
-    Constants c{ _w, _h, 1.0f, 0 };
+    Constants c{ _w, _h, 1.0f, _hdrMode };
     std::memcpy((char*) _mappedConstantBuffer + _slotStride * slot, &c, sizeof(c));
 
     barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT,

@@ -627,3 +627,14 @@ primed `g_injectSeqSeen` only on the path where *it* opened the header, so the f
 session's `injectSeq`/`injectWant=1` as a new round and woke. Priming is now its own flag (`g_injectSeqPrimed`),
 done the first time a sleeping copy looks whoever opened the header, and the swapchain-time read uses the same
 magic/version check as the asleep poll so it can never re-initialise a header from another build.
+
+## Overlays on HDR swapchains (2026-12-08)
+
+The OSD, the badge and the key labels were skipped on any HDR swapchain, because their sRGB colours written
+straight into PQ code would put white at 10000 nits. `badge.comp` (shared by all three) now takes a mode in the
+constant block's spare word (`pad` → `mode`, same size, so no layout change): 0 SDR as before; 1 HDR10 -- the
+overlay is un-premultiplied, linearised, taken from BT.709 to BT.2020, scaled to 203 nits (BT.2408 graphics white)
+and PQ-encoded, then blended in PQ code; 2 scRGB -- linearised and scaled to 203/80. The region round trip
+(swapchain → rgba16f blit → shader → blit back) is unchanged; a blit of a 10-bit UNORM PQ image carries the code
+values through as 0..1. `OverlayHdrMode(sc)` sets the mode before every Record. Blending in PQ code is not exact
+light arithmetic, which only shows on the anti-aliased edges of the text.

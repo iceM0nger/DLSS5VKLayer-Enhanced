@@ -2157,17 +2157,15 @@ static float EnvModFade(double now) {
 
 static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image);
 
+// What the overlays (badge, labels, OSD) are told about the frame's numbers: on HDR they are converted to
+// paper white in the frame's own encoding instead of being skipped (badge.comp).
+static uint32_t OverlayHdrMode(const SwapchainState& sc) {
+    return sc.hdrKind == kHdrPq10 ? 1u : sc.hdrKind == kHdrLinearFp16 ? 2u : 0u;
+}
+
 // Recorded at the end of a compose, into the same command buffer, with the image in PRESENT_SRC.
 static void RecordDlssBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, float fade) {
     if (fade <= 0.0f || sc.badgeOff) return;
-    // An HDR swapchain carries light levels, not display code values: the badge's colours would mean
-    // something else there (PQ white is 10000 nits). Not drawn rather than drawn wrong.
-    if (sc.hdrKind != kHdrNone) {
-        static std::once_flag said;
-        std::call_once(said, [] { Log("[badge] not drawn on an HDR swapchain"); });
-        sc.badgeOff = true;
-        return;
-    }
     if (!sc.badge) {
         if (!dc->instance) { sc.badgeOff = true; return; }
         // Its third line: the in-game keys, as set now (the OSD first, as the newest).
@@ -2190,6 +2188,7 @@ static void RecordDlssBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer
             return;
         }
     }
+    sc.badge->SetHdrMode(OverlayHdrMode(sc));
     sc.badge->Record(cb, image, fade);
 }
 
@@ -2207,6 +2206,7 @@ static void RecordEnvModBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuff
             return;
         }
     }
+    sc.envBadge->SetHdrMode(OverlayHdrMode(sc));
     sc.envBadge->Record(cb, image, fade);
 }
 
@@ -2370,12 +2370,6 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
 // layer passed through, and generated frames alike, so it never blinks.
 static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
     if (!OsdShown(dc) || sc.osdOff) return;
-    if (sc.hdrKind != kHdrNone) {
-        static std::once_flag said;
-        std::call_once(said, [] { Log("[osd] not drawn on an HDR swapchain"); });
-        sc.osdOff = true;
-        return;
-    }
     if (!sc.osd) {
         if (!dc->instance) { sc.osdOff = true; return; }
         const double t0 = NowMs();
@@ -2409,6 +2403,7 @@ static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, V
         sc.osdGraphNextMs = now + 50.0;
         sc.osd->SetGraph(RecentGaps(sc, SwapchainState::kGraphGaps));
     }
+    sc.osd->SetHdrMode(OverlayHdrMode(sc));
     sc.osd->Record(cb, image);
 }
 
@@ -2446,12 +2441,6 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         SwapchainState& sc = sit->second;
         if (!sc.ready || sc.passThrough || !sc.pool || pi->pImageIndices[i] >= sc.images.size()) continue;
         if (!IsPrimary(d, pi->pSwapchains[i])) continue;
-        if (sc.hdrKind != kHdrNone) {
-            static std::once_flag said;
-            std::call_once(said, [] { Log("[badge] toggle label not drawn on an HDR swapchain"); });
-            sc.labelsOff = true;
-            return;
-        }
 
         dlssnr::BadgeVk* labelToDraw = nullptr;
         if (fade > 0.0f && !sc.labelsOff) {
@@ -2500,7 +2489,10 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (dc->vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return;
-        if (labelToDraw) labelToDraw->Record(cb, sc.images[pi->pImageIndices[i]], fade);
+        if (labelToDraw) {
+            labelToDraw->SetHdrMode(OverlayHdrMode(sc));
+            labelToDraw->Record(cb, sc.images[pi->pImageIndices[i]], fade);
+        }
         if (osd) RecordOsd(dc, sc, cb, sc.images[pi->pImageIndices[i]]);
         if (dc->vkEndCommandBuffer(cb) != VK_SUCCESS) return;
 
@@ -3112,7 +3104,10 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     {
         const float fade = ToggleFade(NowMs());
         auto& label = sc.labels[uint32_t(g_labelKind)];
-        if (fade > 0.0f && label && !sc.labelsOff) label->Record(sc.genCb, sc.images[index], fade);
+        if (fade > 0.0f && label && !sc.labelsOff) {
+            label->SetHdrMode(OverlayHdrMode(sc));
+            label->Record(sc.genCb, sc.images[index], fade);
+        }
     }
     RecordOsd(dc, sc, sc.genCb, sc.images[index]);
     dc->vkEndCommandBuffer(sc.genCb);

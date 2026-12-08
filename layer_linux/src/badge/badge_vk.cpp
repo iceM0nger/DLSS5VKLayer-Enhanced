@@ -459,7 +459,7 @@ bool BadgeVk::Record(VkCommandBuffer cb, VkImage image, float fade) {
 
     const uint32_t slot = _slot;
     _slot = (_slot + 1) % kSlots;
-    Constants c{ _w, _h, fade, 0 };
+    Constants c{ _w, _h, fade, _hdrMode };
     std::memcpy((char*) _mappedConstantBuffer + _slotStride * slot, &c, sizeof(c));
 
     // The corner of the finished frame, into the working image. Everything before this on the queue

@@ -29,6 +29,8 @@ class OsdVk : public Shader_Vk {
     ~OsdVk() override;
 
     bool Usable() const { return CanRender() && _ready; }
+    // What the frame's numbers mean (badge.comp): 0 SDR, 1 HDR10 PQ, 2 scRGB linear.
+    void SetHdrMode(uint32_t mode) { _hdrMode = mode; }
     const char* Reason() const { return _reason; }
 
     // New text; uploaded by the next Record. At most kRows lines of kValueCols characters each.
@@ -51,6 +53,7 @@ class OsdVk : public Shader_Vk {
         float fade;
         uint32_t pad;
     };
+    uint32_t _hdrMode = 0;
     static constexpr uint32_t kSlots = 8;
     static constexpr uint32_t kStaging = 4;
 
