@@ -2182,9 +2182,22 @@ static uint32_t OverlayHdrMode(const SwapchainState& sc) {
     return sc.hdrKind == kHdrPq10 ? 1u : sc.hdrKind == kHdrLinearFp16 ? 2u : 0u;
 }
 
+// DLSSNR_HDR_OVERLAY=0: no badge, labels or OSD on an HDR swapchain (the behaviour before they learned HDR).
+static bool HdrOverlaySkipped(const SwapchainState& sc) {
+#ifdef DLSSNR_TEST_NO_HDR_OVERLAY
+    static const bool off = true;
+#else
+    static const bool off = [] {
+        const char* v = getenv("DLSSNR_HDR_OVERLAY");
+        return v && v[0] == '0';
+    }();
+#endif
+    return off && sc.hdrKind != kHdrNone;
+}
+
 // Recorded at the end of a compose, into the same command buffer, with the image in PRESENT_SRC.
 static void RecordDlssBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, float fade) {
-    if (fade <= 0.0f || sc.badgeOff) return;
+    if (fade <= 0.0f || sc.badgeOff || HdrOverlaySkipped(sc)) return;
     if (!sc.badge) {
         if (!dc->instance) { sc.badgeOff = true; return; }
         // Its third line: the in-game keys, as set now (the OSD first, as the newest).
@@ -2388,7 +2401,7 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
 // The OSD over `image` (in PRESENT_SRC, left there), when it is shown. Called for real frames, frames the
 // layer passed through, and generated frames alike, so it never blinks.
 static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
-    if (!OsdShown(dc) || sc.osdOff) return;
+    if (!OsdShown(dc) || sc.osdOff || HdrOverlaySkipped(sc)) return;
     if (!sc.osd) {
         if (!dc->instance) { sc.osdOff = true; return; }
         const double t0 = NowMs();
@@ -2460,6 +2473,7 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         SwapchainState& sc = sit->second;
         if (!sc.ready || sc.passThrough || !sc.pool || pi->pImageIndices[i] >= sc.images.size()) continue;
         if (!IsPrimary(d, pi->pSwapchains[i])) continue;
+        if (HdrOverlaySkipped(sc)) return;
 
         dlssnr::BadgeVk* labelToDraw = nullptr;
         if (fade > 0.0f && !sc.labelsOff) {
