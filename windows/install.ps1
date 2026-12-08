@@ -30,11 +30,12 @@ New-Item -Force $key -ErrorAction SilentlyContinue | Out-Null
 $manifest = Join-Path $dest 'VkLayer_NV_dlssnr.json'
 $auto     = Join-Path $dest 'VkLayer_NV_dlssnr_auto.json'
 New-ItemProperty -Path $key -Name $manifest -Value 0 -PropertyType DWord -Force | Out-Null
+# Without -AutoInject an existing auto-inject entry is left alone: a reinstall (an update) must not turn off
+# what the window turned on. The window's Auto-inject switch, or uninstall.ps1, removes it.
 if ($AutoInject) {
     New-ItemProperty -Path $key -Name $auto -Value 0 -PropertyType DWord -Force | Out-Null
-} else {
-    Remove-ItemProperty -Path $key -Name $auto -ErrorAction SilentlyContinue
 }
+$autoOn = $null -ne (Get-ItemProperty -Path $key -Name $auto -ErrorAction SilentlyContinue)
 
 # The settings window (stage 3), when the package has it: gui\bin\dlssnr_gui.exe with GTK beside it.
 $guiSrc  = Join-Path $src 'gui'
@@ -57,7 +58,7 @@ if (Test-Path (Join-Path $guiSrc 'bin\dlssnr_gui.exe')) {
 
 Write-Host "Installed to $dest"
 Write-Host "Layer registered: $manifest"
-if ($AutoInject) { Write-Host "Auto-inject registered: $auto" }
+if ($autoOn) { Write-Host "Auto-inject is on: $auto" } else { Write-Host "Auto-inject is off (turn it on in the window)" }
 if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'dlssnr\binaries\nvngx_dlssnr.dll'))) {
     Write-Warning "nvngx_dlssnr.dll is not in $env:LOCALAPPDATA\dlssnr\binaries yet; the helper needs it."
 }

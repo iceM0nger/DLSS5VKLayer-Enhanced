@@ -23,6 +23,8 @@ Branch `windows-port` only.
 ### Changed
 - Fixed: on an HDR10 swapchain with the 8-bit model input, the layer rebuilt all its surfaces on every frame and
   the game froze (Doom Eternal on Windows, 3440x1440 HDR). Linux had the same bug.
+- `install.ps1` no longer turns auto-inject off when run again without `-AutoInject` (an update kept the files but
+  silently removed the auto-inject entry, so Inject then found nothing to wake).
 - The digit keys 0-9 now bind by name; "1" used to be read as raw key code 1 (Esc).
 - Windows port, stage 1 (not usable yet): the layer's files, shared memory, log and process lookups go through
   `common/platform.h`, which has Linux and Windows versions. Linux behaviour is unchanged.
