@@ -842,7 +842,10 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     DestroyImage2D(c, img);
     CloseExport(exportFd);
     const bool win32 = Win32Exchange();
-    if ((win32 ? !vkGetMemoryWin32HandleKHR : !vkGetMemoryFdKHR) || !w || !h) return false;
+    if ((win32 ? !vkGetMemoryWin32HandleKHR : !vkGetMemoryFdKHR) || !w || !h) {
+        Log("[fd] %s: no export entry point or empty size", what);
+        return false;
+    }
 
     VkExternalMemoryImageCreateInfo ext{};
     ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
@@ -862,7 +865,10 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     // always used, and is left alone there.)
     ci.sharingMode = win32 ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(c.device, &ci, nullptr, &img.image) != VK_SUCCESS) return false;
+    if (vkCreateImage(c.device, &ci, nullptr, &img.image) != VK_SUCCESS) {
+        Log("[fd] %s: vkCreateImage failed (%ux%u format %d)", what, w, h, int(fmt));
+        return false;
+    }
     img.format = fmt;
     img.width = w;
     img.height = h;
@@ -885,6 +891,7 @@ static bool CreateExportable(VkCtx& c, GpuImage& img, int& exportFd, uint32_t w,
     mai.memoryTypeIndex = type;
     if (vkAllocateMemory(c.device, &mai, nullptr, &img.memory) != VK_SUCCESS ||
         vkBindImageMemory(c.device, img.image, img.memory, 0) != VK_SUCCESS) {
+        Log("[fd] %s: exportable memory could not be allocated or bound", what);
         DestroyImage2D(c, img);
         return false;
     }
@@ -3387,6 +3394,14 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     const bool fdAnswer = wantFdAnswer && EnsureAnswerOut(ns.vk, shm.hdr, w, h, xferFmt);
     bool genReady = false;  // the generated frame went into the layer's image with this answer
     if (wantFdAnswer && !fdAnswer) return false;
+    if (generated && !fdAnswer) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            Log("[mfg] the answer is not on the GPU-to-GPU path (layer echo %u, helper seq %u), so neither is the "
+                "generated frame", shm.hdr->layerAnswerSeq.load(), ns.vk.answerSeq);
+        }
+    }
     if (fdAnswer) {
         if (!BeginCmd(ns.vk.cmdScratch)) return false;
         VkCommandBuffer cb = ns.vk.cmdScratch;
@@ -3435,8 +3450,21 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
 
         // The generated frame, in the same submit and handed over the same way, when the layer holds
         // the image it goes into. Its corner of the frame generation surface is this frame's size.
-        if (generated && EnsureGenOut(ns.vk, shm.hdr, w, h, VK_FORMAT_R8G8B8A8_UNORM) &&
-            shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
+        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        {
+            // Once per change: why a generated frame does or does not take the GPU-to-GPU path.
+            static uint32_t lastState = ~0u;
+            const uint32_t layerSeq = shm.hdr->layerGenSeq.load();
+            const uint32_t state = (generated ? 1u : 0u) | (genOutOk ? 2u : 0u) |
+                                   (layerSeq == ns.vk.genSeq ? 4u : 0u) | (layerSeq ? 8u : 0u);
+            if (generated && state != lastState) {
+                lastState = state;
+                Log("[mfg] generated frame path: image %s, layer holds seq %u, helper seq %u -> %s",
+                    genOutOk ? "exported" : "NOT exported", layerSeq, ns.vk.genSeq,
+                    genOutOk && layerSeq == ns.vk.genSeq ? "GPU to GPU" : "shared memory");
+            }
+        }
+        if (genOutOk && shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
             VkAccessFlags gA;
             VkPipelineStageFlags gS;
             SrcAccessForLayout(ns.fgInterp.layout, &gA, &gS);

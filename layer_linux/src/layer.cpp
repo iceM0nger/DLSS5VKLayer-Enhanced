@@ -2772,6 +2772,9 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
             const int fd = AdoptPeerFd(hdr->genPid.load(), hdr->genFd.load());
             if (fd >= 0 && sc.comp->ImportGeneratedFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
                 dc->genSeqSeen = gs;
+            else if (static std::atomic<int> said{0}; said.fetch_add(1) < 5)
+                Log("[mfg] could not import the helper's generated-frame image (seq %u, handle %s)", gs,
+                    fd >= 0 ? "opened" : "NOT opened");
         } else if (!gs) {
             dc->genSeqSeen = 0;
         }
