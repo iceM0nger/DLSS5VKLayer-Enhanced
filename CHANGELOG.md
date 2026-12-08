@@ -89,6 +89,7 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
 ### Fixed
 
 - GPU crash markers (VK_NV_device_diagnostic_checkpoints): after a DEVICE_LOST the log lists the last layer step the GPU reached. On by default on Windows for now (`DLSSNR_CHECKPOINTS=0` off), opt-in on Linux (`=1`).
+- OSD and toggle labels never blit the swapchain image any more: its corner is copied into an image of the same format, converted there, and copied back (as the composition does). The GPU markers showed Doom Eternal losing the device on the blit out of its swapchain image.
 - OSD and toggle labels: the swapchain image is now blitted in the transfer layouts (as the composition does) instead of GENERAL. Attempt at the Doom Eternal DEVICE_LOST on F9 (Windows, NVIDIA). `DLSSNR_OSD_STEP=1/2/3` stops the OSD after a given step, for testing.
 - Rearrange mode: a row dropped on a text box no longer types its internal name into the box. This happened to
   the chiaki-ng size and the runner path.

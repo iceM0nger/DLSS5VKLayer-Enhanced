@@ -140,7 +140,9 @@ OsdVk::OsdVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice devi
                    &_panelMem, &_panelView) ||
         !MakeImage(VK_FORMAT_R16G16B16A16_SFLOAT,
                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                   &_region, &_regionMem, &_regionView)) {
+                   &_region, &_regionMem, &_regionView) ||
+        !MakeImage(swapchainFormat, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &_corner,
+                   &_cornerMem, nullptr)) {
         _reason = "images";
         return;
     }
@@ -200,6 +202,8 @@ OsdVk::~OsdVk() {
     if (_regionView) _vk->vkDestroyImageView(_device, _regionView, nullptr);
     if (_region) _vk->vkDestroyImage(_device, _region, nullptr);
     if (_regionMem) _vk->vkFreeMemory(_device, _regionMem, nullptr);
+    if (_corner) _vk->vkDestroyImage(_device, _corner, nullptr);
+    if (_cornerMem) _vk->vkFreeMemory(_device, _cornerMem, nullptr);
     for (uint32_t i = 0; i < kStaging; ++i) {
         if (_stagingMap[i]) _vk->vkUnmapMemory(_device, _stagingMem[i]);
         if (_staging[i]) _vk->vkDestroyBuffer(_device, _staging[i], nullptr);
@@ -232,6 +236,7 @@ bool OsdVk::MakeImage(VkFormat format, VkImageUsageFlags usage, VkImage* image, 
     ai.memoryTypeIndex = type;
     if (_vk->vkAllocateMemory(_device, &ai, nullptr, memory) != VK_SUCCESS) return false;
     if (_vk->vkBindImageMemory(_device, *image, *memory, 0) != VK_SUCCESS) return false;
+    if (!view) return true;  // a transfer-only image has no view
     VkImageViewCreateInfo vi{};
     vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     vi.image = *image;
@@ -447,7 +452,23 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     blit.srcOffsets[1] = { _x + int32_t(_w), _y + int32_t(_h), 1 };
     blit.dstOffsets[0] = { 0, 0, 0 };
     blit.dstOffsets[1] = { int32_t(_w), int32_t(_h), 1 };
-    _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+    // Copied out of the swapchain image, then blitted (converted) between the layer's own images.
+    VkImageCopy copy{};
+    copy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    copy.srcOffset = { _x, _y, 0 };
+    copy.extent = { _w, _h, 1 };
+    barrier(_corner, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    _vk->vkCmdCopyImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _corner, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1, &copy);
+    barrier(_corner, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    GpuMark(cb, "osd: corner copied");
+    blit.srcOffsets[0] = { 0, 0, 0 };
+    blit.srcOffsets[1] = { int32_t(_w), int32_t(_h), 1 };
+    _vk->vkCmdBlitImage(cb, _corner, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                         VK_FILTER_NEAREST);
     GpuMark(cb, "osd: corner read");
     if (step == 2) return backToPresent();
@@ -463,11 +484,20 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     std::swap(blit.srcOffsets, blit.dstOffsets);
+    barrier(_corner, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, _corner, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                        VK_FILTER_NEAREST);
+    barrier(_corner, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
     barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
-    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                        VK_FILTER_NEAREST);
+    std::swap(copy.srcOffset, copy.dstOffset);
+    _vk->vkCmdCopyImage(cb, _corner, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        1, &copy);
     barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     GpuMark(cb, "osd: done");

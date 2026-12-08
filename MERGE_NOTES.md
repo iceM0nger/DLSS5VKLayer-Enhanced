@@ -663,3 +663,9 @@ The transfer-layout change did not fix it: the device is still lost as soon as t
 command buffers (sync legs, pipelined pass, overlay submit, each OSD step); NoteVk logs each queue's last
 markers on DEVICE_LOST as `[gpu] ...`. Default on for `_WIN32` while this is chased; remove the default
 once found.
+
+Markers result: `osd: panel uploaded` reached BOTTOM_OF_PIPE, `osd: corner read` never started, so the device
+died on vkCmdBlitImage out of Doom's swapchain image (vkcube's is fine). The composition only ever copies
+to and from the swapchain (CopyWholeImage blits only when the working format differs). The OSD and BadgeVk
+now copy the corner into `_corner` (swapchain format, transfer-only, no view), blit `_corner` <-> the
+rgba16f region, and copy back. Not yet confirmed on the user's machine.
