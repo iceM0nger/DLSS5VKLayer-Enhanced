@@ -648,3 +648,12 @@ Windows the repaint's acquire hands out an image whose fence only signals once t
 two wait on each other. The repaint thread still runs (it carries the inject heartbeat the window reads) but
 skips the repaint itself on `_WIN32` unless `DLSSNR_IDLE_REPAINT=1`. Lost on Windows: a paused game's still
 picture is not re-composed when a setting changes.
+
+## OSD/labels blit in transfer layouts (2026-12-08)
+
+F9 in Doom Eternal (Windows, NVIDIA, SDR and HDR, NVML on or off) lost the device within a second of
+"[osd] built", while the same OSD runs in vkcube on the same machine. In Doom the label/OSD submit had never
+run before (labels were skipped on HDR, then turned off). The composition, which works in Doom, moves the
+swapchain image through TRANSFER_SRC/DST_OPTIMAL; the overlays used GENERAL for both blits. They now use the
+transfer layouts too. Not yet confirmed on the user's machine. `DLSSNR_OSD_STEP` (1 = panel upload only,
+2 = + read the corner, 3 = + blend, no write back) narrows it down if it still crashes.

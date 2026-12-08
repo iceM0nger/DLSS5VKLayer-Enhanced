@@ -464,9 +464,10 @@ bool BadgeVk::Record(VkCommandBuffer cb, VkImage image, float fade) {
 
     // The corner of the finished frame, into the working image. Everything before this on the queue
     // -- the composition's copy into the swapchain image -- is waited for.
-    barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // The swapchain image in the transfer layouts the composition uses, not GENERAL: some games'
+    // swapchains (Doom Eternal on NVIDIA under Windows) lose the device when blitted in GENERAL.
+    barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     barrier(_region, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkImageBlit blit{};
@@ -476,7 +477,7 @@ bool BadgeVk::Record(VkCommandBuffer cb, VkImage image, float fade) {
     blit.srcOffsets[1] = { _x + int32_t(_w), _y + int32_t(_h), 1 };
     blit.dstOffsets[0] = { 0, 0, 0 };
     blit.dstOffsets[1] = { int32_t(_w), int32_t(_h), 1 };
-    _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+    _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                         VK_FILTER_NEAREST);
 
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -491,10 +492,13 @@ bool BadgeVk::Record(VkCommandBuffer cb, VkImage image, float fade) {
 
     // And back, then hand the image to the present as the composition would have.
     std::swap(blit.srcOffsets, blit.dstOffsets);
-    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                         VK_FILTER_NEAREST);
-    barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     return true;
 }
 

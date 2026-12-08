@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -413,14 +414,28 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
         _pending = -1;
     }
 
+    // DLSSNR_OSD_STEP, for finding which step a driver objects to: 1 stops after the panel upload,
+    // 2 after reading the frame's corner, 3 after the blend; unset or 0 draws the whole OSD.
+    static const int step = [] {
+        const char* e = getenv("DLSSNR_OSD_STEP");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (step == 1) return true;
+    const auto backToPresent = [&] {
+        barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                VK_ACCESS_TRANSFER_READ_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        return true;
+    };
+
     const uint32_t slot = _slot;
     _slot = (_slot + 1) % kSlots;
     Constants c{ _w, _h, 1.0f, _hdrMode };
     std::memcpy((char*) _mappedConstantBuffer + _slotStride * slot, &c, sizeof(c));
 
-    barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT,
-            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // The swapchain image in the transfer layouts the composition uses, not GENERAL: some games'
+    // swapchains (Doom Eternal on NVIDIA under Windows) lose the device when blitted in GENERAL.
+    barrier(image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     barrier(_region, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkImageBlit blit{};
@@ -430,8 +445,9 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     blit.srcOffsets[1] = { _x + int32_t(_w), _y + int32_t(_h), 1 };
     blit.dstOffsets[0] = { 0, 0, 0 };
     blit.dstOffsets[1] = { int32_t(_w), int32_t(_h), 1 };
-    _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+    _vk->vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _region, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
                         VK_FILTER_NEAREST);
+    if (step == 2) return backToPresent();
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -439,13 +455,17 @@ bool OsdVk::Record(VkCommandBuffer cb, VkImage image) {
     _vk->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &_descriptorSets[slot],
                                  0, nullptr);
     _vk->vkCmdDispatch(cb, (_w + 7) / 8, (_h + 7) / 8, 1);
+    if (step == 3) return backToPresent();
     barrier(_region, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     std::swap(blit.srcOffsets, blit.dstOffsets);
-    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT);
+    _vk->vkCmdBlitImage(cb, _region, VK_IMAGE_LAYOUT_GENERAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                         VK_FILTER_NEAREST);
-    barrier(image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     return true;
 }
 

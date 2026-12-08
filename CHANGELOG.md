@@ -87,6 +87,8 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
 ### Fixed
+
+- OSD and toggle labels: the swapchain image is now blitted in the transfer layouts (as the composition does) instead of GENERAL. Attempt at the Doom Eternal DEVICE_LOST on F9 (Windows, NVIDIA). `DLSSNR_OSD_STEP=1/2/3` stops the OSD after a given step, for testing.
 - Rearrange mode: a row dropped on a text box no longer types its internal name into the box. This happened to
   the chiaki-ng size and the runner path.
 - Streaming window: the size has a button that puts it back to 1920x1080. A size that cannot be read is replaced
