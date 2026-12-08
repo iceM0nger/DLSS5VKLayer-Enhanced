@@ -2801,8 +2801,20 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     // this frame writes and composes from are the same decision, not two that must agree. The
     // echo names the export sequence this process holds a reference at, so the helper reads the
     // fd path only for the very image the layer imported -- not a stale one behind a restart.
+    // The answer rides the imported image whenever there is one. This used to read its own flag back
+    // (SetAnswerViaFd(AnswerViaFd())), and the flag starts false, so it never came on: every answer
+    // went through shared memory, and with it every generated frame (the helper only sends those the
+    // GPU way alongside a GPU-way answer). DLSSNR_ANSWER_FD=0 keeps the old shared-memory answer.
+    static const bool answerFdAllowed = [] {
+        const char* v = getenv("DLSSNR_ANSWER_FD");
+        return !(v && v[0] == '0');
+    }();
+    sc.comp->SetAnswerViaFd(answerFdAllowed);
     const bool answerViaFd = sc.comp->AnswerViaFd();
-    sc.comp->SetAnswerViaFd(answerViaFd);
+    if (answerViaFd) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) Log("[comp] answers now come back GPU to GPU (imported image)");
+    }
     if (dc->shm.hdr) {
         dc->shm.hdr->layerProxySeq.store(sc.comp->ProxyActive() ? dc->proxySeqSeen : 0u);
         dc->shm.hdr->layerAnswerSeq.store(answerViaFd ? dc->answerSeqSeen : 0u);

@@ -703,3 +703,12 @@ export sequences at 1, and Ensure*Out only restates pid/fd when the header's seq
 found "1" already there and skipped it. Sequences now start at NextExportSeq's per-run base (pid and clock
 mixed), and the header is also restated when its pid is not this process. The layer then sees a new
 sequence and imports afresh, including across a helper restart in the same game session.
+
+After the sequence fix the proxy and answer import (fast proxy), but the helper still logs "layer echo 0"
+for the answer. layer.cpp did `answerViaFd = AnswerViaFd(); SetAnswerViaFd(answerViaFd);`, and
+AnswerViaFd() requires `_answerViaFd`, which starts false -- a latch that can never close. Present since
+03366ae (zero-copy). Now the flag is set from DLSSNR_ANSWER_FD (default on) every frame and AnswerViaFd()
+decides. This turns on a path that has never run (composition.cpp dmaAnswer branches, helper fdAnswer
+branch with its FOREIGN acquire/release). The helper only puts generated frames on the GPU path inside the
+fdAnswer branch, so FG depended on this too. FG also hung right after its first generated frame through
+shared memory in this run (log ends there); not explained yet.
