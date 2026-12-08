@@ -13,6 +13,24 @@
 
 namespace dlssnr {
 
+// How a swapchain format's pixels sit in memory, for the overlays' raw-copy path (badge.comp's `pack`):
+// 0 RGBA8 (R in the low byte), 1 BGRA8, 2 A2B10G10R10, 3 A2R10G10B10, 4 RGBA16F. -1 for a format the
+// overlays cannot draw on. *srgb is set for the _SRGB formats; *bytes is the size of one pixel.
+inline int OverlayPack(VkFormat f, uint32_t* srgb, uint32_t* bytes) {
+    *srgb = 0;
+    *bytes = 4;
+    switch (f) {
+        case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: *srgb = 1; return 0;
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return 0;
+        case VK_FORMAT_B8G8R8A8_SRGB: *srgb = 1; return 1;
+        case VK_FORMAT_B8G8R8A8_UNORM: return 1;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 2;
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return 3;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: *bytes = 8; return 4;
+        default: return -1;
+    }
+}
+
 // Matches NVSDK_NGX_ImageViewInfo_VK, as it does upstream, so an image described here can be handed
 // straight to NGX by anything that later wants to.
 struct VkImageInfo {

@@ -1,7 +1,8 @@
 #version 450
-// The "DLSS5-VKLayer active" badge, the in-game labels and the OSD. The layer blits the corner of the
-// frame it covers into `region` (rgba16f), this pass lays the overlay over it, and the layer blits it
-// back. The overlay is premultiplied sRGB, so on an SDR frame "over" is one multiply-add, scaled as a
+// The "DLSS5-VKLayer active" badge, the in-game labels and the OSD. The layer copies the corner of the
+// frame it covers, as raw bits, into the `region` buffer; this pass unpacks each pixel, lays the overlay
+// over it, packs it again, and the layer copies it back. No blits: Doom Eternal (Windows, NVIDIA) lost
+// the device on any blit out of its swapchain format. The overlay is premultiplied sRGB, so on an SDR frame "over" is one multiply-add, scaled as a
 // whole by the fade.
 //
 // `mode` says what the frame's numbers mean, so the overlay lands at a sane brightness on HDR too:
@@ -15,9 +16,11 @@ layout(binding = 0) uniform Constants {
     uint height;
     float fade;
     uint mode;
+    uint pack;   // 0 RGBA8 (R in the low byte), 1 BGRA8, 2 A2B10G10R10, 3 A2R10G10B10, 4 RGBA16F (two words)
+    uint srgb;   // the swapchain format is _SRGB: unpacked to linear and packed back, as a blit would
 } c;
 layout(binding = 1, rgba8) uniform readonly image2D badge;
-layout(binding = 2, rgba16f) uniform image2D region;
+layout(std430, binding = 2) buffer Region { uint px[]; } region;
 
 // Graphics white on an HDR display (ITU-R BT.2408).
 const float kPaperWhiteNits = 203.0;
@@ -25,6 +28,46 @@ const float kPaperWhiteNits = 203.0;
 vec3 SrgbToLinear(vec3 v) {
     v = clamp(v, 0.0, 1.0);
     return mix(v / 12.92, pow((v + 0.055) / 1.055, vec3(2.4)), greaterThan(v, vec3(0.04045)));
+}
+
+vec3 LinearToSrgb(vec3 v) {
+    v = clamp(v, 0.0, 1.0);
+    return mix(v * 12.92, 1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, greaterThan(v, vec3(0.0031308)));
+}
+
+vec4 Load(uint i) {
+    if (c.pack == 4u)
+        return vec4(unpackHalf2x16(region.px[2u * i]), unpackHalf2x16(region.px[2u * i + 1u]));
+    const uint w = region.px[i];
+    vec4 v;
+    if (c.pack <= 1u) {
+        v = unpackUnorm4x8(w);
+        if (c.pack == 1u) v = v.bgra;
+    } else {
+        v = vec4(float(w & 1023u) / 1023.0, float((w >> 10) & 1023u) / 1023.0, float((w >> 20) & 1023u) / 1023.0,
+                 float(w >> 30) / 3.0);
+        if (c.pack == 3u) v.rgb = v.bgr;
+    }
+    if (c.srgb != 0u) v.rgb = SrgbToLinear(v.rgb);
+    return v;
+}
+
+void Store(uint i, vec4 v) {
+    if (c.pack == 4u) {
+        region.px[2u * i] = packHalf2x16(v.rg);
+        region.px[2u * i + 1u] = packHalf2x16(v.ba);
+        return;
+    }
+    if (c.srgb != 0u) v.rgb = LinearToSrgb(v.rgb);
+    v = clamp(v, 0.0, 1.0);
+    if (c.pack <= 1u) {
+        if (c.pack == 1u) v = v.bgra;
+        region.px[i] = packUnorm4x8(v);
+        return;
+    }
+    if (c.pack == 3u) v.rgb = v.bgr;
+    const uvec4 q = uvec4(round(v * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+    region.px[i] = q.r | (q.g << 10) | (q.b << 20) | (q.a << 30);
 }
 
 vec3 LinearToPq(vec3 nits) {
@@ -38,12 +81,13 @@ void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(c.width) || p.y >= int(c.height)) return;
     const vec4 b = imageLoad(badge, p) * c.fade;
-    const vec4 d = imageLoad(region, p);
+    if (b.a <= 0.0) return;   // nothing over this pixel: its bits stay exactly as they were
+    const uint i = uint(p.y) * c.width + uint(p.x);
+    const vec4 d = Load(i);
     if (c.mode == 0u) {
-        imageStore(region, p, vec4(b.rgb + d.rgb * (1.0 - b.a), d.a));
+        Store(i, vec4(b.rgb + d.rgb * (1.0 - b.a), d.a));
         return;
     }
-    if (b.a <= 0.0) return;
     const vec3 lin709 = SrgbToLinear(b.rgb / b.a);
     vec3 col;
     if (c.mode == 1u) {
@@ -54,5 +98,5 @@ void main() {
     } else {
         col = lin709 * (kPaperWhiteNits / 80.0);
     }
-    imageStore(region, p, vec4(col * b.a + d.rgb * (1.0 - b.a), d.a));
+    Store(i, vec4(col * b.a + d.rgb * (1.0 - b.a), d.a));
 }

@@ -57,7 +57,9 @@ class OsdVk : public Shader_Vk {
         uint32_t width;
         uint32_t height;
         float fade;
-        uint32_t pad;
+        uint32_t mode;
+        uint32_t pack;
+        uint32_t srgb;
     };
     uint32_t _hdrMode = 0;
     static constexpr uint32_t kSlots = 8;
@@ -87,14 +89,10 @@ class OsdVk : public Shader_Vk {
     VkImage _panel = VK_NULL_HANDLE;
     VkDeviceMemory _panelMem = VK_NULL_HANDLE;
     VkImageView _panelView = VK_NULL_HANDLE;
-    VkImage _region = VK_NULL_HANDLE;
-    VkDeviceMemory _regionMem = VK_NULL_HANDLE;
-    VkImageView _regionView = VK_NULL_HANDLE;
-    // The swapchain's corner in the swapchain's own format. The swapchain image is only ever copied
-    // to and from (as the composition does); the format change is a blit between the layer's own
-    // images. Blitting the swapchain image itself lost the device in Doom Eternal (Windows, NVIDIA).
-    VkImage _corner = VK_NULL_HANDLE;
-    VkDeviceMemory _cornerMem = VK_NULL_HANDLE;
+    // The corner of the frame, raw bits in the swapchain's own layout (see badge.comp).
+    VkBuffer _regionBuf = VK_NULL_HANDLE;
+    VkDeviceMemory _regionBufMem = VK_NULL_HANDLE;
+    uint32_t _pack = 0, _srgb = 0, _pixelBytes = 4;
     VkBuffer _staging[kStaging] = {};
     VkDeviceMemory _stagingMem[kStaging] = {};
     void* _stagingMap[kStaging] = {};

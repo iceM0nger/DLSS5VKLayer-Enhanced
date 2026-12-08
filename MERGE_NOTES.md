@@ -669,3 +669,11 @@ died on vkCmdBlitImage out of Doom's swapchain image (vkcube's is fine). The com
 to and from the swapchain (CopyWholeImage blits only when the working format differs). The OSD and BadgeVk
 now copy the corner into `_corner` (swapchain format, transfer-only, no view), blit `_corner` <-> the
 rgba16f region, and copy back. Not yet confirmed on the user's machine.
+
+Second markers result: `osd: corner copied` finished, so the copy out of the swapchain is fine, and the
+device died on the blit from `_corner` (swapchain format) into the rgba16f region, i.e. a blit between the
+layer's own images. Any blit from Doom's swapchain format is unsafe there. The overlays now use no blits:
+vkCmdCopyImageToBuffer into `_regionBuf` (storage buffer, w*h*4 or *8 bytes), badge.comp unpacks/packs per
+`OverlayPack` (shader_vk.h: pack 0 RGBA8, 1 BGRA8, 2 A2B10G10R10, 3 A2R10G10B10, 4 RGBA16F; srgb flag),
+skips pixels the overlay does not cover, and vkCmdCopyBufferToImage back. `_corner` and the rgba16f region
+image are gone; the format check is now "a format OverlayPack knows". Constants grew `pack`, `srgb`.

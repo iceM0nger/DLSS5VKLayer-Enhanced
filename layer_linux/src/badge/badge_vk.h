@@ -41,7 +41,9 @@ class BadgeVk : public Shader_Vk {
         uint32_t width;
         uint32_t height;
         float fade;
-        uint32_t pad;
+        uint32_t mode;
+        uint32_t pack;
+        uint32_t srgb;
     };
     // One dispatch a frame against at most three frames in flight; eight leaves headroom.
     uint32_t _hdrMode = 0;
@@ -82,14 +84,10 @@ class BadgeVk : public Shader_Vk {
     VkImage _badge = VK_NULL_HANDLE;
     VkDeviceMemory _badgeMem = VK_NULL_HANDLE;
     VkImageView _badgeView = VK_NULL_HANDLE;
-    VkImage _region = VK_NULL_HANDLE;
-    VkDeviceMemory _regionMem = VK_NULL_HANDLE;
-    VkImageView _regionView = VK_NULL_HANDLE;
-    // The swapchain's corner in the swapchain's own format. The swapchain image is only ever copied
-    // to and from (as the composition does); the format change is a blit between the layer's own
-    // images. Blitting the swapchain image itself lost the device in Doom Eternal (Windows, NVIDIA).
-    VkImage _corner = VK_NULL_HANDLE;
-    VkDeviceMemory _cornerMem = VK_NULL_HANDLE;
+    // The corner of the frame, raw bits in the swapchain's own layout (see badge.comp).
+    VkBuffer _regionBuf = VK_NULL_HANDLE;
+    VkDeviceMemory _regionBufMem = VK_NULL_HANDLE;
+    uint32_t _pack = 0, _srgb = 0, _pixelBytes = 4;
     VkBuffer _staging = VK_NULL_HANDLE;
     VkDeviceMemory _stagingMem = VK_NULL_HANDLE;
     bool _uploaded = false;
