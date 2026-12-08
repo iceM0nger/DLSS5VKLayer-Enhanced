@@ -86,4 +86,4 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
   in 1.2 ms, NVML init 10 ms, no slow present; vkcube simply stopped presenting): F10 is Windows' menu key and
   vkcube's window entered menu mode. With `DLSSNR_OSD_KEY=F9` nothing froze. `ShmInitDefaults` now picks F9 on native
   Windows (`ShmNativeWindows()`: `_WIN32` and no Wine `wine_get_version`), F10 elsewhere. An existing `shm.bin`
-  keeps its key until it is deleted with the helper stopped.
+  keeps its key until it is deleted with the helper stopped. **Confirmed in the VM: F9 toggles the OSD, no freeze.**

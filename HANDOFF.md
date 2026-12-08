@@ -52,7 +52,8 @@ Linux only. Do not port it.**
   - It turns dma-buf off unless `DLSSNR_DMABUF=1` is set.
 - **Windows port:** stage 1 **works in the VM** (2026-12-08): vkcube with the layer, the helper running natively, the
   model answering through shared memory, badge NEURAL RENDERING ACTIVE. Not tried yet: F10 OSD, a real game, frame
-  generation, the inject key. See the 2026-12-08 entries in `WINDOWS_PORT.md`.
+  generation, the inject key. The OSD works, on **F9** by default on Windows (F10 is Windows' menu key). See the
+  2026-12-08 entries in `WINDOWS_PORT.md`.
 - Frame generation 3x/4x needs a faster monitor than the user's 165 Hz one to be useful (an AW3426DW may come).
 
 ## Test environment
@@ -85,7 +86,7 @@ toolchains too, so check before promising a build.
 
 ## Next steps (Windows port, from `WINDOWS_PORT.md`)
 
-Stage 1's code is done and **the first VM test passed** (vkcube). Remaining checks before stage 2: F10 OSD, a real
+Stage 1's code is done and **the first VM test passed** (vkcube, OSD on F9). Remaining checks before stage 2: a real
 Vulkan game, frame generation 2x, the inject key. A cloud session can build the Windows files and send them as a zip
 (the user downloads it in the VM), or the user builds on Linux. The steps, for reference:
 
