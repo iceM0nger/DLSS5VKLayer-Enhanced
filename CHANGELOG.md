@@ -10,6 +10,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- A watchdog: when the game freezes inside the layer, the layer log says every few seconds where
+  (`[watchdog] present stuck for ... ms: ...`). `DLSSNR_WATCHDOG=0` turns it off.
 - The OSD, the DLSS5 badge and the in-game key labels are drawn on HDR games too (HDR10 and scRGB swapchains),
   at the standard HDR "paper white" of 203 nits. They used to be skipped on HDR.
 - In-game keys can be combinations (confirmed working on Windows): Ctrl, Alt, Shift and Super with any key (Ctrl+Alt+N, Shift+F5). In the GTK

@@ -124,6 +124,21 @@ static inline double NowMs() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Where each kind of call is right now, for the watchdog: a game frozen inside the layer logs nothing
+// on its own, so a thread reports any of these that has not moved for two seconds. Off with
+// DLSSNR_WATCHDOG=0.
+struct StageMark {
+    const char* kind;
+    std::atomic<const char*> what{nullptr};
+    std::atomic<double> since{0.0};
+};
+static StageMark g_stPresent{"present"}, g_stAcquire{"acquire"}, g_stSubmit{"submit"};
+static inline void Stage(StageMark& m, const char* what) {
+    m.since.store(NowMs(), std::memory_order_relaxed);
+    m.what.store(what, std::memory_order_relaxed);
+}
+static void StartWatchdog();
+
 static inline void CpuYield() {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
@@ -2689,6 +2704,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     // than at the end of that frame keeps the game thread out of the GPU's way for the whole of the
     // helper's round trip. The capture pair that compose recorded lands with it.
     if (sc.leg2Pending) {
+        Stage(g_stPresent, "waiting for the previous frame's compose (leg 2 fence)");
         if (!NoteVk(dc, dc->vkWaitForFences(d, 1, &sc.fenceLeg2, VK_TRUE, UINT64_MAX),
                     "vkWaitForFences(leg2)"))
             return false;
@@ -2989,6 +3005,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         return true;
     };
     const auto waitAndReset = [&](VkFence fence) {
+        Stage(g_stPresent, "waiting for a sync leg fence");
         if (!NoteVk(dc, dc->vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences"))
             return false;
         dc->vkResetFences(d, 1, &fence);
@@ -3011,6 +3028,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     const double tCapture = time ? NowMs() : 0.0;
 
     // ---- the round trip ----
+    Stage(g_stPresent, "waiting for the helper's answer");
     if (!ShmProcessFrame(dc->shm, sc.comp->ModelWidth(), sc.comp->ModelHeight(), sc.comp->ModelBytes(),
                          sc.comp->ProxyPixels(), sc.comp->ModelPixels(), sc.comp->ProxyActive(),
                          answerViaFd, sc.comp->HdrProxyActive())) {
@@ -3102,6 +3120,7 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
     const uint32_t slot = sc.ringSlot;
     sc.ringSlot = (slot + 1) % SwapchainState::kRing;
     if (sc.ringSubmitted[slot]) {
+        Stage(g_stPresent, "waiting for a pipelined ring fence");
         if (!NoteVk(dc, dc->vkWaitForFences(d, 1, &sc.ringFence[slot], VK_TRUE, UINT64_MAX),
                     "vkWaitForFences(ring)"))
             return false;
@@ -3275,6 +3294,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     uint32_t index = 0;
     // The application's own acquire may be waiting right now (on another thread) for the image this
     // would take. Leave it to the application: the generated frame is skipped.
+    Stage(g_stPresent, "generated frame: acquire");
     std::unique_lock<std::mutex> acqLk(dc->acquireLock, std::try_to_lock);
     const VkResult acq = acqLk.owns_lock()
         ? dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index)
@@ -3326,12 +3346,14 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     si.pWaitDstStageMask = &stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &sc.genCb;
+    Stage(g_stPresent, "generated frame: submit");
     if (!NoteVk(dc, dc->vkQueueSubmit(queue, 1, &si, sc.genFence), "vkQueueSubmit(generated)")) {
         sc.genOff = true;
         return 0.0;
     }
     // Finished before it is shown and before the helper writes the next one into the same image. The
     // copy is small; the wait also covers this frame's compose, queued in front of it.
+    Stage(g_stPresent, "generated frame: waiting for its copy");
     if (dc->vkWaitForFences(d, 1, &sc.genFence, VK_TRUE, 200ull * 1000ull * 1000ull) != VK_SUCCESS) {
         Log("[mfg] the generated frame's copy did not finish; off for this swapchain");
         sc.genOff = true;
@@ -3342,7 +3364,9 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain;
     pi.pImageIndices = &index;
+    Stage(g_stPresent, "generated frame: driver present");
     const VkResult pr = dc->vkQueuePresentKHR(queue, &pi);
+    Stage(g_stPresent, "generated frame: presented");
     const double shownAt = NowMs();
     if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) return 0.0;
     ++sc.genShown;
@@ -3364,6 +3388,38 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     return shownAt + 0.5 * sc.intervalMs * pace;
 }
 
+static void StartWatchdog() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* v = getenv("DLSSNR_WATCHDOG");
+        if (v && v[0] == '0') return;
+        std::thread([] {
+            StageMark* marks[] = { &g_stPresent, &g_stAcquire, &g_stSubmit };
+            double reported[3] = { 0.0, 0.0, 0.0 };
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                const double now = NowMs();
+                bool any = false;
+                for (int i = 0; i < 3; ++i) {
+                    const char* w = marks[i]->what.load(std::memory_order_relaxed);
+                    const double since = marks[i]->since.load(std::memory_order_relaxed);
+                    if (!w || now - since < 2000.0) { reported[i] = 0.0; continue; }
+                    if (reported[i] != 0.0 && now - reported[i] < 5000.0) continue;
+                    reported[i] = now;
+                    any = true;
+                    Log("[watchdog] %s stuck for %.0f ms: %s", marks[i]->kind, now - since, w);
+                }
+                if (any) {
+                    for (int i = 0; i < 3; ++i) {
+                        const char* w = marks[i]->what.load(std::memory_order_relaxed);
+                        Log("[watchdog]   %s: %s", marks[i]->kind, w ? w : "(not in the layer)");
+                    }
+                }
+            }
+        }).detach();
+    });
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
                                                             const VkPresentInfoKHR* pPresentInfo) {
     DeviceChain* dc = nullptr;
@@ -3378,6 +3434,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         }
     }
     if (!dc || !dc->vkQueuePresentKHR) return VK_ERROR_INITIALIZATION_FAILED;
+    StartWatchdog();
+    Stage(g_stPresent, "entered the present hook");
     const double enterMs = NowMs();
     const double prevMs = dc->lastPresentMs.exchange(enterMs, std::memory_order_relaxed);
     // A frozen picture, found: a present more than a second after the one before, and a present that
@@ -3389,6 +3447,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         double start;
         DeviceChain* dc;
         ~SlowPresent() {
+            Stage(g_stPresent, nullptr);
             dc->presentsInFlight.fetch_sub(1, std::memory_order_relaxed);
             const double took = NowMs() - start;
             if (took > 500.0 && Awake()) Log("[present] this present took %.0f ms", took);
@@ -3409,7 +3468,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     // queue, so its acquire/submit/present must not overlap Dolphin's GPU submission thread.
     std::unique_lock<std::mutex> lk;
     if (!dc->inert && LayerEnabled()) {
+        Stage(g_stPresent, "waiting for the layer lock");
         lk = std::unique_lock<std::mutex>(dc->lock);
+        Stage(g_stPresent, "in the layer (lock held)");
         // Asleep (auto-inject, not yet woken): the frame goes straight through, after a look for the
         // inject key and the window's button. A program just put back to sleep takes the labelled
         // pass-through below until its ASLEEP label has faded.
@@ -3417,6 +3478,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
             InjectPollAsleep(dc);
             if (!Awake() && NowMs() >= g_asleepLabelUntilMs) {
                 lk.unlock();
+                Stage(g_stPresent, "driver present (asleep)");
                 return dc->vkQueuePresentKHR(queue, pPresentInfo);
             }
         }
@@ -3511,6 +3573,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         if (dc->shm.hdr && LayerEnabled() && Awake()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
     }
     if (holdUntilMs > 0.0) {
+        Stage(g_stPresent, "holding the real frame for pacing");
         const bool had = lk.owns_lock();
         if (had) lk.unlock();
         double left = holdUntilMs - NowMs();
@@ -3520,6 +3583,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         if (had) lk.lock();
     }
 
+    Stage(g_stPresent, "driver present of the real frame");
     if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
 
     // pNext is carried through untouched: present ids, present timing and the rest belong to the
@@ -3544,16 +3608,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t s
                                                         const VkSubmitInfo* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
     if (!dc || !dc->vkQueueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
-    return dc->vkQueueSubmit(queue, submitCount, pSubmits, fence);
+    Stage(g_stSubmit, "driver submit");
+    const VkResult r = dc->vkQueueSubmit(queue, submitCount, pSubmits, fence);
+    Stage(g_stSubmit, nullptr);
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t submitCount,
                                                          const VkSubmitInfo2* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
     if (!dc || !dc->vkQueueSubmit2) return VK_ERROR_INITIALIZATION_FAILED;
+    Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
-    return dc->vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+    Stage(g_stSubmit, "driver submit");
+    const VkResult r = dc->vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+    Stage(g_stSubmit, nullptr);
+    return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueWaitIdle(VkQueue queue) {
@@ -3574,8 +3646,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
     }
     if (!dc || !dc->vkAcquireNextImageKHR) return VK_ERROR_INITIALIZATION_FAILED;
     // Not dc->lock: this may block until a present frees an image, and the present takes that lock.
+    Stage(g_stAcquire, "waiting for the acquire lock");
     std::lock_guard<std::mutex> lk(dc->acquireLock);
-    return dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    Stage(g_stAcquire, "driver acquire (the game waits for a free image)");
+    const VkResult r = dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    Stage(g_stAcquire, nullptr);
+    return r;
 }
 
 // ---------------------------------------------------------------------------

@@ -729,3 +729,9 @@ that would free an image blocks on dc->lock. Acquires now use DeviceChain::acqui
 acquire takes it normally; PresentGenerated and the idle repaint only try_lock it and skip on contention,
 so the layer never waits for an image while the application does. The repaint drops it right after its
 acquire, so it is never held with an image wait inside dc->lock.
+
+The acquire-lock build still froze in the same place (FG already on at inject): first generated frame on
+screen, the present after it returned in 508 ms, then nothing. So the lock was not it, or not all of it.
+A watchdog thread now reports any present, acquire or submit call that has sat at one stage for two seconds
+(Stage() marks in the hooks, ProcessPresent's waits and PresentGenerated), so the next freeze names its
+place in the log.
