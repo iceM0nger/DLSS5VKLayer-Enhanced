@@ -587,3 +587,12 @@ shared-memory field and the protocol stays v27: when a layer is alive, it is the
 seen only through DXVK/vkd3d-proton (Proton on Linux). The planned DX12 hook (a `dxgi.dll` proxy, technique borrowed
 from ReShade) will need a field so the row can tell the two apart. The same row block now says "Win32 handles"
 instead of "dma-buf" for the fast frame path on native Windows.
+
+## HDR10 on the 8-bit path rebuilt every frame (2026-12-08)
+
+Doom Eternal on Windows (HDR10 PQ swapchain, helper proxy 8-bit) froze once woken: layer.log had
+`[comp] building 3440x1440 ...` about 30 times a second. `Composition::Prepare` stores
+`_hdrTransfer = hdrProxy ? hdrTransfer : 0` but compared the stored value with the raw `hdrTransfer` (1 for PQ),
+so with no float16 proxy the two never matched and every frame dropped and reallocated all surfaces. Prepare now
+zeroes `hdrTransfer` when there is no float16 proxy before comparing. Shared code, so Linux HDR10 games on the
+8-bit path had it too.

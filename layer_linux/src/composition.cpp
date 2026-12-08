@@ -845,6 +845,12 @@ bool Composition::Prepare(uint32_t width, uint32_t height, VkFormat swapchainFor
         }
     }
 
+    // The PQ transfer only means something to the float16 proxy, and it is stored that way below
+    // (_hdrTransfer = hdrProxy ? hdrTransfer : 0). Compare the same thing: an HDR10 swapchain on the
+    // 8-bit path used to compare 1 against the stored 0 and rebuild every surface on every frame,
+    // which froze Doom Eternal on Windows.
+    if (!hdrProxy) hdrTransfer = 0;
+
     if (_width == width && _height == height && _swapchainFormat == swapchainFormat &&
         _modelW == modelW && _modelH == modelH && _linearHdr == linearHdr && _hdrProxy == hdrProxy &&
         _hdrTransfer == hdrTransfer && _scalerFilter == s.downscaler && _frame.image)
