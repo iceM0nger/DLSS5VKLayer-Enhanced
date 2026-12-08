@@ -677,3 +677,16 @@ vkCmdCopyImageToBuffer into `_regionBuf` (storage buffer, w*h*4 or *8 bytes), ba
 `OverlayPack` (shader_vk.h: pack 0 RGBA8, 1 BGRA8, 2 A2B10G10R10, 3 A2R10G10B10, 4 RGBA16F; srgb flag),
 skips pixels the overlay does not cover, and vkCmdCopyBufferToImage back. `_corner` and the rgba16f region
 image are gone; the format check is now "a format OverlayPack knows". Constants grew `pack`, `srgb`.
+
+## Shared-memory fallback after the crash-marker build (2026-12-08)
+
+From the first build with VK_NV_device_diagnostic_checkpoints on by default (Windows), Doom's layer log has
+no "proxy imported"/"answer imported" at all, while the helper still exports both; the helper reports
+"layer echo 0" for the answer. So every frame went through shared memory, which is why the game ran at
+58-65 fps and FG dropped it further. Nothing in that diff touches the import path except enabling the
+extension, so it is opt-in again (`DLSSNR_CHECKPOINTS=1`) and import failures are now logged. Not yet
+confirmed that this restores the imports.
+
+Same log: FG was switched on in a game started with FG off, so the swapchain had no spare image and no
+generated frame could be shown -- yet the helper still generated and read back a 3440x1440 frame into
+shared memory each frame. On Windows the layer now asks for generated frames only when `sc.extraImage`.

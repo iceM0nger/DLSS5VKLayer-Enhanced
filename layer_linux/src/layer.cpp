@@ -1398,16 +1398,11 @@ static bool RestorePresent(DeviceChain* dc, SwapchainState& sc, VkImage swapchai
     }
     return true;
 }
-// GPU crash markers: on by default on Windows while the Doom Eternal DEVICE_LOST is being chased
-// (DLSSNR_CHECKPOINTS=0 turns them off), off on Linux unless DLSSNR_CHECKPOINTS=1.
+// GPU crash markers, only with DLSSNR_CHECKPOINTS=1. Off by default: with them on, Doom Eternal on
+// Windows stopped importing the helper's images (frames fell back to shared memory).
 static bool CheckpointsWanted() {
     const char* e = getenv("DLSSNR_CHECKPOINTS");
-    if (e && e[0]) return e[0] == '1';
-#ifdef _WIN32
-    return true;
-#else
-    return false;
-#endif
+    return e && e[0] == '1';
 }
 static std::atomic<DeviceChain*> g_markDevice{nullptr};
 
@@ -2754,6 +2749,9 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
             const int fd = AdoptPeerFd(hdr->proxyPid.load(), hdr->proxyFd.load());
             if (fd >= 0 && sc.comp->ImportProxy(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
                 dc->proxySeqSeen = ps;
+            else if (static std::atomic<int> said{0}; said.fetch_add(1) < 5)
+                Log("[comp] could not import the helper's proxy image (seq %u, handle %s); frames use shared memory",
+                    ps, fd >= 0 ? "opened" : "NOT opened");
         } else if (!ps) {
             dc->proxySeqSeen = 0;
         }
@@ -2763,6 +2761,9 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
             const int fd = AdoptPeerFd(hdr->answerPid.load(), hdr->answerFd.load());
             if (fd >= 0 && sc.comp->ImportAnswerFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
                 dc->answerSeqSeen = as;
+            else if (static std::atomic<int> said{0}; said.fetch_add(1) < 5)
+                Log("[comp] could not import the helper's answer image (seq %u, handle %s); answers use shared memory",
+                    as, fd >= 0 ? "opened" : "NOT opened");
         } else if (!as) {
             dc->answerSeqSeen = 0;
         }
@@ -2792,12 +2793,19 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         // Frame generation only on the path that waits for the answer: the pipelined one composes
         // answers that are frames old, and a frame between two of those is not between the frames
         // being shown.
-        const bool genHere = !fs.pipelined && !repaint && FrameGenWanted(dc) && sc.comp->DmaBuf() &&
+#ifdef _WIN32
+        // Windows: a generated frame is only shown with the spare image (see PresentGenerated); without
+        // it, asking for one only costs the helper a 20 MB read-back per frame for nothing.
+        const bool canPresentGen = sc.extraImage;
+#else
+        const bool canPresentGen = true;
+#endif
+        const bool genHere = canPresentGen && !fs.pipelined && !repaint && FrameGenWanted(dc) && sc.comp->DmaBuf() &&
                              sc.comp->GeneratedImported() && sc.comp->CanShowGenerated();
         dc->shm.hdr->layerGenSeq.store(genHere ? dc->genSeqSeen : 0u);
         // Without the dma-buf (this program cannot open the helper's -- inside the Steam Runtime
         // container, for one), ask for it through the shared-memory file instead.
-        const bool genShm = !genHere && !fs.pipelined && !repaint && FrameGenWanted(dc) &&
+        const bool genShm = canPresentGen && !genHere && !fs.pipelined && !repaint && FrameGenWanted(dc) &&
                             sc.comp->CanShowGenerated();
         dc->shm.hdr->layerGenShm.store(genShm ? 1u : 0u);
         if (fs.pipelined && !repaint && FrameGenWanted(dc)) {

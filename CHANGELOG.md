@@ -88,7 +88,9 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
 
 ### Fixed
 
-- GPU crash markers (VK_NV_device_diagnostic_checkpoints): after a DEVICE_LOST the log lists the last layer step the GPU reached. On by default on Windows for now (`DLSSNR_CHECKPOINTS=0` off), opt-in on Linux (`=1`).
+- GPU crash markers (VK_NV_device_diagnostic_checkpoints): after a DEVICE_LOST the log lists the last layer step the GPU reached. Opt-in with `DLSSNR_CHECKPOINTS=1` (on by default they seemed to stop Doom Eternal importing the helper's images).
+- Windows: frame generation no longer asks the helper for generated frames when the swapchain has no spare image to show them (it cost a 20 MB read-back per frame for nothing).
+- A failed import of the helper's proxy/answer image is now logged instead of silently falling back to shared memory.
 - OSD, badge and toggle labels use no blits at all: the corner is copied as raw bits into a buffer, `badge.comp` unpacks it (RGBA8/BGRA8, both 10-bit layouts, RGBA16F, sRGB or not), blends and packs it, and it is copied back. GPU markers showed Doom Eternal (Windows, NVIDIA) losing the device on any blit from its swapchain format.
 - OSD and toggle labels: the swapchain image is now blitted in the transfer layouts (as the composition does) instead of GENERAL. Attempt at the Doom Eternal DEVICE_LOST on F9 (Windows, NVIDIA). `DLSSNR_OSD_STEP=1/2/3` stops the OSD after a given step, for testing.
 - Rearrange mode: a row dropped on a text box no longer types its internal name into the box. This happened to
