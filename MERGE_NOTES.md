@@ -520,3 +520,12 @@ Built in a cloud session (Ubuntu 24.04, mingw-w64 13 posix + clang 18, `meson/cr
 | `composition.cpp` | `fcntl(F_DUPFD_CLOEXEC)` behind `DupFdCloexec`, -1 on Windows (unreachable there: `AdoptPeerFd` returns -1). |
 | `helper/main.cpp`, `core/logging.h`, `core/ngx_snippet.cpp` | `DLSSNR_SHM` translated to `Z:\` only when it starts with `/`. `IsWine()` (ntdll's `wine_get_version`); on native Windows the log defaults to `%LOCALAPPDATA%\dlssnr\helper.log` and the frame generation samples go beside it. NVIDIA DLLs also from `%LOCALAPPDATA%\dlssnr\binaries`. Frame generation's real core: System32's `_nvngx.dll` (Proton) or, natively, the DriverStore folder in `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore` `FullPath` (unverified on a real install). The `Z:\proc` pid read is left alone: it only runs when the device has the dma-buf extensions, which Windows drivers do not. |
 | `windows/*.json`, `install.ps1`, `uninstall.ps1` | Two manifests like Linux: the ordinary one (`VKLayer_DLSS5=1`) and `VK_LAYER_NV_dlssnr_auto` (always loaded, asleep, disabled by `VKLayer_DLSS5=1`). The script copies to `%LOCALAPPDATA%\dlssnr\layer` and writes `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers` (value name = manifest path, DWORD 0). Auto-inject only with `-AutoInject`: on Windows it would load into anti-cheat games. |
+
+First run in `win_11-gpu` (2026-12-08): the layer loaded in vkcube, found the RTX 5080, attached
+`%LOCALAPPDATA%\dlssnr\shm.bin` and composed at 500x500. The helper crashed at start (0xC0000005, empty
+`helper.log`). Windows' crash record pointed into `GuardVeh` at its first read of a `thread_local`: the vectored
+handler runs for the debug-print exception `OutputDebugStringA` raises in the first log line, and the compiler TLS
+slot it read was null there, so the handler faulted, re-entered itself and overflowed the stack. Wine never showed
+it. `core/guard.{h,cpp}` now keep the per-thread state in a Win32 TLS slot (`TlsAlloc`, `GuardState`, created on
+first `Guarded` call) and drop debug-print exceptions before any lookup.
+

@@ -6,10 +6,17 @@
 
 namespace dlssnr {
 
-thread_local jmp_buf g_guardJmp;
-thread_local volatile bool g_guardActive = false;
-thread_local volatile DWORD g_guardCode = 0;
-thread_local volatile int g_guardHits = 0;
+static DWORD g_guardSlot = TLS_OUT_OF_INDEXES;
+
+GuardState* GuardThread() {
+    if (g_guardSlot == TLS_OUT_OF_INDEXES) return nullptr;
+    auto* g = static_cast<GuardState*>(TlsGetValue(g_guardSlot));
+    if (!g) {
+        g = new GuardState();
+        TlsSetValue(g_guardSlot, g);
+    }
+    return g;
+}
 
 struct ModuleRange {
     const char* name = nullptr;
@@ -34,14 +41,17 @@ static void DescribeRange(uintptr_t addr, const char** outName, unsigned long lo
 }
 
 static LONG WINAPI GuardVeh(EXCEPTION_POINTERS* ep) {
-    if (!g_guardActive) return EXCEPTION_CONTINUE_SEARCH;
-    // OutputDebugStringA/W raises these under Wine; never treat as a fault.
+    // OutputDebugStringA/W raises these (Wine and Windows alike); never treat as a fault. Checked
+    // before anything else, because the handler runs inside every log line.
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == 0x40010006 /*DBG_PRINTEXCEPTION_C*/ || code == 0x4001000A /*DBG_PRINTEXCEPTION_WIDE_C*/)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (g_guardSlot == TLS_OUT_OF_INDEXES) return EXCEPTION_CONTINUE_SEARCH;
+    auto* g = static_cast<GuardState*>(TlsGetValue(g_guardSlot));
+    if (!g || !g->active) return EXCEPTION_CONTINUE_SEARCH;
 
-    g_guardCode = ep->ExceptionRecord->ExceptionCode;
-    if (++g_guardHits >= 24) { g_guardActive = false; return EXCEPTION_CONTINUE_SEARCH; }
+    g->code = code;
+    if (++g->hits >= 24) { g->active = false; return EXCEPTION_CONTINUE_SEARCH; }
 
     auto* rec = ep->ExceptionRecord;
     uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
@@ -65,10 +75,13 @@ static LONG WINAPI GuardVeh(EXCEPTION_POINTERS* ep) {
         (void*)ep->ContextRecord->R8, (void*)ep->ContextRecord->R9,
         (void*)ep->ContextRecord->R10, (void*)ep->ContextRecord->R11);
 
-    g_guardActive = false;
-    longjmp(g_guardJmp, 1);
+    g->active = false;
+    longjmp(g->jmp, 1);
 }
 
-void InstallGuard() { AddVectoredExceptionHandler(1, GuardVeh); }
+void InstallGuard() {
+    if (g_guardSlot == TLS_OUT_OF_INDEXES) g_guardSlot = TlsAlloc();
+    AddVectoredExceptionHandler(1, GuardVeh);
+}
 
 }  // namespace dlssnr
