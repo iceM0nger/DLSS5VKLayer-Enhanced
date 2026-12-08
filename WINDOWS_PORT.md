@@ -76,3 +76,9 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
   log `%LOCALAPPDATA%\dlssnr\helper.log` on native Windows, NVIDIA DLLs also looked up in
   `%LOCALAPPDATA%\dlssnr\binaries`, frame generation's `_nvngx.dll` from the registry (`NGXCore\FullPath`).
   **Not run on Windows yet.** Next: the first test in `win_11-gpu` (vkcube with `VKLayer_DLSS5=1`).
+- 2026-12-08, later: **first run on native Windows works** (`win_11-gpu`, RTX 5080, vkcube, zip built in the cloud
+  session). The helper crashed at start until its exception guard stopped using `thread_local` (commit after
+  `a479b89`); then: the model initialised, NVIDIA optical flow ran, frames round-tripped through the shared-memory
+  path (seq 2347), the badge showed NEURAL RENDERING ACTIVE. Not yet tried: F10 OSD, a real game, frame
+  generation, the inject key. Installing the Vulkan SDK through winget failed (exit code 1); the installer from
+  vulkan.lunarg.com worked.

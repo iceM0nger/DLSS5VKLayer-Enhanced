@@ -50,8 +50,9 @@ Linux only. Do not port it.**
 - **`DLSSNR_GPU`** (helper, on this branch only) runs the model on a second NVIDIA card.
   - It is written but **never tested with two cards**.
   - It turns dma-buf off unless `DLSSNR_DMABUF=1` is set.
-- **Windows port:** stage 1's code is complete and **cross-builds** (layer DLL, helper, manifests, install scripts;
-  see the 2026-12-08 entry in `WINDOWS_PORT.md`). **Nothing has run on Windows yet.**
+- **Windows port:** stage 1 **works in the VM** (2026-12-08): vkcube with the layer, the helper running natively, the
+  model answering through shared memory, badge NEURAL RENDERING ACTIVE. Not tried yet: F10 OSD, a real game, frame
+  generation, the inject key. See the 2026-12-08 entries in `WINDOWS_PORT.md`.
 - Frame generation 3x/4x needs a faster monitor than the user's 165 Hz one to be useful (an AW3426DW may come).
 
 ## Test environment
@@ -84,8 +85,9 @@ toolchains too, so check before promising a build.
 
 ## Next steps (Windows port, from `WINDOWS_PORT.md`)
 
-Stage 1's code is done (platform layer, layer DLL, Windows hotkeys and OSD stats, manifests, `install.ps1`, helper
-paths). Next is **the first test in the VM `win_11-gpu`**:
+Stage 1's code is done and **the first VM test passed** (vkcube). Remaining checks before stage 2: F10 OSD, a real
+Vulkan game, frame generation 2x, the inject key. A cloud session can build the Windows files and send them as a zip
+(the user downloads it in the VM), or the user builds on Linux. The steps, for reference:
 
 1. On Linux: build the Windows side (`build/windows`, as for the helper), copy `build/windows/windows/` to the NAS.
 2. In the VM: copy the folder locally, `powershell -ExecutionPolicy Bypass -File install.ps1`.
