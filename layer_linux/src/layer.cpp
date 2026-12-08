@@ -2870,8 +2870,16 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         }
         // Without the dma-buf (this program cannot open the helper's -- inside the Steam Runtime
         // container, for one), ask for it through the shared-memory file instead.
-        const bool genShm = canPresentGen && !genHere && !fs.pipelined && !repaint && FrameGenWanted(dc) &&
-                            sc.comp->CanShowGenerated();
+        // Windows: only when there is no GPU exchange at all. With one, a frame whose generated image
+        // is not imported yet waits for it: the shared-memory route hung Doom Eternal on the first
+        // generated frame.
+#ifdef _WIN32
+        const bool genShmAllowed = !sc.comp->DmaBuf();
+#else
+        const bool genShmAllowed = true;   // Linux: the Steam Runtime container's only way
+#endif
+        const bool genShm = canPresentGen && genShmAllowed && !genHere && !fs.pipelined && !repaint &&
+                            FrameGenWanted(dc) && sc.comp->CanShowGenerated();
         dc->shm.hdr->layerGenShm.store(genShm ? 1u : 0u);
         if (fs.pipelined && !repaint && FrameGenWanted(dc)) {
             static std::once_flag said;
