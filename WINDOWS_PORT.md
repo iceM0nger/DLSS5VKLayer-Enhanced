@@ -98,3 +98,6 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
   Things to watch on the first run: `[fd] Win32 handle exchange ready` in helper.log, `[comp] proxy imported ...
   (Win32 handle)` in layer.log; a game whose instance is Vulkan 1.0 without `VK_KHR_dedicated_allocation` may refuse
   the dedicated import (then it falls back to shared memory).
+- 2026-12-08, first stage 2 run in the VM (vkcube): `[fd] Win32 handle exchange ready`, proxy and answer exported
+  (500x500) and `imported ... (Win32 handle)` in the layer, frames round-tripped. Frame generation's image not yet
+  exercised (needs a game and FG 2x).
