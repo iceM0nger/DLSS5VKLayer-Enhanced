@@ -596,3 +596,13 @@ Doom Eternal on Windows (HDR10 PQ swapchain, helper proxy 8-bit) froze once woke
 so with no float16 proxy the two never matched and every frame dropped and reallocated all surfaces. Prepare now
 zeroes `hdrTransfer` when there is no float16 proxy before comparing. Shared code, so Linux HDR10 games on the
 8-bit path had it too.
+
+## Idle repaint during a long present (2026-12-08)
+
+Doom Eternal on Windows, frame generation 2x: `[present] this present took 730 ms`, then `[layer] idle repaint:
+the acquired image never became ready; giving up on this swapchain`, and the game hung. `lastPresentMs` is stamped
+when a present *enters*, so a present still running after 250 ms looked idle; the repaint thread acquired one of
+the three swapchain images, its fence never signalled while the game's own present held the queue, and the image
+could not be released. A new `presentsInFlight` counter (held for the whole of `Hook_QueuePresentKHR`) keeps the
+repaint out while any present is running. Also seen in that log: on Windows the generated frames still cross
+through shared memory (no Win32 handle path for them yet), and FG's backbuffer format is 8-bit on an HDR10 swapchain.

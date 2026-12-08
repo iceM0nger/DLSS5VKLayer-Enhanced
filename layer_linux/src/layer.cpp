@@ -806,6 +806,10 @@ struct DeviceChain {
     // has no fail-open answer. So the repaint stands aside the moment this is up.
     std::atomic<bool> lifecycleWaiting{false};
     std::atomic<double> lastPresentMs{0.0};
+    // Presents the application is inside right now. lastPresentMs is stamped on entry, so a single
+    // present that runs long (frame generation's first frame took 730 ms in Doom Eternal) looked idle
+    // to the repaint thread, which then took a swapchain image the game needed and hung it.
+    std::atomic<int> presentsInFlight{0};
     uint32_t repaintSeenCtrl = 0;
     uint32_t repaintSeenTuning = 0;
     // A window to keep asking in, after a change the helper has to rebuild for.
@@ -1540,6 +1544,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                 // stopped, short enough that a still picture answers a slider while the hand is
                 // still on it.
                 if (NowMs() - dc->lastPresentMs.load(std::memory_order_relaxed) < 250.0) continue;
+                // A present still running is not idle, however long ago it started.
+                if (dc->presentsInFlight.load(std::memory_order_relaxed) > 0) continue;
 
                 // Tried, never waited for. The application holds this lock across its own present,
                 // and under FIFO that call blocks until the display is ready -- a thread parked
@@ -1612,6 +1618,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                 // Checked once more with the lock held: the application may have presented between
                 // the test above and here.
                 if (NowMs() - dc->lastPresentMs.load(std::memory_order_relaxed) < 250.0) continue;
+                if (dc->presentsInFlight.load(std::memory_order_relaxed) > 0) continue;
 
                 // A fence, waited on here, rather than a semaphore: nothing is left signalled for a
                 // later acquire to trip over. A real timeout, because an image is released when the
@@ -3127,13 +3134,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     // itself took more than half a second (this hook and the driver's present together).
     if (prevMs > 0.0 && enterMs - prevMs > 1000.0 && Awake())
         Log("[present] %.0f ms since the previous present", enterMs - prevMs);
+    dc->presentsInFlight.fetch_add(1, std::memory_order_relaxed);
     struct SlowPresent {
         double start;
+        DeviceChain* dc;
         ~SlowPresent() {
+            dc->presentsInFlight.fetch_sub(1, std::memory_order_relaxed);
             const double took = NowMs() - start;
             if (took > 500.0 && Awake()) Log("[present] this present took %.0f ms", took);
         }
-    } slowPresent{enterMs};
+    } slowPresent{enterMs, dc};
 
     // Whether this call's wait semaphores have already been consumed by a submit of ours. They are
     // handed to the first swapchain we actually process; every path after that presents with none,
