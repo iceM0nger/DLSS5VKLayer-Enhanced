@@ -155,9 +155,17 @@ inline unsigned long long FileTime100ns(const FILETIME& t) {
 inline void OpenSources(State& s) {
     // The driver installs nvml.dll in System32; older drivers kept it under NVSMI only.
     const auto t = std::chrono::steady_clock::now();
-    HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!lib) lib = LoadLibraryExW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll", nullptr,
-                                   LOAD_WITH_ALTERED_SEARCH_PATH);
+    // DLSSNR_NVML=0: no NVML inside the game (the OSD's GPU lines then show "-").
+#ifdef DLSSNR_TEST_NO_NVML
+    const bool nvmlOff = true;
+#else
+    const char* nv = getenv("DLSSNR_NVML");
+    const bool nvmlOff = nv && nv[0] == '0';
+#endif
+    HMODULE lib = nvmlOff ? nullptr : LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib && !nvmlOff)
+        lib = LoadLibraryExW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll", nullptr,
+                             LOAD_WITH_ALTERED_SEARCH_PATH);
     Now().nvmlLoadMs = MsSince(t);
     if (lib) OpenNvml(s, [lib](const char* n) { return reinterpret_cast<void*>(GetProcAddress(lib, n)); });
     // "AMD Ryzen 9 9950X3D 16-Core Processor", as Windows records the first processor.
