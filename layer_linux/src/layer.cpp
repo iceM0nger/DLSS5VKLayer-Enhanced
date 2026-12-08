@@ -885,6 +885,15 @@ static bool FrameGenWantedAtCreate(DeviceChain* dc) {
         return v && *v ? atoi(v) : -1;
     }();
     if (env == 0) return false;
+    if (!dc->shm.hdr) {
+        // Same rule as InjectPollAsleep: a sleeping copy opens only a header that is already ours, so it
+        // can never re-initialise the user's settings.
+        const char* path = getenv("DLSSNR_SHM");
+        uint32_t head[2] = {0, 0};
+        if (!dlssnr::plat::ShmReadHead((path && *path) ? path : ShmDefaultPath(), head) ||
+            head[0] != kShmMagic || head[1] != kShmVersion)
+            return false;
+    }
     return ShmOpen(dc->shm) && dc->shm.hdr->fgMode.load() >= 1;
 }
 
@@ -1038,6 +1047,11 @@ static bool InjectOwnerFresh(const ShmHeader* h, uint32_t owner) {
 
 // The inject request this program has already answered, so a request is acted on once.
 static uint32_t g_injectSeqSeen = 0;
+// Whether g_injectSeqSeen has been taken from the header yet. Set apart from "the header is open": the
+// header can be opened earlier (at swapchain creation, for frame generation), and a request made before
+// this program first looked must still not be answered by it -- that is how Doom Eternal woke by itself
+// 3 s after starting, on the Inject click from the previous session.
+static bool g_injectSeqPrimed = false;
 // When this sleeping program's bid in the current wake round is settled (0: no bid out).
 static double g_injectDecideMs = 0.0;
 static uint32_t g_injectArea = 0;
@@ -1175,6 +1189,7 @@ static bool InjectWake(DeviceChain* dc, const char* why) {
     if (!h->injectOwner.compare_exchange_strong(owner, self)) return false;
     h->injectBeatMs.store(MonoMs32());
     g_injectSeqSeen = h->injectSeq.load();
+    g_injectSeqPrimed = true;
     dlssnr::InjectedAwake().store(true);
     g_asleepLabelUntilMs = -1.0e9;
     Log("[inject] %s woken by %s", GameName().c_str(), why);
@@ -1205,10 +1220,14 @@ static void InjectPollAsleep(DeviceChain* dc) {
         const bool ours = dlssnr::plat::ShmReadHead((path && *path) ? path : ShmDefaultPath(), head) &&
                           head[0] == kShmMagic && head[1] == kShmVersion;
         if (!ours || !ShmOpen(dc->shm) || !dc->shm.hdr) return;
-        g_injectSeqSeen = dc->shm.hdr->injectSeq.load();  // a request made before this program looked is not for it
     }
     ShmHeader* h = dc->shm.hdr;
     if (h->magic.load() != kShmMagic || h->version.load() != kShmVersion) return;
+    if (!g_injectSeqPrimed) {
+        g_injectSeqPrimed = true;
+        g_injectSeqSeen = h->injectSeq.load();  // a request made before this program looked is not for it
+        return;
+    }
 
     // What this program could offer: its largest swapchain the layer can work on.
     uint64_t area = 0;

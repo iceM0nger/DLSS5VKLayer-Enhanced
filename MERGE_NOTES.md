@@ -617,3 +617,13 @@ zero-timeout acquire took the image the game's next acquire needed and nothing c
 `FrameGenWantedAtCreate` asks for the extra image whenever FG is set in shared memory, asleep or awake (one more
 image on a sleeping game costs nothing visible); and on `_WIN32` a swapchain without the extra image never shows
 generated frames, logging why. Linux keeps its old behaviour there, where it was not seen to hang.
+
+## The asleep layer woke by itself (2026-12-08)
+
+After the spare-image change, Doom Eternal hung on its title screen whenever the window or the helper was
+running, and layer.log said `woken by the inject key or the window's Inject button` 3 s after every start with
+nothing pressed. `FrameGenWantedAtCreate` opened the shared memory at swapchain creation; `InjectPollAsleep`
+primed `g_injectSeqSeen` only on the path where *it* opened the header, so the first present saw the previous
+session's `injectSeq`/`injectWant=1` as a new round and woke. Priming is now its own flag (`g_injectSeqPrimed`),
+done the first time a sleeping copy looks whoever opened the header, and the swapchain-time read uses the same
+magic/version check as the asleep poll so it can never re-initialise a header from another build.

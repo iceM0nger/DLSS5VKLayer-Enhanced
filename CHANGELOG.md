@@ -30,6 +30,9 @@ Branch `windows-port` only.
   swapchain image, asked for only when the game creates its swapchain, and an asleep auto-injected layer did not
   ask. The spare image is now asked for whenever frame generation is set, asleep or not; a swapchain made without
   it no longer shows generated frames on Windows (layer.log says to restart the game or switch window mode).
+- Fixed: a game started while the window or the helper ran woke by itself about 3 s later, answering the Inject
+  click from the previous session (Doom Eternal then hung on its title screen). Came from the frame generation
+  fix above, which opened the shared memory before the asleep layer had noted which requests were old.
 - `install.ps1` no longer turns auto-inject off when run again without `-AutoInject` (an update kept the files but
   silently removed the auto-inject entry, so Inject then found nothing to wake).
 - The digit keys 0-9 now bind by name; "1" used to be read as raw key code 1 (Esc).
