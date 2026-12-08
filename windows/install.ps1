@@ -56,6 +56,12 @@ if (Test-Path (Join-Path $guiSrc 'bin\dlssnr_gui.exe')) {
     Write-Host "Window installed to $guiDest (Start menu: DLSS5-NR-VKLayer Enhanced)"
 }
 
+# Files from a downloaded zip carry the "from the internet" mark (Zone.Identifier), and SmartScreen stops an
+# unsigned exe that has it. These are the files the user chose to install, so the mark is removed from them.
+foreach ($d in @($dest, $guiDest)) {
+    if (Test-Path $d) { Get-ChildItem -Path $d -Recurse -File | Unblock-File -ErrorAction SilentlyContinue }
+}
+
 Write-Host "Installed to $dest"
 Write-Host "Layer registered: $manifest"
 if ($autoOn) { Write-Host "Auto-inject is on: $auto" } else { Write-Host "Auto-inject is off (turn it on in the window)" }
