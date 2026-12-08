@@ -29,7 +29,12 @@ if host_system == 'linux' and host_cpu == 'x86_64'
 elif host_system == 'linux' and host_cpu in ['x86', 'i686']
   subdir('layer_linux')
 elif host_system == 'windows' and host_cpu == 'x86_64'
-  subdir('windows')
+  # The window needs MSYS2's UCRT GTK and so another toolchain than the layer and the helper.
+  if get_option('windows_gui')
+    subdir('gui_gtk')
+  else
+    subdir('windows')
+  endif
 else
   error('unsupported build target: @0@/@1@'.format(host_system, host_cpu))
 endif

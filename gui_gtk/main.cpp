@@ -22,6 +22,17 @@
 #include "../common/version.h"
 #include "../layer_linux/src/hotkey.h"
 
+#ifdef _WIN32
+// Native Windows (WINDOWS_PORT.md stage 3): the same window, built against MSYS2's GTK. What only
+// exists on Linux stays in it, greyed out and marked LINUX ONLY.
+#include "../common/platform.h"
+#include <windows.h>
+#include <tlhelp32.h>
+#include <io.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#else
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -29,6 +40,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -73,6 +85,37 @@ std::string Env(const char* name, const std::string& fallback = std::string()) {
 }
 
 std::string Home() { return g_get_home_dir(); }
+
+// ── Linux and native Windows ──
+#ifdef _WIN32
+constexpr bool kNativeWindows = true;
+// %LOCALAPPDATA%\dlssnr: the helper's log, the layer's log and shm.bin are there already.
+std::string WinDir() { return Env("LOCALAPPDATA", Home() + "/AppData/Local") + "\\dlssnr"; }
+std::string ConfigDir() { return WinDir(); }
+
+// Alive, as kill(pid, 0) answers it on Linux.
+bool PidAlive(uint32_t pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+    if (!h) return false;
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
+void* LibOpen(const char* name) {
+    return reinterpret_cast<void*>(LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+}
+void* LibSym(void* lib, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
+}
+#else
+constexpr bool kNativeWindows = false;
+std::string ConfigDir() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr"; }
+bool PidAlive(uint32_t pid) { return kill(pid_t(pid), 0) == 0; }
+void* LibOpen(const char* name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+void* LibSym(void* lib, const char* name) { return dlsym(lib, name); }
+#endif
 
 bool Exists(const std::string& p) { return !p.empty() && g_file_test(p.c_str(), G_FILE_TEST_EXISTS); }
 
@@ -301,22 +344,55 @@ struct App {
 App A;
 
 // ── paths ────────────────────────────────────────────────────────────────────────────────────────
-std::string ConfigFile() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/config.ini"; }
+std::string ConfigFile() { return ConfigDir() + "/config.ini"; }
 
 std::string ProfilesDir() {
-    const std::string dir = Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/profiles";
+    const std::string dir = ConfigDir() + "/profiles";
     MakeDirs(dir);
     return dir;
 }
 
 // Must match DATA_DIR in dlssnr-helper.
+#ifdef _WIN32
+std::string DataDir() { return WinDir(); }
+#else
 std::string DataDir() { return Env("XDG_DATA_HOME", Home() + "/.local/share") + "/dlssnr"; }
+#endif
 std::string DefaultBinariesDir() { return DataDir() + "/binaries"; }
 std::string EffectiveBinariesDir() { return A.binariesPath.empty() ? DefaultBinariesDir() : A.binariesPath; }
 bool BinariesMissing() { return !Exists(EffectiveBinariesDir() + "/nvngx_dlssnr.dll"); }
+#ifdef _WIN32
+std::string DefaultLogPath() { return WinDir() + "\\helper.log"; }
+#else
 std::string DefaultLogPath() { return Env("XDG_STATE_HOME", Home() + "/.local/state") + "/dlssnr/helper.log"; }
-std::string PidFilePath() { return Dirname(A.shmPath) + "/helper.pid"; }
+#endif
+[[maybe_unused]] std::string PidFilePath() { return Dirname(A.shmPath) + "/helper.pid"; }
 
+#ifdef _WIN32
+// dlssnr_helper.exe itself: there is no launcher script on Windows. Beside this program first (the
+// install puts both in %LOCALAPPDATA%\\dlssnr\\layer), then the install folder.
+std::string FindHelperCli() {
+    const std::string env = Env("DLSSNR_HELPER_CLI");
+    if (Exists(env)) return env;
+    for (const std::string& c : {Dirname(dlssnr::plat::ProgramPath()) + "\\dlssnr_helper.exe",
+                                 WinDir() + "\\layer\\dlssnr_helper.exe"})
+        if (Exists(c)) return c;
+    return std::string();
+}
+
+// Any dlssnr_helper.exe of this user's: the window may not be the one that started it.
+bool HelperRunningNow() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
+        found = _wcsicmp(pe.szExeFile, L"dlssnr_helper.exe") == 0;
+    CloseHandle(snap);
+    return found;
+}
+#else
 std::string FindHelperCli() {
     const std::string env = Env("DLSSNR_HELPER_CLI");
     if (Exists(env)) return env;
@@ -336,7 +412,7 @@ bool HelperRunningNow() {
     std::ifstream f(PidFilePath());
     long pid = 0;
     if (!(f >> pid) || pid <= 0) return false;
-    if (kill(pid_t(pid), 0) != 0) return false;
+    if (!PidAlive(uint32_t(pid))) return false;
     std::ifstream cmd("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
     if (cmd) {
         const std::string c((std::istreambuf_iterator<char>(cmd)), std::istreambuf_iterator<char>());
@@ -344,6 +420,7 @@ bool HelperRunningNow() {
     }
     return true;
 }
+#endif
 
 // ── dialogs ─────────────────────────────────────────────────────────────────────────────────────
 void Alert(const std::string& message, const std::string& detail = std::string()) {
@@ -436,6 +513,13 @@ void OpenPath(const std::string& path) {
 bool EnsureShm() {
     if (A.hdr) return true;
     MakeDirs(Dirname(A.shmPath));
+#ifdef _WIN32
+    dlssnr::plat::ShmFile f;
+    if (!dlssnr::plat::ShmOpenFile(A.shmPath, ShmTotalBytes(), &f)) return false;
+    void* m = dlssnr::plat::ShmMapView(f, 0, ShmTotalBytes());
+    dlssnr::plat::ShmCloseFile(&f);  // the view keeps the mapping alive
+    if (!m) return false;
+#else
     const int fd = open(A.shmPath.c_str(), O_RDWR | O_CREAT, 0666);
     if (fd < 0) return false;
     const size_t total = ShmTotalBytes();
@@ -449,6 +533,7 @@ bool EnsureShm() {
     void* m = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return false;
+#endif
     A.shmBase = m;
     A.hdr = static_cast<ShmHeader*>(m);
     if (A.hdr->magic.load() != kShmMagic || A.hdr->version.load() != kShmVersion || A.hdr->passes.load() == 0)
@@ -560,7 +645,7 @@ void RestoreSettings() {
 // Kept out of config.ini because the Qt window rewrites that file and drops keys it does not know.
 constexpr double kMinOpacity = 0.2;
 
-std::string GtkIniPath() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/gtk.ini"; }
+std::string GtkIniPath() { return ConfigDir() + "/gtk.ini"; }
 
 void LoadGtkIni() {
     for (const auto& kv : ReadIni(GtkIniPath())) {
@@ -735,7 +820,7 @@ guint g_saveTimer = 0;
 std::string g_dragId;
 double g_hotX = 0, g_hotY = 0;
 
-std::string Path() { return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/layout.ini"; }
+std::string Path() { return ConfigDir() + "/layout.ini"; }
 
 Sec* SecOf(const std::string& key, GtkWidget* list) {
     auto it = g_secByKey.find(key);
@@ -1381,6 +1466,30 @@ GtkWidget* Append(Section& s, GtkWidget* row) {
     return row;
 }
 
+// Native Windows: a Linux-only feature stays where it is, greyed out and marked LINUX ONLY, so the
+// window is the same window on both systems. No-ops on Linux.
+const char* const kLinuxOnlyMarkup = "<span weight=\"bold\" foreground=\"#f6d32d\">LINUX ONLY</span>";
+
+void LinuxOnly(Section& s) {
+    if (!kNativeWindows) return;
+    gtk_widget_set_sensitive(s.list, FALSE);
+    gtk_label_set_markup(GTK_LABEL(s.meta), kLinuxOnlyMarkup);
+    gtk_widget_remove_css_class(s.meta, "dim-label");
+    gtk_label_set_xalign(GTK_LABEL(s.meta), 1.0f);
+    gtk_widget_set_tooltip_text(s.meta, "This part works on Linux only. It is kept here, greyed out, so the window "
+                                        "matches the Linux one.");
+}
+
+void LinuxOnlyRow(GtkWidget* row) {
+    if (!kNativeWindows || !row) return;
+    gtk_widget_set_sensitive(row, FALSE);
+    GtkWidget* tag = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(tag), kLinuxOnlyMarkup);
+    gtk_widget_set_valign(tag, GTK_ALIGN_CENTER);
+    if (ADW_IS_ACTION_ROW(row)) adw_action_row_add_suffix(ADW_ACTION_ROW(row), tag);
+    else if (ADW_IS_ENTRY_ROW(row)) adw_entry_row_add_suffix(ADW_ENTRY_ROW(row), tag);
+}
+
 std::string FirstLine(const char* text) {
     if (!text) return std::string();
     const char* nl = strchr(text, '\n');
@@ -1871,7 +1980,7 @@ void SamplePerf() {
     uint64_t frames = 0, gen = 0;
     if (ShmHeaderValid(h)) {
         const uint32_t pid = h->layerPid.load();
-        alive = pid != 0 && kill(pid_t(pid), 0) == 0 && h->layerCompositionUp.load();
+        alive = pid != 0 && PidAlive(pid) && h->layerCompositionUp.load();
         frames = ShmLoad64(h->layerFramesLo, h->layerFramesHi);
         gen = h->layerGenFrames.load();
     }
@@ -1968,16 +2077,21 @@ bool g_tried = false;
 int GpuPercent() {
     if (!g_tried) {
         g_tried = true;
-        void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+#ifdef _WIN32
+        void* lib = LibOpen("nvml.dll");
+        if (!lib) lib = reinterpret_cast<void*>(LoadLibraryW(L"C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll"));
+#else
+        void* lib = LibOpen("libnvidia-ml.so.1");
+#endif
         if (!lib) return -1;
-        auto init = reinterpret_cast<FnInit>(dlsym(lib, "nvmlInit_v2"));
-        auto handle = reinterpret_cast<FnHandle>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
-        g_util = reinterpret_cast<FnUtil>(dlsym(lib, "nvmlDeviceGetUtilizationRates"));
-        g_power = reinterpret_cast<FnUint>(dlsym(lib, "nvmlDeviceGetPowerUsage"));
-        g_limit = reinterpret_cast<FnUint>(dlsym(lib, "nvmlDeviceGetEnforcedPowerLimit"));
-        g_temp = reinterpret_cast<FnTemp>(dlsym(lib, "nvmlDeviceGetTemperature"));
-        g_clock = reinterpret_cast<FnClock>(dlsym(lib, "nvmlDeviceGetClockInfo"));
-        g_mem = reinterpret_cast<FnMem>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
+        auto init = reinterpret_cast<FnInit>(LibSym(lib, "nvmlInit_v2"));
+        auto handle = reinterpret_cast<FnHandle>(LibSym(lib, "nvmlDeviceGetHandleByIndex_v2"));
+        g_util = reinterpret_cast<FnUtil>(LibSym(lib, "nvmlDeviceGetUtilizationRates"));
+        g_power = reinterpret_cast<FnUint>(LibSym(lib, "nvmlDeviceGetPowerUsage"));
+        g_limit = reinterpret_cast<FnUint>(LibSym(lib, "nvmlDeviceGetEnforcedPowerLimit"));
+        g_temp = reinterpret_cast<FnTemp>(LibSym(lib, "nvmlDeviceGetTemperature"));
+        g_clock = reinterpret_cast<FnClock>(LibSym(lib, "nvmlDeviceGetClockInfo"));
+        g_mem = reinterpret_cast<FnMem>(LibSym(lib, "nvmlDeviceGetMemoryInfo"));
         if (!init || !handle || !g_util || init() != 0 || handle(0, &g_dev) != 0) {
             g_dev = nullptr;
             return -1;
@@ -2350,6 +2464,7 @@ void BuildInfo(GtkWidget* stack) {
     {
         Section s = AddSection(page, "Setup", "gray");
         I.runner = InfoRow(s, "Runner");
+        LinuxOnlyRow(gtk_widget_get_ancestor(I.runner, ADW_TYPE_ACTION_ROW));
         I.binaries = InfoRow(s, "NGX binaries");
         I.shm = InfoRow(s, "Shared memory");
         I.log = InfoRow(s, "Helper log");
@@ -2399,7 +2514,9 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
     SetText(I.statusDetail, mismatch ? std::string("The layer or the helper is out of date. Update them together.")
                                      : "Helper: " + state);
 
-    SetText(I.runner, A.runnerPath.empty() ? std::string("not set — choose one under Settings") : A.runnerPath);
+    SetText(I.runner, kNativeWindows        ? std::string("not used: the helper runs natively")
+                      : A.runnerPath.empty() ? std::string("not set — choose one under Settings")
+                                             : A.runnerPath);
     SetText(I.binaries, BinariesMissing() ? "missing — nvngx_dlssnr.dll is not in " + EffectiveBinariesDir()
                                           : "found in " + EffectiveBinariesDir());
     SetText(I.shm, A.shmPath);
@@ -2642,6 +2759,69 @@ void OnKeyRow(GObject* o, GParamSpec*, gpointer data) {
 // asks for the layer the ordinary way gets the ordinary manifest only, never both.
 namespace autoinject {
 
+#ifdef _WIN32
+// Windows: the loader's per-user list, HKCU\\SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers. Each value's name
+// is a manifest path, 0 meaning enabled. install.ps1 puts VkLayer_NV_dlssnr_auto.json (already the
+// always-loaded, asleep variant) beside the layer; turning auto-inject on is registering it.
+const wchar_t* const kLayersKey = L"SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers";
+
+std::string Manifest() {
+    for (const std::string& c : {Dirname(dlssnr::plat::ProgramPath()) + "\\VkLayer_NV_dlssnr_auto.json",
+                                 WinDir() + "\\layer\\VkLayer_NV_dlssnr_auto.json"})
+        if (Exists(c)) return c;
+    return std::string();
+}
+
+// Every registered value naming a VkLayer_NV_dlssnr_auto.json, wherever it is.
+std::vector<std::wstring> Registered() {
+    std::vector<std::wstring> out;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLayersKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return out;
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[2048];
+        DWORD len = DWORD(sizeof(name) / sizeof(name[0]));
+        if (RegEnumValueW(k, i, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        const std::wstring n(name, len);
+        const size_t slash = n.find_last_of(L"\\/");
+        const std::wstring base = slash == std::wstring::npos ? n : n.substr(slash + 1);
+        if (_wcsicmp(base.c_str(), L"VkLayer_NV_dlssnr_auto.json") == 0) out.push_back(n);
+    }
+    RegCloseKey(k);
+    return out;
+}
+
+bool On() { return !Registered().empty(); }
+
+bool TurnOn(std::string* err) {
+    const std::string manifest = Manifest();
+    if (manifest.empty()) {
+        *err = "VkLayer_NV_dlssnr_auto.json was not found beside this program or in " + WinDir() +
+               "\\layer. Install the layer first (install.ps1).";
+        return false;
+    }
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kLayersKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) !=
+        ERROR_SUCCESS) {
+        *err = "Could not open HKCU\\SOFTWARE\\Khronos\\Vulkan\\ImplicitLayers.";
+        return false;
+    }
+    const DWORD zero = 0;
+    const bool ok = RegSetValueExW(k, dlssnr::plat::Wide(manifest).c_str(), 0, REG_DWORD,
+                                   reinterpret_cast<const BYTE*>(&zero), sizeof(zero)) == ERROR_SUCCESS;
+    RegCloseKey(k);
+    if (!ok) *err = "Could not register " + manifest + ".";
+    return ok;
+}
+
+void TurnOff() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLayersKey, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    for (const std::wstring& n : Registered()) RegDeleteValueW(k, n.c_str());
+    RegCloseKey(k);
+}
+
+#else
+
 constexpr const char* kPrefix = "VK_LAYER_NV_dlssnr";
 constexpr const char* kAutoPrefix = "VK_LAYER_NV_dlssnr_auto";
 
@@ -2756,6 +2936,7 @@ bool TurnOn(std::string* err) {
 void TurnOff() {
     for (const std::string& f : Installed()) g_remove(f.c_str());
 }
+#endif
 
 }  // namespace autoinject
 
@@ -2919,6 +3100,7 @@ void BuildInspect(GtkWidget* stack) {
         gtk_label_set_max_width_chars(GTK_LABEL(code), 40);
         gtk_widget_add_css_class(code, "info-value");
         adw_action_row_add_suffix(ADW_ACTION_ROW(cmd), code);
+        LinuxOnlyRow(cmd);
         UpdateInjectUi();
     }
     {
@@ -2926,9 +3108,13 @@ void BuildInspect(GtkWidget* stack) {
         std::vector<const char*> keys{"None"};
         for (const char* k : kToggleKeys) keys.push_back(k);
         A.keyRow = Append(s, Titled(ComboRow(keys), "Toggle key",
-                                    "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
-                                    "Works on an X11 or XWayland session, and anywhere you are in the 'input' group. "
-                                    "Not for games presenting through winewayland."));
+                                    kNativeWindows
+                                        ? "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
+                                          "Works while the game's window is in front. Not F10: Windows uses it "
+                                          "for the menu bar."
+                                        : "Turns neural rendering on and off in game, with a DLSS5-NR ON / OFF label.\n"
+                                          "Works on an X11 or XWayland session, and anywhere you are in the 'input' "
+                                          "group. Not for games presenting through winewayland."));
         A.compareKeyRow = Append(s, Titled(ComboRow(keys), "Compare key",
                                            "Switches the compare view: off, or back to the last compare mode used "
                                            "(wipe until one has been), with a COMPARE label.\n"
@@ -2952,6 +3138,7 @@ void BuildInspect(GtkWidget* stack) {
         gtk_label_set_max_width_chars(GTK_LABEL(code), 40);
         gtk_widget_add_css_class(code, "info-value");
         adw_action_row_add_suffix(ADW_ACTION_ROW(cmd), code);
+        LinuxOnlyRow(cmd);
     }
     {
         Section s = AddSection(page, "Capture", "gray");
@@ -3386,7 +3573,11 @@ bool g_quitting = false;
 // ── the app icon ──
 // Written into ~/.local/share/icons so the tray, the window and the menu entry all find it by name. Two
 // states: green while the helper runs, grey when it does not.
+#ifdef _WIN32
+std::string IconRoot() { return WinDir() + "\\icons"; }
+#else
 std::string IconRoot() { return Env("XDG_DATA_HOME", Home() + "/.local/share") + "/icons"; }
+#endif
 
 // Generated from packaging/icons/ (tools: the art script); the same files local_install.sh installs.
 std::string IconSvg(bool on) {
@@ -3507,6 +3698,35 @@ void EnsureIcons() {
 }
 
 // ── autostart ──
+#ifdef _WIN32
+// Windows: a value under HKCU\\...\\Run, the per-user startup list (Task Manager -> Startup apps).
+const wchar_t* const kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t* const kRunValue = L"DLSS5-NR-VKLayer Enhanced";
+std::string SelfExe() { return dlssnr::plat::ProgramPath(); }
+
+bool AutostartEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kRunValue, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) ==
+           ERROR_SUCCESS;
+}
+
+bool SetAutostart(bool on) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) !=
+        ERROR_SUCCESS)
+        return false;
+    LSTATUS r;
+    if (on) {
+        const std::wstring cmd = L"\"" + dlssnr::plat::Wide(SelfExe()) + L"\" --minimized";
+        r = RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        r = RegDeleteValueW(k, kRunValue);
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+#else
 std::string AutostartPath() {
     return Env("XDG_CONFIG_HOME", Home() + "/.config") + "/autostart/" + kAppId + ".desktop";
 }
@@ -3552,6 +3772,7 @@ bool SetAutostart(bool on) {
     }
     return g_rename(tmp.c_str(), path.c_str()) == 0;
 }
+#endif
 
 // ── showing and hiding the window ──
 bool WindowShown() { return A.win && gtk_widget_get_visible(A.win); }
@@ -3881,6 +4102,7 @@ void TrayStart() {
 }
 
 void SyncTray() {
+    if (kNativeWindows) return;  // StatusNotifierItem is a D-Bus (Linux desktop) protocol
     if (A.trayOn) TrayStart();
     else TrayStop();
 }
@@ -4107,15 +4329,19 @@ void BuildTraySection(GtkWidget* page) {
                                        "Green while the helper runs, grey when it does not."));
     adw_switch_row_set_active(ADW_SWITCH_ROW(tray), A.trayOn);
     g_signal_connect(tray, "notify::active", G_CALLBACK(OnTraySwitch), nullptr);
+    LinuxOnlyRow(tray);
 
     A.closeToTrayRow = Append(s, Titled(adw_switch_row_new(), "Closing the window keeps it in the tray",
                                         "The helper keeps running. Quit from the tray menu to stop everything."));
     adw_switch_row_set_active(ADW_SWITCH_ROW(A.closeToTrayRow), A.closeToTray);
     g_signal_connect(A.closeToTrayRow, "notify::active", G_CALLBACK(OnCloseToTraySwitch), nullptr);
+    LinuxOnlyRow(A.closeToTrayRow);
 
-    GtkWidget* login = Append(s, Titled(adw_switch_row_new(), "Start at login, minimized to the tray",
-                                        "Adds an autostart entry. With the tray icon on, the window stays hidden "
-                                        "until you open it."));
+    GtkWidget* login = Append(s, Titled(adw_switch_row_new(),
+                                        kNativeWindows ? "Start at login" : "Start at login, minimized to the tray",
+                                        kNativeWindows ? "Adds this window to Windows' startup apps."
+                                                       : "Adds an autostart entry. With the tray icon on, the window "
+                                                         "stays hidden until you open it."));
     adw_switch_row_set_active(ADW_SWITCH_ROW(login), AutostartEnabled());
     g_signal_connect(login, "notify::active", G_CALLBACK(OnAutostartSwitch), nullptr);
 
@@ -4126,6 +4352,7 @@ void BuildTraySection(GtkWidget* page) {
 
     A.trayStatusRow = ActionRow(s, "Tray status");
     UpdateTrayRow();
+    LinuxOnlyRow(A.trayStatusRow);
 }
 
 // ── streaming window: a KWin rule that keeps chiaki-ng at one size ──
@@ -4304,6 +4531,7 @@ void BuildStreamSection(GtkWidget* page) {
                            "chiaki-ng's menu is 1920x1172 and its stream 1920x1080, so every connect is a resize. "
                            "This adds a KDE window rule that keeps every chiaki-ng window at one size, without a "
                            "title bar, where you last left it. Move it with Super + drag. Remove it here at any time.");
+    LinuxOnly(s);
     const bool kde = kwinrule::OnKde() && !kwinrule::Tool("kwriteconfig").empty();
     kwinrule::g_switch = Append(s, Titled(adw_switch_row_new(), "Keep chiaki-ng at a fixed size",
                                           kde ? "KWin window rule \"DLSS5-NR-VKLayer Enhanced: chiaki-ng\"."
@@ -4339,6 +4567,7 @@ void BuildSettings(GtkWidget* stack) {
         Section s = AddSection(page, "Runner", "blue",
                                "Proton or Wine for the helper, which is a Windows program because the model is a "
                                "Windows DLL. Not what the game runs under: native Linux games work with this set too.");
+        LinuxOnly(s);  // on Windows the helper runs natively, with no Proton or Wine
         A.runnerRow = Append(s, Titled(adw_combo_row_new(), "Runner", "Found Proton builds and system Wine."));
         A.runnerEntry = adw_entry_row_new();
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(A.runnerEntry), "Path (press Enter to use a typed path)");
@@ -4414,6 +4643,7 @@ void BuildSettings(GtkWidget* stack) {
         // The Wayland app ID, which KDE Window Rules and blur effects match the window by.
         Section s = AddSection(page, "Window Identity", "purple",
                                "Use this in KDE Window Rules or in a blur effect's window class list.");
+        LinuxOnly(s);
         GtkWidget* row = ActionRow(s, "Window Class (Wayland app ID)", kAppId);
         gtk_widget_add_css_class(row, "property");
         adw_action_row_set_subtitle_selectable(ADW_ACTION_ROW(row), TRUE);
@@ -4454,7 +4684,8 @@ void BuildSettings(GtkWidget* stack) {
         {
             // What changed in each version: CHANGELOG.md beside the logo in the documentation folder.
             const std::string changelog =
-                Env("XDG_DATA_HOME", Home() + "/.local/share") + "/doc/dlssnr/CHANGELOG.md";
+                kNativeWindows ? Dirname(SelfExe()) + "/CHANGELOG.md"
+                               : Env("XDG_DATA_HOME", Home() + "/.local/share") + "/doc/dlssnr/CHANGELOG.md";
             GtkWidget* row = ActionRow(s, "Changelog", "What changed in each version.");
             adw_action_row_set_subtitle(ADW_ACTION_ROW(row), (std::string("Version ") + DLSSNR_VERSION).c_str());
             GtkWidget* b = Button("Open");
@@ -4490,6 +4721,25 @@ void BuildSettings(GtkWidget* stack) {
 bool RunHelperCli(const char* verb) {
     if (A.helperCli.empty()) A.helperCli = FindHelperCli();
     if (A.helperCli.empty()) return false;
+#ifdef _WIN32
+    // Stop is the quit flag alone; the helper sees it within a frame. Start runs the exe itself, with
+    // no console window, from its own folder, told where the shared file and its log are.
+    if (strcmp(verb, "start") != 0) return true;
+    g_setenv("DLSSNR_SHM", A.shmPath.c_str(), TRUE);
+    g_setenv("DLSSNR_LOG", A.logPath.c_str(), TRUE);
+    std::wstring exe = dlssnr::plat::Wide(A.helperCli);
+    std::wstring cmd = L"\"" + exe + L"\"";
+    const std::wstring dir = dlssnr::plat::Wide(Dirname(A.helperCli));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, dir.c_str(),
+                        &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#endif
     gchar* argv[] = {const_cast<gchar*>(A.helperCli.c_str()), const_cast<gchar*>(verb), nullptr};
     GError* err = nullptr;
     const bool ok = g_spawn_async(nullptr, argv, nullptr, G_SPAWN_DEFAULT, nullptr, nullptr, nullptr, &err);
@@ -4505,7 +4755,9 @@ void StartHelper() {
     if (A.hdr) A.hdr->quit.store(0);
     SaveConfig();
     if (!RunHelperCli("start")) {
-        Alert("dlssnr-helper was not found", "Run ./local_install.sh, or set DLSSNR_HELPER_CLI.");
+        Alert(kNativeWindows ? "dlssnr_helper.exe was not found" : "dlssnr-helper was not found",
+              kNativeWindows ? "Run install.ps1, or put dlssnr_helper.exe beside this program."
+                             : "Run ./local_install.sh, or set DLSSNR_HELPER_CLI.");
         return;
     }
     gtk_widget_set_sensitive(A.helperBtn, FALSE);
@@ -4586,7 +4838,7 @@ void UpdateStatus() {
         const uint64_t frames = ShmLoad64(h->layerFramesLo, h->layerFramesHi);
         const uint64_t helperFrames = ShmLoad64(h->helperFramesLo, h->helperFramesHi);
         const uint32_t pid = h->layerPid.load();
-        layerAlive = pid != 0 && kill(pid_t(pid), 0) == 0;
+        layerAlive = pid != 0 && PidAlive(pid);
         idle = layerAlive && h->layerCompositionUp.load();
         active = !A.firstPoll && idle && frames != A.lastLayerFrames;
         if (!A.firstPoll && dt > 0.0) {
@@ -4731,7 +4983,11 @@ bool g_safeStart = false;
 
 void Put(const char* text) {
     if (g_fd < 0 || !text) return;
+#ifdef _WIN32
+    int r = _write(g_fd, text, unsigned(strlen(text)));
+#else
     ssize_t r = write(g_fd, text, strlen(text));
+#endif
     (void)r;
 }
 
@@ -4745,6 +5001,16 @@ void OnFatal(int sig) {
     num[n] = 0;
     Put("\n=== the window crashed: signal ");
     Put(num);
+#ifdef _WIN32
+    // No backtrace() on Windows: the crash itself is in Event Viewer (Application, event 1000) with the
+    // faulting module and offset.
+    Put(sig == SIGSEGV ? " (SIGSEGV)" : sig == SIGABRT ? " (SIGABRT)" : "");
+    Put(" ===\nThe faulting module and offset are in Event Viewer: Windows Logs -> Application, event 1000.\n");
+    if (g_marker[0]) {
+        const int m = _open(g_marker, _O_WRONLY | _O_CREAT | _O_TRUNC, _S_IREAD | _S_IWRITE);
+        if (m >= 0) _close(m);
+    }
+#else
     Put(sig == SIGSEGV ? " (SIGSEGV)" : sig == SIGABRT ? " (SIGABRT)" : sig == SIGBUS ? " (SIGBUS)" : "");
     Put(" ===\nbacktrace (program+offset; addr2line -f -C -e ~/.local/bin/dlssnr-gui-gtk <offset> names them):\n");
     void* frames[64];
@@ -4754,6 +5020,7 @@ void OnFatal(int sig) {
         const int m = open(g_marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (m >= 0) close(m);
     }
+#endif
     signal(sig, SIG_DFL);
     raise(sig);
 }
@@ -4787,7 +5054,12 @@ void Start() {
         g_remove(marker.c_str());
     }
     if (Exists(log)) g_rename(log.c_str(), g_oldLog.c_str());
+#ifdef _WIN32
+    g_fd = _wopen(dlssnr::plat::Wide(log).c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_NOINHERIT | _O_BINARY,
+                  _S_IREAD | _S_IWRITE);
+#else
     g_fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
     {
         GDateTime* now = g_date_time_new_now_local();
         gchar* when = g_date_time_format(now, "%Y-%m-%d %H:%M:%S");
@@ -4803,7 +5075,7 @@ void Start() {
         in >> failed;
     }
     if (failed >= 2) {
-        const std::string layoutFile = Env("XDG_CONFIG_HOME", Home() + "/.config") + "/dlssnr/layout.ini";
+        const std::string layoutFile = ConfigDir() + "/layout.ini";
         if (Exists(layoutFile)) {
             g_rename(layoutFile.c_str(), (layoutFile + ".crashed").c_str());
             g_safeStart = true;
@@ -4816,6 +5088,9 @@ void Start() {
         out << failed + 1 << "\n";
     }
 
+#ifdef _WIN32
+    for (int sig : {SIGSEGV, SIGFPE, SIGILL, SIGABRT}) signal(sig, OnFatal);
+#else
     void* warm[1];
     backtrace(warm, 1);  // loads what backtrace needs now, not inside the signal handler
     struct sigaction sa{};
@@ -4823,6 +5098,7 @@ void Start() {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESETHAND;
     for (int sig : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT}) sigaction(sig, &sa, nullptr);
+#endif
     g_log_set_writer_func(Writer, nullptr, nullptr);
 }
 
@@ -5036,6 +5312,7 @@ int main(int argc, char** argv) {
     argv[argc] = nullptr;
     LoadConfig();
     LoadGtkIni();
+    if (kNativeWindows) A.trayOn = false;  // no tray on Windows yet (LINUX ONLY in Settings)
     crashlog::Start();
     // The environment wins over the stored config, the order the layer and the helper use.
     const std::string shmEnv = Env("DLSSNR_SHM");
@@ -5048,11 +5325,17 @@ int main(int argc, char** argv) {
     EnsureShm();
     RestoreSettings();
 
-    A.app = adw_application_new("io.github.dlss5vklayer.gui", G_APPLICATION_DEFAULT_FLAGS);
+    // Windows has no session bus; a unique GApplication would try to autolaunch one (gdbus.exe).
+    A.app = adw_application_new("io.github.dlss5vklayer.gui",
+                                kNativeWindows ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(A.app, "activate", G_CALLBACK(Activate), nullptr);
     const int status = g_application_run(G_APPLICATION(A.app), argc, argv);
     g_object_unref(A.app);
     A.win = nullptr;
+#ifdef _WIN32
+    if (A.shmBase) UnmapViewOfFile(A.shmBase);
+#else
     if (A.shmBase) munmap(A.shmBase, ShmTotalBytes());
+#endif
     return status;
 }

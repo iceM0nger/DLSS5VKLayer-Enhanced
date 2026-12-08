@@ -2,3 +2,5 @@ option('layer32', type: 'boolean', value: true,
   description: 'Build the 32-bit layer (used by the Linux 32-bit cross build)')
 option('windows_layer', type: 'boolean', value: true,
   description: 'Windows cross build: also build the Vulkan layer DLL and its install files')
+option('windows_gui', type: 'boolean', value: false,
+  description: 'Windows cross build: build only the settings window (gui_gtk) against MSYS2 GTK4 (meson/cross-clang-ucrt64-gtk.ini)')

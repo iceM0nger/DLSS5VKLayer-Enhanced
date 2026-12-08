@@ -27,6 +27,10 @@ Branch `windows-port` only.
   drawing until the next key (vkcube froze on every other press). Linux, Proton included, keeps F10.
 - The helper on native Windows no longer crashes at start (its exception guard read thread-local storage that was
   not set up for the thread it ran on).
+- Windows port, stage 3 (not yet tested): the GTK settings window runs on Windows (`dlssnr_gui.exe`, installed by
+  `install.ps1` with a Start menu entry). It starts and stops the helper, turns auto-inject on and off through the
+  registry, and can start at login. Parts that only exist on Linux (Proton runner, tray icon, Wayland app ID, KDE
+  window rule, `dlssnr-shmctl` shortcuts) stay in the window, greyed out and marked LINUX ONLY.
 
 ## [0.5.4] — 2026-12-07 — Auto-inject
 

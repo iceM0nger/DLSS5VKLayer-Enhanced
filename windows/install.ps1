@@ -36,6 +36,25 @@ if ($AutoInject) {
     Remove-ItemProperty -Path $key -Name $auto -ErrorAction SilentlyContinue
 }
 
+# The settings window (stage 3), when the package has it: gui\bin\dlssnr_gui.exe with GTK beside it.
+$guiSrc  = Join-Path $src 'gui'
+$guiDest = Join-Path $env:LOCALAPPDATA 'dlssnr\gui'
+if (Test-Path (Join-Path $guiSrc 'bin\dlssnr_gui.exe')) {
+    try {
+        if (Test-Path $guiDest) { Remove-Item -Recurse -Force $guiDest }
+        Copy-Item -Recurse -Force $guiSrc $guiDest
+    } catch {
+        throw "Copying the window failed. Close it (and its tray/startup copy), then run this again. $_"
+    }
+    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'DLSS5-NR-VKLayer Enhanced.lnk'
+    $sh = New-Object -ComObject WScript.Shell
+    $s = $sh.CreateShortcut($lnk)
+    $s.TargetPath = Join-Path $guiDest 'bin\dlssnr_gui.exe'
+    $s.WorkingDirectory = Join-Path $guiDest 'bin'
+    $s.Save()
+    Write-Host "Window installed to $guiDest (Start menu: DLSS5-NR-VKLayer Enhanced)"
+}
+
 Write-Host "Installed to $dest"
 Write-Host "Layer registered: $manifest"
 if ($AutoInject) { Write-Host "Auto-inject registered: $auto" }

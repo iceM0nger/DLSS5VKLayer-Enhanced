@@ -539,3 +539,25 @@ first `Guarded` call) and drop debug-print exceptions before any lookup.
 | `layer_linux/src/composition.cpp` | `kXferHandleType`, `kXferQueueFamily`, `DupFdCloexec` (DuplicateHandle in-process) and `CloseXferFd` per platform. `ImportFdMemory` on Windows: `VkImportMemoryWin32HandleInfoKHR` + `VkMemoryDedicatedAllocateInfo`; a Win32 import does not take ownership, so the duplicate is always closed. |
 
 No shared-memory protocol change: a Win32 handle value has 32 significant bits and fits the `*Fd` fields.
+
+
+## Windows port, stage 3: the GTK window on Windows (2026-12-08, cross-built, not run yet)
+
+The user's rule: no new interface. `gui_gtk` is reused; what only Linux has stays in it, greyed out, marked LINUX ONLY
+(`LinuxOnly(Section&)` greys the whole list and puts the mark in the section's title line; `LinuxOnlyRow` greys one
+row and adds the mark as a suffix; both do nothing on Linux).
+
+| Area | Change and why |
+|---|---|
+| Toolchain | GTK4 is only in MSYS2's `ucrt64` repo (the `mingw64` one dropped it), so the window builds against a UCRT sysroot, apart from the layer and helper (MSVCRT mingw-w64 13). MSYS2's libstdc++ is GCC 16: clang 18 fails in `stl_iterator.h`, clang 20 is fine. Static libstdc++ pulls in winpthread symbols, so the C++ runtime is linked dynamically and shipped (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`); `-lpthread` for the inline `std::mutex` code. `win_subsystem: 'windows'`: no console. |
+| Bundle | GTK finds `share\` and `lib\` beside `bin\`. `glib-compile-schemas` (the Linux one reads MSYS2's XML) for the file dialogs; Adwaita + hicolor icons; MSYS2 writes `loaders.cache` at install time on Windows, so `bundle_gui.sh` writes the SVG loader's entry by hand (relative path, which gdk-pixbuf resolves from its install folder). |
+| Paths | `ConfigDir()`/`DataDir()`/`DefaultLogPath()`/`IconRoot()`: `%LOCALAPPDATA%\dlssnr` on Windows (the helper's and layer's logs are there already). |
+| Shared memory | `dlssnr::plat::ShmOpenFile` + `ShmMapView`, the layer's own code; the view keeps the mapping alive after the handles close. |
+| Helper | No launcher script on Windows: `dlssnr_helper.exe` beside the window, then `%LOCALAPPDATA%\dlssnr\layer`. Start: `CreateProcessW`, `CREATE_NO_WINDOW`, its own folder as working directory, `DLSSNR_SHM`/`DLSSNR_LOG` set. Stop: the quit flag only. Running: any `dlssnr_helper.exe` in a Toolhelp snapshot (it may have been started by hand). |
+| Liveness | `PidAlive`: `OpenProcess` + `GetExitCodeProcess` where Linux uses `kill(pid, 0)`. |
+| Auto-inject | Windows: register `VkLayer_NV_dlssnr_auto.json` (beside the window, then `dlssnr\layer`) in `HKCU\SOFTWARE\Khronos\Vulkan\ImplicitLayers`; off removes every value naming that file. Same switch and Inject button. |
+| Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value "DLSS5-NR-VKLayer Enhanced". The row says "Start at login" (no tray to minimise into). |
+| Tray | `SyncTray` returns on Windows and `trayOn` is forced off: StatusNotifierItem is D-Bus, and GLib on Windows would try to autolaunch a session bus. A Windows tray icon (`Shell_NotifyIcon`) would be new code; left for later. |
+| Crash log | `signal()` for SEGV/FPE/ILL/ABRT, no `backtrace()`; the log points at Event Viewer. |
+| NVML | `nvml.dll` from System32, then NVSMI. |
+

@@ -42,7 +42,8 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
    helper starts, settings move between the window and the layer.
 2. **Fast path.** GPU memory shared through Win32 handles instead of dma-buf. Test on a real RTX PC.
 3. **Helper and window.** The helper's Wine-only parts (runner, `Z:\` paths, `/proc` through Wine) are
-   skipped on Windows; the Qt window builds for Windows and can start and stop the helper.
+   skipped on Windows; the GTK window (`gui_gtk`, the full one: inject, OSD, frame generation, tray) builds for
+   Windows and can start and stop the helper.
    **The user's rule: no new interface for Windows.** The existing window is reused as it is; every
    Linux-only function (ENV_MOD, Proton runner, evdev, dma-buf, the autostart entry, and the like) stays
    in place but is greyed out and marked **LINUX ONLY**.
@@ -101,3 +102,17 @@ Toolchain notes (found building in a cloud session, Ubuntu 24.04 mingw-w64 13 + 
 - 2026-12-08, first stage 2 run in the VM (vkcube): `[fd] Win32 handle exchange ready`, proxy and answer exported
   (500x500) and `imported ... (Win32 handle)` in the layer, frames round-tripped. Frame generation's image not yet
   exercised (needs a game and FG 2x).
+- 2026-12-08: **stage 3 written, cross-builds, not run yet.** The window is `gui_gtk` (the Qt one lacks inject, OSD,
+  frame generation and the tray). GTK4 for Windows exists only in MSYS2's UCRT64 repo, so the window is a separate
+  build: `windows/fetch_gtk_sysroot.sh` unpacks MSYS2's packages to `/opt/msys2/ucrt64`,
+  `meson/cross-clang-ucrt64-gtk.ini` + `-Dwindows_gui=true` builds `dlssnr_gui.exe` against them (clang 20+: MSYS2
+  ships GCC 16's C++ headers, which clang 18 cannot read), `windows/bundle_gui.sh` adds the DLLs, icons, compiled
+  schemas and the SVG pixbuf loader (75 MB). `install.ps1` copies a `gui\` folder to `%LOCALAPPDATA%\dlssnr\gui`
+  and adds a Start menu entry. In the window on Windows: config, profiles, layout and logs in `%LOCALAPPDATA%\dlssnr`;
+  shared memory through `common/platform.h`; the helper started directly (`CreateProcessW`, no console), stopped
+  with the quit flag, seen as running when any `dlssnr_helper.exe` is; auto-inject registers or removes
+  `VkLayer_NV_dlssnr_auto.json` in `HKCU\...\Vulkan\ImplicitLayers`; "Start at login" is the `HKCU\...\Run` entry;
+  NVML from `nvml.dll`. **Greyed out and marked LINUX ONLY:** Runner (section and Info row), the tray rows,
+  Window Identity (Wayland app ID), the KDE streaming-window rule, the two `dlssnr-shmctl` desktop-shortcut rows.
+  The crash log has no backtrace on Windows (Event Viewer, event 1000, has the module and offset).
+

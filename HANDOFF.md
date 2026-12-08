@@ -77,7 +77,10 @@ Linux only. Do not port it.**
 **Claude cannot compile on the user's PC:** the sandbox has no meson or compilers. **A cloud session can:** install
 `mingw-w64` and `meson` (apt/pip), switch mingw to the posix thread model and hide
 `/usr/lib/gcc/x86_64-w64-mingw32/13-win32` so clang uses `13-posix`, then cross-build with
-`meson/cross-clang-mingw64.ini`. The user builds in **Konsole**, not
+`meson/cross-clang-mingw64.ini`. The settings window is a second build (MSYS2's GTK, clang 20+):
+`windows/fetch_gtk_sysroot.sh`, `meson/cross-clang-ucrt64-gtk.ini -Dwindows_gui=true`, `windows/bundle_gui.sh`; a
+cloud session needs `repo.msys2.org` allowed (the personal environment `DLSS5VKLayer-Enhanced` has it), `clang-20`
+and `libglib2.0-bin` from apt. The user builds in **Konsole**, not
 with `!` in the chat, and reports errors. After installing, the game must be restarted.
 
 The Linux build uses meson. Windows pieces are cross-built on Linux with `meson/cross-clang-mingw64.ini` (clang
@@ -100,7 +103,8 @@ Vulkan game, frame generation 2x, the inject key. A cloud session can build the 
 **Later stages:**
 - **Stage 2:** GPU sharing with `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT` and `DuplicateHandle`.
 - **Stage 3:** the existing window on Windows. **No new interface:** Linux-only functions stay, greyed out and
-  marked **LINUX ONLY** (the user's rule).
+  marked **LINUX ONLY** (the user's rule). The GTK window (`gui_gtk`) is the one; written and cross-built
+  2026-12-08, **not run on Windows yet**. Build: see the stage 3 log entry in `WINDOWS_PORT.md`.
 - **Stage 4:** a zip package.
 - **DirectX games:** the user puts DXVK / vkd3d-proton beside the game.
 
