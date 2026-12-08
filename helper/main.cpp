@@ -11,6 +11,7 @@
 #include <vulkan/vulkan_win32.h>
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -832,6 +833,25 @@ static void CloseExport(int& fd) {
     fd = -1;
 }
 
+// The first export sequence of this helper run. Every run used to start at 1, so a helper started
+// after another found "seq 1" already in the header, skipped restating its pid and handles, and the
+// layer kept trying the old helper's (Windows error 87: no such process). Starting from a number
+// unique to the run makes a stale header never match.
+static uint32_t NextExportSeq(uint32_t seq) {
+    if (seq != 0) return seq + 1 ? seq + 1 : 1;
+    static const uint32_t base = [] {
+#ifdef _WIN32
+        const uint32_t pid = uint32_t(GetCurrentProcessId());
+#else
+        const uint32_t pid = uint32_t(getpid());
+#endif
+        const uint32_t t = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint32_t b = (pid << 16) ^ t;
+        return b ? b : 1u;
+    }();
+    return base;
+}
+
 // Build an RGBA8 image in memory that can leave this process as a dma-buf, and hand out the fd.
 // The fd stays open here: the layer opens its own reference through /proc, and the number must
 // stay meaningful until the image is rebuilt.
@@ -945,11 +965,11 @@ static bool EnsureProxyOut(VkCtx& c, ShmHeader* hdr, uint32_t w, uint32_t h, VkF
     c.proxyH = h;
     if (sizeChanged || c.proxySeq == 0) {
         ++c.proxyGen;
-        ++c.proxySeq;
+        c.proxySeq = NextExportSeq(c.proxySeq);
     }
     // Restate the descriptor whenever the header does not carry this sequence -- first frame,
     // rebuild, or a header re-initialised by another process under us.
-    if (hdr->proxyExportSeq.load() != c.proxySeq) {
+    if (hdr->proxyExportSeq.load() != c.proxySeq || hdr->proxyPid.load() != c.linuxPid) {
         hdr->proxyPid.store(c.linuxPid);
         hdr->proxyFd.store(uint32_t(c.proxyExportFd));
         hdr->proxyGen.store(c.proxyGen);
@@ -971,9 +991,9 @@ static bool EnsureAnswerOut(VkCtx& c, ShmHeader* hdr, uint32_t w, uint32_t h, Vk
     }
     if (sizeChanged || c.answerSeq == 0) {
         ++c.answerGen;
-        ++c.answerSeq;
+        c.answerSeq = NextExportSeq(c.answerSeq);
     }
-    if (hdr->answerExportSeq.load() != c.answerSeq) {
+    if (hdr->answerExportSeq.load() != c.answerSeq || hdr->answerPid.load() != c.linuxPid) {
         hdr->answerPid.store(c.linuxPid);
         hdr->answerFd.store(uint32_t(c.answerExportFd));
         hdr->answerGen.store(c.answerGen);
@@ -996,9 +1016,9 @@ static bool EnsureGenOut(VkCtx& c, ShmHeader* hdr, uint32_t w, uint32_t h, VkFor
     }
     if (sizeChanged || c.genSeq == 0) {
         ++c.genGen;
-        ++c.genSeq;
+        c.genSeq = NextExportSeq(c.genSeq);
     }
-    if (hdr->genExportSeq.load() != c.genSeq) {
+    if (hdr->genExportSeq.load() != c.genSeq || hdr->genPid.load() != c.linuxPid) {
         hdr->genPid.store(c.linuxPid);
         hdr->genFd.store(uint32_t(c.genExportFd));
         hdr->genGen.store(c.genGen);

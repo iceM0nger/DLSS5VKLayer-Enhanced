@@ -90,6 +90,7 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
 
 - GPU crash markers (VK_NV_device_diagnostic_checkpoints): after a DEVICE_LOST the log lists the last layer step the GPU reached. Opt-in with `DLSSNR_CHECKPOINTS=1` (on by default they seemed to stop Doom Eternal importing the helper's images).
 - Windows: frame generation no longer asks the helper for generated frames when the swapchain has no spare image to show them (it cost a 20 MB read-back per frame for nothing).
+- Helper: export sequences start from a number unique to each run, and the header is restated whenever it names another pid. A helper restarted while the shared-memory file held "seq 1" from the last run never published its own pid and handles, so the layer kept trying the old helper's (Windows error 87) and every frame fell back to shared memory -- the cause of the slow NR and FG on Windows.
 - Windows: the layer logs why it cannot take the helper's image handles (error code; access denied means the helper runs as Administrator and the game does not), and the helper warns at start when it is elevated.
 - A failed import of the helper's proxy/answer image is now logged instead of silently falling back to shared memory.
 - OSD, badge and toggle labels use no blits at all: the corner is copied as raw bits into a buffer, `badge.comp` unpacks it (RGBA8/BGRA8, both 10-bit layouts, RGBA16F, sRGB or not), blends and packs it, and it is copied back. GPU markers showed Doom Eternal (Windows, NVIDIA) losing the device on any blit from its swapchain format.

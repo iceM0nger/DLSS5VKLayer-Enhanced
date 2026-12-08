@@ -696,3 +696,10 @@ the extension was not the cause. AdoptPeerFd opens the helper with PROCESS_DUP_H
 game cannot do to an elevated helper; most likely the GUI/helper was started from an Administrator shell.
 AdoptPeerFd now logs the Win32 error, and the helper warns when its token is elevated. If elevation must be
 supported, the helper would have to push handles into the game instead (DuplicateHandle into layerPid).
+
+Error code in: 87 (ERROR_INVALID_PARAMETER) on OpenProcess, pid 11576, while the running helper was pid
+12212. Not elevation: the header held the previous helper's pid and handle. Each helper run started its
+export sequences at 1, and Ensure*Out only restates pid/fd when the header's sequence differs -- a new run
+found "1" already there and skipped it. Sequences now start at NextExportSeq's per-run base (pid and clock
+mixed), and the header is also restated when its pid is not this process. The layer then sees a new
+sequence and imports afresh, including across a helper restart in the same game session.
