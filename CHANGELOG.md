@@ -35,6 +35,9 @@ Branch `windows-port` only.
 - Fixed: a game started while the window or the helper ran woke by itself about 3 s later, answering the Inject
   click from the previous session (Doom Eternal then hung on its title screen). Came from the frame generation
   fix above, which opened the shared memory before the asleep layer had noted which requests were old.
+- Native Windows: the idle repaint (redraws a still picture when a game stops presenting) is off by default
+  (`DLSSNR_IDLE_REPAINT=1` turns it on). It hung Doom Eternal right after Inject: a game that only paused was taken
+  for idle, and the swapchain image the repaint took never came back. Linux keeps it.
 - `install.ps1` removes the "downloaded from the internet" mark from the files it installs, so SmartScreen no longer
   stops `dlssnr_gui.exe` ("Unknown publisher": the programs are not code-signed).
 - `install.ps1` no longer turns auto-inject off when run again without `-AutoInject` (an update kept the files but

@@ -265,6 +265,14 @@ static bool ShmMapGen(ShmMap& s, size_t bytes) {
     return true;
 }
 
+static bool RepaintForced() {
+    static const bool forced = [] {
+        const char* v = getenv("DLSSNR_IDLE_REPAINT");
+        return v && v[0] == '1';
+    }();
+    return forced;
+}
+
 static bool ShmOpen(ShmMap& s) {
     if (s.hdr) return true;
     const char* path = getenv("DLSSNR_SHM");
@@ -1558,6 +1566,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
     // was enabled and no helper was running.
     //
     // DLSSNR_IDLE_REPAINT=0 turns it off.
+    // DLSSNR_IDLE_REPAINT=1 forces the repaint where it is off by default (native Windows).
+#ifdef _WIN32
+    static constexpr bool kRepaintImagesByDefault = false;
+#else
+    static constexpr bool kRepaintImagesByDefault = true;
+#endif
     static const bool repaintWanted = [] {
         const char* v = getenv("DLSSNR_IDLE_REPAINT");
         return !(v && v[0] == '0');
@@ -1571,6 +1585,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                 if (!EnvRequested() && dc->shm.hdr && dc->shm.hdr->injectOwner.load() == InjectToken())
                     dc->shm.hdr->injectBeatMs.store(MonoMs32());
                 if (dc->inert.load() || !dc->shm.hdr || dc->shm.dead) continue;
+                // Native Windows: the heartbeat above, never the repaint. Twice in Doom Eternal a game that
+                // only paused (the first frame after a wake, frame generation starting) was taken for idle,
+                // the repaint's acquire took an image whose fence never signalled, and the game hung
+                // waiting for it. DLSSNR_IDLE_REPAINT=1 turns it back on.
+                if (!kRepaintImagesByDefault && !RepaintForced()) continue;
 
                 // Idle: long enough that a player between frames is not mistaken for one that has
                 // stopped, short enough that a still picture answers a slider while the hand is

@@ -638,3 +638,13 @@ and PQ-encoded, then blended in PQ code; 2 scRGB -- linearised and scaled to 203
 (swapchain → rgba16f blit → shader → blit back) is unchanged; a blit of a 10-bit UNORM PQ image carries the code
 values through as 0..1. `OverlayHdrMode(sc)` sets the mode before every Record. Blending in PQ code is not exact
 light arithmetic, which only shows on the anti-aliased edges of the text.
+
+## Idle repaint off on native Windows (2026-12-08)
+
+With the in-flight guard in place it hung Doom Eternal once more: Inject, the helper's first frame not yet usable,
+then `[layer] idle repaint: the acquired image never became ready` within a second. The game was not inside a
+present this time but paused elsewhere (its own fence or acquire), which no guard on our side can see. On
+Windows the repaint's acquire hands out an image whose fence only signals once the game presents again, so the
+two wait on each other. The repaint thread still runs (it carries the inject heartbeat the window reads) but
+skips the repaint itself on `_WIN32` unless `DLSSNR_IDLE_REPAINT=1`. Lost on Windows: a paused game's still
+picture is not re-composed when a setting changes.
