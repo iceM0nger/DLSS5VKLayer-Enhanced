@@ -366,12 +366,28 @@ static int AdoptPeerFd(uint32_t pid, uint32_t fd) {
     // so PROCESS_DUP_HANDLE is granted; the handle value rides in the header's fd field.
     if (!pid || fd == 0) return -1;
     HANDLE helper = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid);
-    if (!helper) return -1;
+    if (!helper) {
+        const DWORD err = GetLastError();
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 3)
+            Log("[fd] cannot open the helper (pid %u) to take its image handles: error %lu%s", pid,
+                (unsigned long) err,
+                err == ERROR_ACCESS_DENIED ? " -- the helper or the GUI is running as Administrator and the "
+                                             "game is not; start the GUI normally (not as Administrator)"
+                                           : "");
+        return -1;
+    }
     HANDLE out = nullptr;
     const BOOL ok = DuplicateHandle(helper, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(fd)),
                                     GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(helper);
-    return ok ? static_cast<int>(reinterpret_cast<intptr_t>(out)) : -1;
+    if (!ok) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 3) Log("[fd] DuplicateHandle from the helper failed: error %lu", (unsigned long) err);
+        return -1;
+    }
+    return static_cast<int>(reinterpret_cast<intptr_t>(out));
 #else
     if (!pid || fd == 0 || fd > 1000000u) return -1;
 #ifdef __NR_pidfd_open

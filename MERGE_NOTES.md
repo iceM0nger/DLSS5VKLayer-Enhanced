@@ -690,3 +690,9 @@ confirmed that this restores the imports.
 Same log: FG was switched on in a game started with FG off, so the swapchain had no spare image and no
 generated frame could be shown -- yet the helper still generated and read back a 3440x1440 frame into
 shared memory each frame. On Windows the layer now asks for generated frames only when `sc.extraImage`.
+
+Next log: "could not import the helper's proxy image (seq 1, handle NOT opened)" -- AdoptPeerFd failed, so
+the extension was not the cause. AdoptPeerFd opens the helper with PROCESS_DUP_HANDLE, which a non-elevated
+game cannot do to an elevated helper; most likely the GUI/helper was started from an Administrator shell.
+AdoptPeerFd now logs the Win32 error, and the helper warns when its token is elevated. If elevation must be
+supported, the helper would have to push handles into the game instead (DuplicateHandle into layerPid).

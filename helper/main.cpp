@@ -3626,6 +3626,17 @@ int main() {
                 ns.vk.linuxPid = GetCurrentProcessId();
                 ns.vk.dmaBuf = true;
                 Log("[fd] Win32 handle exchange ready (pid %u)", ns.vk.linuxPid);
+                // A game that is not elevated cannot open an elevated helper to take the handles.
+                HANDLE token = nullptr;
+                if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+                    TOKEN_ELEVATION el{};
+                    DWORD len = 0;
+                    if (GetTokenInformation(token, TokenElevation, &el, sizeof(el), &len) && el.TokenIsElevated)
+                        Log("[fd] WARNING: the helper is running as Administrator. Games are not, so they cannot "
+                            "take its images and every frame goes through slow shared memory. Start the GUI "
+                            "normally (not as Administrator).");
+                    CloseHandle(token);
+                }
             } else {
                 Log("[fd] no VK_KHR_external_memory_win32; shared memory transport stays");
             }
