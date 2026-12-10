@@ -709,6 +709,10 @@ static bool ShmProcessFrame(ShmMap& s, uint32_t w, uint32_t h, size_t bytes, con
 struct InstanceChain {
     PFN_vkGetInstanceProcAddr next_gipa = nullptr;
     bool surfaceMaintenance1 = false;
+    // The application is a DX translator (vkd3d-proton or DXVK, by VkApplicationInfo's engine name).
+    // On native Windows such a game crashed at start (GPU lost on its first frame) whenever an asleep
+    // layer gave its swapchain the spare image for frame generation, so it gets one only once awake.
+    bool translator = false;
 
     // The instance-level entry points the composition needs, resolved once. Kept here rather than on
     // the device chain because this is where the VkInstance handle is in scope.
@@ -1339,6 +1343,16 @@ static void InjectPollAsleep(DeviceChain* dc) {
 // ---------------------------------------------------------------------------
 // Instance hooks
 // ---------------------------------------------------------------------------
+// Case-insensitive prefix compare (strncasecmp is not on Windows' CRT under that name).
+static int strncasecmp_portable(const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+        const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+        if (ca != cb || !ca) return ca - cb;
+    }
+    return 0;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
     VkInstance* pInstance) {
@@ -1364,6 +1378,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
 
     InstanceChain chain{};
     chain.next_gipa = next_gipa;
+    if (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName) {
+        const char* e = pCreateInfo->pApplicationInfo->pEngineName;
+        chain.translator = !strncasecmp_portable(e, "vkd3d", 5) || !strncasecmp_portable(e, "DXVK", 4);
+    }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         if (!std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
                          VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)) {
@@ -2033,7 +2051,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
             const char* v = getenv("DLSSNR_SPARE_IMAGE");
             return !(v && v[0] == '0');
         }();
-        if (always) {
+        if (dc->instance && dc->instance->translator) {
+            // vkd3d-proton / DXVK: the spare image only when frame generation is on and the layer is
+            // awake (see InstanceChain::translator). Woken later, frame generation waits for the game's
+            // next swapchain (a resolution or window mode change).
+            std::lock_guard<std::mutex> lk(dc->lock);
+            extraImage = FrameGenWanted(dc);
+        } else if (always) {
             extraImage = true;
         } else {
             std::lock_guard<std::mutex> lk(dc->lock);
@@ -2046,6 +2070,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     }
     char spareNote[160] = {};
     if (extraImage) m.minImageCount += 1;
+    else if (dc->instance && dc->instance->translator)
+        snprintf(spareNote, sizeof(spareNote),
+                 "not asked for: a vkd3d-proton/DXVK game gets it only while awake with frame generation on");
     else
         snprintf(spareNote, sizeof(spareNote), "not asked for (inert %d, enabled %d, format %d supported %d)",
                  int(dc->inert.load()), int(LayerEnabled()), int(pCreateInfo->imageFormat),

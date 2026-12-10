@@ -879,3 +879,10 @@ proxy (54-98 vs 60-95), so the proxy is not the Doom slowdown.
 FG.log (user asked): lines starting "[mfg]" are copied there. Layer: log.h WriteLogLine (one sink,
 same lock, 8 MB rotation, DLSSNR_LOG's folder when set). Helper: core/logging.h Log (adds HH:MM:SS and pid,
 since helper lines have no time). Both processes append to one file ("a" mode).
+Dune on native Windows via vkd3d-proton 3.2 + DXVK 3.2.1: random GPU-lost crash on the first UI frame
+(UE log: Breadcrumbs 'RHIThread', SlateUI) while our auto-inject layer was asleep. Auto-inject off: 3/3
+starts fine. DLSSNR_SPARE_IMAGE=0: 3/3 fine. So the Windows always-on spare swapchain image is the cause
+for translators. InstanceChain::translator is set when pEngineName starts with vkd3d/DXVK (case-insensitive);
+such a swapchain gets the spare only if FrameGenWanted (awake + fgMode). Doom and other native Vulkan
+games keep the always-on spare (Doom hung without it). DXVK's d3d11.dll also fixed the Alt+Tab/exit crash
+in nvwgf2umx.dll; dxvk.conf hideNvidiaGpu=False removes the AMD warning but crashes Dune at start.

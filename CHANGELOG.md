@@ -20,6 +20,10 @@ Branch `windows-port` only.
 - Info tab, "Hooked via" now says when the dxgi.dll proxy is in a game (DX12 or DX11, chained or not). For a
   game only the proxy sees, it also fills Game, Process, Resolution and Swapchain format. In a Vulkan game it
   shows both the layer and the proxy, since NVIDIA presents Vulkan through a DXGI swapchain.
+- Windows: a DX12/DX11 game run through vkd3d-proton or DXVK (e.g. Dune: Awakening) no longer crashes at start
+  while the auto-injected layer is asleep. The layer gave its swapchain one extra image for frame generation;
+  such a game now gets it only while the layer is awake with frame generation on. Woken later, frame
+  generation starts after the game's next swapchain (change the resolution or window mode once).
 - `FG.log` beside `layer.log` and `helper.log` (`%LOCALAPPDATA%\dlssnr\FG.log` on Windows,
   `~/.local/state/dlssnr/FG.log` on Linux): every frame generation line from the layer and the helper, with
   the time and which one wrote it. The lines also stay in the other logs.
