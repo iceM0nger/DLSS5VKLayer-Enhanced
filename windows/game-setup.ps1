@@ -7,7 +7,7 @@
 # -Game        the folder with the game's .exe (or the .exe itself, or the game's install folder: an
 #              Unreal game's ...\Binaries\Win64\*-Shipping.exe is then found by itself)
 # -Undo        removes the four files, puts back what they replaced and takes out the Engine.ini line
-# -NoEngineIni leaves Unreal's Engine.ini alone (see below)
+# -HideDriverWarning  Unreal games: also turn off the driver warning box in Engine.ini (see below)
 #
 # Experimental: vkd3d-proton's own README calls native Windows use developer testing. Tested with Dune:
 # Awakening (single player). Not for games with anti-cheat: changed DLLs in the game folder can get an
@@ -15,11 +15,14 @@
 #
 # Unreal games: DXVK shows the NVIDIA card to the game as an AMD one (that keeps the game off NVIDIA-only
 # paths that would crash on a vkd3d device), so Unreal warns about an "AMD driver with known issues".
-# The script adds r.WarnOfBadDrivers=0 under [SystemSettings] in the game's Engine.ini to stop it.
+# -HideDriverWarning adds r.WarnOfBadDrivers=0 under [SystemSettings] in the game's Engine.ini to stop it.
+# Off by default: in Dune: Awakening the box is what keeps the game alive. Without it (box off) the game
+# loses the GPU on its first frame, with our layer or without; clicking OK on the box gives it the time
+# it needs. A 2-4 s wait in the layer at the same point did not help.
 param(
     [Parameter(Mandatory = $true)][string]$Game,
     [switch]$Undo,
-    [switch]$NoEngineIni
+    [switch]$HideDriverWarning
 )
 $ErrorActionPreference = 'Stop'
 
@@ -154,7 +157,7 @@ try {
         $out.Add("installed=$name")
         Write-Host "Copied $name"
     }
-    if (-not $NoEngineIni) {
+    if ($HideDriverWarning) {
         $ini = Find-EngineIni $dir
         if ($ini) {
             $how = Add-IniLine $ini
@@ -163,6 +166,9 @@ try {
         } else {
             Write-Host 'Not an Unreal game (or its Engine.ini was not found): the AMD-driver warning, if any, is left as it is.'
         }
+    } else {
+        Write-Host "Unreal's driver warning box (if the game shows one) is left on: click OK on it. It is what keeps"
+        Write-Host 'Dune: Awakening from crashing at start (see -HideDriverWarning in the script).'
     }
 } finally {
     # Written even when a step failed, so -Undo can take back what was done.

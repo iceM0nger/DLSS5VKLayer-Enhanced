@@ -928,3 +928,6 @@ same file sizes as the user's files (hashes not compared); 2.7.1 vulkan-1.dll st
   by default on Windows, 0 elsewhere; `DLSSNR_VKD3D_START_PAUSE_MS` overrides it (max 30000). Logged.
 - Untested: if 2 s is not enough, a longer wait is the next try; if a wait does not help at all, the
   script goes back to leaving the warning on.
+- Result: the 2 s wait did not help (box off still crashed). Reverted, so no start-up wait in the layer.
+  game-setup.ps1 now leaves the box on by default; `-HideDriverWarning` writes the Engine.ini line.
+  The user's call: keep the box, click OK. Cause of the crash without the box still unknown.

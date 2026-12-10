@@ -30,13 +30,10 @@ Branch `windows-port` only.
   noticing), so neural rendering and frame generation start without a resolution change or restart.
 - Windows: `game-setup.ps1` sets up a DX12/DX11 game for the layer in one step. It copies DXVK 3.2.1
   (`dxgi.dll`, `d3d11.dll`) and vkd3d-proton 3.2 (`d3d12.dll`, `d3d12core.dll`) next to the game's .exe, keeps
-  any file it replaces in `dlssnr-backup`, and in an Unreal game adds `r.WarnOfBadDrivers=0` to Engine.ini so
-  the "AMD driver with known issues" window no longer shows. `-Undo` puts everything back. Experimental; not
-  for games with anti-cheat.
-- Windows, vkd3d-proton games: the layer waits 2 s before the game's first two vkd3d devices. Dune:
-  Awakening lost the GPU on its first frame once Unreal's driver-warning box was turned off, even without
-  our layer: the box had been holding the game up at exactly that point. Needs Auto-inject on (the layer
-  must be loaded). `DLSSNR_VKD3D_START_PAUSE_MS` sets the wait, `0` turns it off.
+  any file it replaces in `dlssnr-backup`, and `-Undo` puts everything back. Experimental; not for games
+  with anti-cheat. Unreal's "known issues with graphics driver" box is left on: in Dune: Awakening it is what
+  keeps the game from crashing at start, so click OK on it. `-HideDriverWarning` turns it off in Engine.ini
+  for games that do not need it.
 - `third_party/dxvk/3.2.1` (dxgi.dll, d3d11.dll) and `third_party/vkd3d-proton/3.2` (d3d12.dll,
   d3d12core.dll): the unmodified release files that run Dune: Awakening's DX12 through our Vulkan layer on
   native Windows. Upstream calls native Windows use developer testing.

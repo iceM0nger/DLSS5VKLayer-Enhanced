@@ -713,7 +713,6 @@ struct InstanceChain {
     // On native Windows such a game crashed at start (GPU lost on its first frame) whenever an asleep
     // layer gave its swapchain the spare image for frame generation, so it gets one only once awake.
     bool translator = false;
-    bool vkd3d = false;        // the DX12 half (engine "vkd3d"), see Vkd3dStartPause
 
     // The instance-level entry points the composition needs, resolved once. Kept here rather than on
     // the device chain because this is where the VkInstance handle is in scope.
@@ -1386,7 +1385,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     if (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName) {
         const char* e = pCreateInfo->pApplicationInfo->pEngineName;
         chain.translator = !strncasecmp_portable(e, "vkd3d", 5) || !strncasecmp_portable(e, "DXVK", 4);
-        chain.vkd3d = !strncasecmp_portable(e, "vkd3d", 5);
         if (chain.translator) g_anyTranslator.store(true);
         if (chain.translator) dlssnr::LogAlways("[layer] instance from engine \"%s\": a vkd3d-proton/DXVK game", e);
     }
@@ -1491,28 +1489,6 @@ static bool CheckpointsWanted() {
 }
 static std::atomic<DeviceChain*> g_markDevice{nullptr};
 
-// Dune: Awakening (Unreal 5.2) through vkd3d-proton on native Windows loses the GPU on its first frame
-// unless something holds the game up between its first D3D12 device (the adapter probe) and the real
-// one. Unreal's "known issues with graphics driver" box did that by accident: with it turned off
-// (r.WarnOfBadDrivers=0) the game crashed at start, with our layer loaded or not. So the layer waits
-// before the first two vkd3d devices of a process. DLSSNR_VKD3D_START_PAUSE_MS sets the wait (0 = off);
-// 2000 ms on Windows, off elsewhere (Proton on Linux does not need it).
-static void Vkd3dStartPause() {
-    static std::atomic<int> s_done{0};
-    if (s_done.fetch_add(1) >= 2) return;
-#ifdef _WIN32
-    int ms = 2000;
-#else
-    int ms = 0;
-#endif
-    if (const char* v = getenv("DLSSNR_VKD3D_START_PAUSE_MS")) ms = atoi(v);
-    if (ms <= 0) return;
-    if (ms > 30000) ms = 30000;
-    dlssnr::LogAlways("[layer] vkd3d-proton device: waiting %d ms before creating it (start-up crash guard; "
-                      "DLSSNR_VKD3D_START_PAUSE_MS=0 turns it off)", ms);
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
-
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
     VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
@@ -1545,7 +1521,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
         auto it = g_phys.find(physicalDevice);
         if (it != g_phys.end()) ic = it->second;
     }
-    if (ic && ic->vkd3d) Vkd3dStartPause();
 
     // VK_EXT_external_memory_host is what lets the transport buffers BE the shared-memory regions,
     // so the proxy and the model's answer never pass through a private staging copy. The two fd
