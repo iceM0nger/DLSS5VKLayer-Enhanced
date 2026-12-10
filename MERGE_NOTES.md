@@ -860,3 +860,5 @@ ForHwnd (15), ForCoreWindow (16), ForComposition (24); swapchain Present (8), Re
 Present1 (22). Proof: a 48x48 green ClearRenderTargetView rect on the present queue (D3D12, 4 allocators
 + fence) or ClearView (D3D11), and dx.log with API, size, format, buffers, presents per second. Test game:
 Dune: Awakening in its single-player mode (no anti-cheat there, per the user).
+Chain-load: if dxgi.chain.dll sits next to the proxy (an existing game-folder dxgi.dll renamed), Real()
+loads it instead of System32\dxgi.dll; Dune's Win64 folder already ships a dxgi.dll.

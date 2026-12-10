@@ -68,6 +68,21 @@ HMODULE g_real = nullptr;
 HMODULE Real() {
     static std::once_flag once;
     std::call_once(once, [] {
+        // A game folder may already hold a dxgi.dll (ReShade, OptiScaler, a mod). Rename it to
+        // dxgi.chain.dll and we load it in place of System32's, so both keep working.
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&Real), &self);
+        wchar_t me[MAX_PATH] = {};
+        GetModuleFileNameW(self, me, MAX_PATH);
+        std::wstring chain(me);
+        size_t slash = chain.find_last_of(L"\\/");
+        chain = (slash == std::wstring::npos ? std::wstring() : chain.substr(0, slash + 1)) + L"dxgi.chain.dll";
+        if (GetFileAttributesW(chain.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            g_real = LoadLibraryW(chain.c_str());
+            if (g_real) { Log("chain-loaded dxgi.chain.dll from the game folder"); return; }
+            Log("could not load dxgi.chain.dll (error %lu), using the system dxgi.dll", GetLastError());
+        }
         wchar_t sys[MAX_PATH] = {};
         GetSystemDirectoryW(sys, MAX_PATH);
         g_real = LoadLibraryW((std::wstring(sys) + L"\\dxgi.dll").c_str());
