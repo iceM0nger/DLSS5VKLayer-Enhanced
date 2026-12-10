@@ -759,3 +759,10 @@ fence or semaphore (Reflex/low latency, present wait), or polling acquire with a
 now reports, once presents stop for 2 s, how many acquires (and the last result) and submits the game made
 since its last present; the first generated frame logs the game's pacing-related device extensions and the
 sTypes on its present's pNext chain.
+
+Watchdog verdict: after the first generated frame Doom made 1 submit and 0 acquires, then waited forever, with
+no layer call stuck. Doom uses no Reflex/present-id extensions and its present carries nothing extra. So
+Doom is blocked on its own GPU work: the game's queue stalls after our extra present. To split the cause,
+GenTestMode(): 1 = present the spare image with a vkCmdCopyImage of the real (composed) frame, never reading
+the helper's imported image; 2 = no extra present, helper still generating. If 1 freezes, presenting a second
+image per frame is the cause; if only 0 freezes, reading/ownership of the imported image is.

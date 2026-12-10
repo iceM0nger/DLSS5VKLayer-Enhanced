@@ -3290,8 +3290,44 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
 // Show the generated frame: an image of our own from the swapchain, the frame copied in, presented
 // now; the caller then holds the real frame back by half the gap between the application's presents.
 // Returns when the real frame should go out, 0 for "now" (nothing was shown, or no gap is known).
-static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queue, VkSwapchainKHR swapchain) {
+// A test switch for the frame generation freeze (Doom Eternal, Windows), read once: DLSSNR_GEN_TEST, else
+// the first character of %LOCALAPPDATA%\dlssnr\gentest.txt (or the runtime dir on Linux) -- a file, so no
+// restart of Steam is needed to change it.
+//   0  normal
+//   1  the spare image shows a copy of the real frame instead of the generated one (the helper's image is
+//      not read): tells presenting the extra image apart from reading the helper's image
+//   2  no extra present at all; the helper still generates and the layer still imports
+static int GenTestMode() {
+    static const int mode = [] {
+        const char* v = getenv("DLSSNR_GEN_TEST");
+        if (v && *v) return atoi(v);
+#ifdef _WIN32
+        const std::string path = ShmRuntimeDir() + "\\gentest.txt";
+#else
+        const std::string path = ShmRuntimeDir() + "/gentest.txt";
+#endif
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            const int c = fgetc(f);
+            fclose(f);
+            if (c >= '0' && c <= '9') return c - '0';
+        }
+        return 0;
+    }();
+    return mode;
+}
+
+static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queue, VkSwapchainKHR swapchain,
+                               VkImage realImage) {
     sc.genReady = false;
+    const int test = GenTestMode();
+    {
+        static std::atomic<bool> said{false};
+        if (test && !said.exchange(true))
+            Log("[mfg] TEST MODE %d: %s", test,
+                test == 1 ? "the spare image shows a copy of the real frame, the helper's image is not read"
+                          : "no extra present; the helper still generates");
+    }
+    if (test == 2) return 0.0;
     if (sc.genOff || !sc.comp || !sc.comp->HasGenerated() || !sc.comp->CanShowGenerated()) return 0.0;
     VkDevice d = dc->self;
     if (!sc.genCb) {
@@ -3360,7 +3396,44 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     dc->vkBeginCommandBuffer(sc.genCb, &bi);
-    sc.comp->RecordGenerated(sc.genCb, sc.images[index]);
+    if (test == 1) {
+        // The real frame, composed and queued in front of this on the same queue, copied as it is.
+        const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        VkImageMemoryBarrier b[2]{};
+        for (auto& x : b) {
+            x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            x.subresourceRange = range;
+        }
+        b[0].image = realImage;
+        b[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b[0].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b[1].image = sc.images[index];
+        b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        dc->table.vkCmdPipelineBarrier(sc.genCb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, 0, nullptr, 0, nullptr, 2, b);
+        VkImageCopy c{};
+        c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.extent = { sc.width, sc.height, 1 };
+        dc->table.vkCmdCopyImage(sc.genCb, realImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc.images[index],
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        b[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        dc->table.vkCmdPipelineBarrier(sc.genCb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                       0, 0, nullptr, 0, nullptr, 2, b);
+    } else {
+        sc.comp->RecordGenerated(sc.genCb, sc.images[index]);
+    }
     // The same overlays the real frame carries, or they blink at the real frame rate: the "active"
     // badge while it shows, and an in-game key's label while it fades.
     RecordBadge(dc, sc, sc.genCb, sc.images[index]);
@@ -3598,7 +3671,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
                                                  /*repaint=*/false, &submittedWaits);
             waitsConsumed = waitsConsumed || submittedWaits;
             if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
-                holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i]);
+                holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i],
+                                               sc.images[pPresentInfo->pImageIndices[i]]);
                 if (sc.genShown == 1 && !sc.pNextLogged) {
                     // What rides on the game's own present (present ids, Reflex/latency markers): a generated
                     // present carries none of it.
