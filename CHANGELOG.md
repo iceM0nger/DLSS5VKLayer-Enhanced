@@ -25,6 +25,12 @@ Branch `windows-port` only.
   such a game's swapchain is now left exactly as the game asked while the layer sleeps (no spare image, no
   extra image usage). Woken later, neural rendering and frame generation start after the game's next
   swapchain (change the resolution or window mode once). layer.log says when it sees such a game.
+- Windows, vkd3d-proton/DXVK games: after Inject the layer asks the game for a new swapchain by itself (it
+  answers the present with VK_SUBOPTIMAL_KHR; vkd3d/DXVK remake their Vulkan swapchain without the game
+  noticing), so neural rendering and frame generation start without a resolution change or restart.
+- `third_party/dxvk/3.2.1` (dxgi.dll, d3d11.dll) and `third_party/vkd3d-proton/3.2` (d3d12.dll,
+  d3d12core.dll): the unmodified release files that run Dune: Awakening's DX12 through our Vulkan layer on
+  native Windows. Upstream calls native Windows use developer testing.
 - `FG.log` beside `layer.log` and `helper.log` (`%LOCALAPPDATA%\dlssnr\FG.log` on Windows,
   `~/.local/state/dlssnr/FG.log` on Linux): every frame generation line from the layer and the helper, with
   the time and which one wrote it. The lines also stay in the other logs.

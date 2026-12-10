@@ -890,3 +890,11 @@ First fix (spare only) still crashed once with auto-inject on. Now an asleep tra
 TRANSFER_SRC/DST usage either, and a swapchain without both usages is passThrough (composition copies need
 them) until the game recreates it. Two LogAlways lines (instance engine name, swapchain asleep/awake) show
 the detection even while asleep. Device extensions are still added; next suspect if it crashes again.
+Result: 3/3 starts fine, 3/3 injects fine; but FG.log showed "no spare image" for the asleep-made swapchain
+(the user thought FG ran; the helper generated, the layer could not show). Hook_QueuePresentKHR is now a
+wrapper over PresentInner: when awake and g_anyTranslator, a VK_SUCCESS present on a translator swapchain
+that is madeAsleep, or lacks the spare while FG is wanted, returns VK_SUBOPTIMAL_KHR (max 240 per
+swapchain, logged first/last) so DXVK/vkd3d recreate it. The "restart the game" text says so for
+translators. Still open: Alt+Tab / exit crash came back once the layer is awake (logs needed), and the
+UE AMD-driver warning. third_party gets DXVK 3.2.1 (dxgi, d3d11) and vkd3d-proton 3.2 (d3d12, d3d12core),
+sha256-identical sizes to the user's files; 2.7.1 vulkan-1.dll stays for the Linux Wine runtime.

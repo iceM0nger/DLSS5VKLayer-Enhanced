@@ -818,6 +818,9 @@ struct SwapchainState {
     bool genOff = false;       // gave up on this swapchain
     bool genReady = false;     // this frame's answer came with a generated frame
     bool extraImage = false;   // asked for one more image at creation
+    bool translator = false;   // made by vkd3d-proton / DXVK (InstanceChain::translator)
+    bool madeAsleep = false;   // such a swapchain made while the layer slept: left as the game asked
+    uint32_t recreateAsks = 0; // presents answered VK_SUBOPTIMAL_KHR to have the game make a new one
     bool pNextLogged = false;
     char spareNote[160] = {};  // how the spare image went at creation, for a log written later (the
                                // layer is often asleep then, and logs nothing)
@@ -917,6 +920,7 @@ struct DeviceChain {
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
 static std::unordered_map<VkPhysicalDevice, InstanceChain*> g_phys;
 static std::unordered_map<VkDevice, DeviceChain*> g_devices;
+static std::atomic<bool> g_anyTranslator{false};  // some instance is vkd3d-proton / DXVK
 static std::mutex g_stateMutex;
 
 // The one swapchain allowed to drive the neural round trip, chosen as the largest in the process.
@@ -1381,6 +1385,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     if (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName) {
         const char* e = pCreateInfo->pApplicationInfo->pEngineName;
         chain.translator = !strncasecmp_portable(e, "vkd3d", 5) || !strncasecmp_portable(e, "DXVK", 4);
+        if (chain.translator) g_anyTranslator.store(true);
         if (chain.translator) dlssnr::LogAlways("[layer] instance from engine \"%s\": a vkd3d-proton/DXVK game", e);
     }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
@@ -2117,6 +2122,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     constexpr VkImageUsageFlags kCopyUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const bool noCopyUsage = (m.imageUsage & kCopyUsage) != kCopyUsage;
     if (noCopyUsage) sc.passThrough = true;
+    sc.translator = dc->instance && dc->instance->translator;
+    sc.madeAsleep = translatorAsleep;
     sc.extraImage = extraImage;
     if (!spareNote[0])
         snprintf(spareNote, sizeof(spareNote), "asked for %u images, got %zu", m.minImageCount, sc.images.size());
@@ -2964,8 +2971,9 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
                 Log("[mfg] frame generation is on, but this swapchain has no spare image to show generated frames "
-                    "(%ux%u, %zu images; at creation: %s); restart the game", sc.width, sc.height,
-                    sc.images.size(), sc.spareNote[0] ? sc.spareNote : "not seen by the layer");
+                    "(%ux%u, %zu images; at creation: %s); %s", sc.width, sc.height,
+                    sc.images.size(), sc.spareNote[0] ? sc.spareNote : "not seen by the layer",
+                    sc.translator ? "asking the game for a new swapchain" : "restart the game");
         }
 #else
         const bool canPresentGen = true;
@@ -3665,8 +3673,7 @@ static void StartWatchdog() {
     });
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
-                                                            const VkPresentInfoKHR* pPresentInfo) {
+static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     DeviceChain* dc = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_stateMutex);
@@ -3865,6 +3872,50 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     const VkResult realResult = dc->vkQueuePresentKHR(queue, &pi);
     if (extraFromMs > 0.0) g_frameT[kTRealPresent] += NowMs() - tReal;
     return realResult;
+}
+
+// vkd3d-proton / DXVK swapchains made while the layer slept are left exactly as the game asked (no copy
+// usage, no spare image), since giving them those crashed Dune at start. Once the layer is awake, a
+// successful present on such a swapchain is answered VK_SUBOPTIMAL_KHR: the translator then makes a new
+// Vulkan swapchain on its own (the game does not see it), and that one is set up for neural rendering
+// and, with frame generation on, gets its spare image. Only for translators; capped per swapchain.
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    const VkResult res = PresentInner(queue, pPresentInfo);
+    if (res != VK_SUCCESS || !g_anyTranslator.load(std::memory_order_relaxed) || !Awake() || !pPresentInfo)
+        return res;
+    DeviceChain* dc = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (g_devices.size() == 1) dc = g_devices.begin()->second;
+        else {
+            for (auto& kv : g_devices) {
+                std::lock_guard<std::mutex> dl(kv.second->lock);
+                if (kv.second->queueFamilies.count(queue)) { dc = kv.second; break; }
+            }
+        }
+    }
+    if (!dc) return res;
+    constexpr uint32_t kMaxAsks = 240;  // about 2-4 s of presents; a translator that ignores it is left alone
+    std::lock_guard<std::mutex> lk(dc->lock);
+    const bool fgWanted = FrameGenWanted(dc);
+    bool ask = false;
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+        auto it = dc->swapchains.find(pPresentInfo->pSwapchains[i]);
+        if (it == dc->swapchains.end()) continue;
+        SwapchainState& sc = it->second;
+        if (!sc.translator) continue;
+        if (!(sc.madeAsleep || (fgWanted && !sc.extraImage))) continue;
+        if (sc.recreateAsks >= kMaxAsks) continue;
+        if (sc.recreateAsks == 0)
+            Log("[layer] vkd3d-proton/DXVK swapchain %ux%u was made %s: asking the game for a new one "
+                "(VK_SUBOPTIMAL_KHR)", sc.width, sc.height,
+                sc.madeAsleep ? "while the layer slept" : "without the spare image frame generation needs");
+        if (++sc.recreateAsks == kMaxAsks)
+            Log("[layer] the game kept this swapchain after %u asks; neural rendering waits for a resolution "
+                "or window mode change", kMaxAsks);
+        ask = true;
+    }
+    return ask ? VK_SUBOPTIMAL_KHR : res;
 }
 
 static DeviceChain* DeviceForQueue(VkQueue queue) {
