@@ -24,7 +24,7 @@
 namespace {
 
 // ── log ──────────────────────────────────────────────────────────────────────────────────────────
-std::mutex g_logLock;
+std::recursive_mutex g_logLock;  // recursive: the crash logger may fire inside Log()
 FILE* g_log = nullptr;
 
 std::wstring LogDir() {
@@ -44,7 +44,7 @@ std::string ExeName() {
 }
 
 void Log(const char* fmt, ...) {
-    std::lock_guard<std::mutex> lk(g_logLock);
+    std::lock_guard<std::recursive_mutex> lk(g_logLock);
     if (!g_log) {
         g_log = _wfopen((LogDir() + L"\\dx.log").c_str(), L"a");
         if (!g_log) return;
@@ -95,6 +95,58 @@ template <typename Fn>
 Fn RealProc(const char* name) {
     HMODULE m = Real();
     return m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
+}
+
+// ── options: %LOCALAPPDATA%\dlssnr\dx.txt, lines "key=value" ─────────────────────────────────────────
+bool g_marker = true;  // marker=0 turns the green square off (hook and log only)
+
+void LoadOptions() {
+    FILE* f = _wfopen((LogDir() + L"\\dx.txt").c_str(), L"r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        int v = 0;
+        if (sscanf(line, " marker = %d", &v) == 1) g_marker = v != 0;
+    }
+    fclose(f);
+}
+
+// ── crash log: a fatal exception is written to dx.log with the module and offset it happened in ────
+std::atomic<int> g_crashLogs{0};
+
+std::string ModuleAt(const void* addr, uintptr_t* offset) {
+    HMODULE m = nullptr;
+    *offset = 0;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCSTR>(addr), &m) || !m)
+        return "?";
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(m, path, MAX_PATH);
+    *offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(m);
+    const char* slash = strrchr(path, '\\');
+    return slash ? slash + 1 : path;
+}
+
+LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    // Only the kinds that end a process; C++ throws, debugger messages and the like are left alone.
+    const bool fatal = code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+                       code == EXCEPTION_STACK_OVERFLOW || code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+                       code == EXCEPTION_PRIV_INSTRUCTION || code == 0xC0000409 /* stack buffer overrun */ ||
+                       code == 0xC0000374 /* heap corruption */;
+    if (!fatal || g_crashLogs.fetch_add(1) >= 8) return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t off = 0;
+    const std::string mod = ModuleAt(ep->ExceptionRecord->ExceptionAddress, &off);
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+        Log("EXCEPTION 0x%08lx (access violation, %s address %p) at %s+0x%llx, thread %lu", (unsigned long)code,
+            ep->ExceptionRecord->ExceptionInformation[0] == 0 ? "reading" :
+            ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : "executing",
+            (void*)ep->ExceptionRecord->ExceptionInformation[1], mod.c_str(), (unsigned long long)off,
+            (unsigned long)GetCurrentThreadId());
+    else
+        Log("EXCEPTION 0x%08lx at %s+0x%llx, thread %lu", (unsigned long)code, mod.c_str(), (unsigned long long)off,
+            (unsigned long)GetCurrentThreadId());
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ── vtable patching ──────────────────────────────────────────────────────────────────────────────
@@ -165,6 +217,8 @@ struct SwapState {
     unsigned frames = 0;
     UINT lastSync = 0, lastFlags = 0;
     bool described = false;
+    UINT traced = 0;
+    bool removedLogged = false;  // the first presents are logged step by step
 };
 
 std::mutex g_swapLock;
@@ -315,8 +369,13 @@ void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (flags & DXGI_PRESENT_TEST) return;
     SwapState& st = StateFor(sc);
     if (!st.described) Describe(sc, st);
-    if (st.d3d12) Mark12(sc, st);
-    else if (st.d3d11) Mark11(sc, st);
+    const bool trace = st.traced < 3;
+    if (trace) Log("present %u: start (marker %s)", st.traced + 1, g_marker ? "on" : "off by dx.txt");
+    if (g_marker) {
+        if (st.d3d12) Mark12(sc, st);
+        else if (st.d3d11) Mark11(sc, st);
+        if (trace) Log("present %u: marker recorded", st.traced + 1);
+    }
 
     ++st.frames;
     st.lastSync = sync;
@@ -333,17 +392,42 @@ void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     }
 }
 
+void AfterPresent(IDXGISwapChain* sc, HRESULT hr) {
+    std::unique_lock<std::mutex> lk(g_swapLock);
+    auto it = g_swaps.find(sc);
+    if (it == g_swaps.end()) return;
+    SwapState& st = it->second;
+    if (st.traced < 3) {
+        ++st.traced;
+        Log("present %u: the game's Present returned 0x%08lx", st.traced, (unsigned long)hr);
+    }
+    if ((hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) && !st.removedLogged) {
+        st.removedLogged = true;
+        HRESULT why = hr;
+        ID3D12Device* d12 = nullptr;
+        if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&d12))) && d12) {
+            why = d12->GetDeviceRemovedReason();
+            d12->Release();
+        }
+        Log("DEVICE REMOVED: Present 0x%08lx, reason 0x%08lx", (unsigned long)hr, (unsigned long)why);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
-    if (!t_inPresent++) OnPresent(sc, sync, flags);
+    const bool outer = !t_inPresent++;
+    if (outer) OnPresent(sc, sync, flags);
     const HRESULT hr = g_origPresent(sc, sync, flags);
+    if (outer && !(flags & DXGI_PRESENT_TEST)) AfterPresent(sc, hr);
     --t_inPresent;
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                        const DXGI_PRESENT_PARAMETERS* params) {
-    if (!t_inPresent++) OnPresent(sc, sync, flags);
+    const bool outer = !t_inPresent++;
+    if (outer) OnPresent(sc, sync, flags);
     const HRESULT hr = g_origPresent1(sc, sync, flags, params);
+    if (outer && !(flags & DXGI_PRESENT_TEST)) AfterPresent(sc, hr);
     --t_inPresent;
     return hr;
 }
@@ -496,8 +580,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         QueryPerformanceFrequency(&g_freq);
-        Log("=== dlssnr dxgi.dll proxy loaded, built %s %s UTC (stage 1a: hook test, green square) ===", __DATE__,
-            __TIME__);
+        LoadOptions();
+        AddVectoredExceptionHandler(0, CrashLogger);
+        Log("=== dlssnr dxgi.dll proxy loaded, built %s %s UTC (stage 1a: hook test, green square %s) ===", __DATE__,
+            __TIME__, g_marker ? "on" : "off by dx.txt");
     }
     return TRUE;
 }

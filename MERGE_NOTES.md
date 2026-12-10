@@ -862,3 +862,7 @@ Present1 (22). Proof: a 48x48 green ClearRenderTargetView rect on the present qu
 Dune: Awakening in its single-player mode (no anti-cheat there, per the user).
 Chain-load: if dxgi.chain.dll sits next to the proxy (an existing game-folder dxgi.dll renamed), Real()
 loads it instead of System32\dxgi.dll; Dune's Win64 folder already ships a dxgi.dll.
+First Dune run: crashed right after "marker ready" (no presents logged). Added: dx.txt (marker=0/1),
+a vectored handler logging fatal exceptions (AV, stack overrun, heap corruption; module+offset, max 8),
+step logs for the first 3 presents, and DEVICE REMOVED + GetDeviceRemovedReason after Present. Log lock
+is recursive so the handler cannot deadlock inside Log().
