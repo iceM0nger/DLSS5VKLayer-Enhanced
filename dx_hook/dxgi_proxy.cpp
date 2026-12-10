@@ -194,7 +194,7 @@ PFN_CreateForCoreWindow g_origCreateCore = nullptr;
 PFN_CreateForComposition g_origCreateComp = nullptr;
 
 // ── per swapchain ────────────────────────────────────────────────────────────────────────────────
-constexpr UINT kRing = 4;  // command allocators in flight for the marker
+constexpr UINT kRing = 8;  // command allocators in flight for the marker
 
 struct D3D12Marker {
     ID3D12Device* device = nullptr;
@@ -312,15 +312,28 @@ void Mark12(IDXGISwapChain* sc, SwapState& st) {
     ID3D12Resource* bb = nullptr;
     if (FAILED(sc->GetBuffer(index, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb)))) return;
 
-    // The allocator four frames back must be done before it is reset.
+    // The allocator kRing frames back must be done on the GPU before it is reset. Resetting one the GPU
+    // still reads crashes the driver (first Dune run: a 100 ms timeout at ~900 presents per second on a
+    // loading screen, then an access violation in nvwgf2umx.dll), so wait for real, and give the marker up
+    // rather than reset early.
     const UINT s = m.slot;
-    m.slot = (m.slot + 1) % kRing;
     if (m.slotValue[s] && m.fence->GetCompletedValue() < m.slotValue[s]) {
         m.fence->SetEventOnCompletion(m.slotValue[s], m.event);
-        WaitForSingleObject(m.event, 100);
+        WaitForSingleObject(m.event, 2000);
+        if (m.fence->GetCompletedValue() < m.slotValue[s]) {
+            Log("D3D12: the GPU did not finish the marker in 2 s; the marker is off from now on");
+            m.broken = true;
+            bb->Release();
+            return;
+        }
     }
-    m.alloc[s]->Reset();
-    m.list->Reset(m.alloc[s], nullptr);
+    m.slot = (m.slot + 1) % kRing;
+    if (FAILED(m.alloc[s]->Reset()) || FAILED(m.list->Reset(m.alloc[s], nullptr))) {
+        Log("D3D12: could not reset the marker's command list; the marker is off from now on");
+        m.broken = true;
+        bb->Release();
+        return;
+    }
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = m.rtvHeap->GetCPUDescriptorHandleForHeapStart();
     m.device->CreateRenderTargetView(bb, nullptr, rtv);

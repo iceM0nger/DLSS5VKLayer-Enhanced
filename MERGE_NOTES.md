@@ -871,3 +871,8 @@ GUI status without touching shm (still v27): the proxy rewrites %LOCALAPPDATA%\d
 once a second, via a .tmp file and MoveFileEx. The GUI (ReadDxStatus, Windows only) uses it when time is
 within 5 s and the pid is alive. User saw the proxy hook Doom Eternal: NVIDIA's Vulkan present goes through
 a DXGI swapchain, so in a Vulkan game both show (same pid as the layer).
+Second Dune run: green square seen, 3 presents fine, then ~900 presents/s (loading screen, flags 0x200
+ALLOW_TEARING) and an access violation reading 0 in nvwgf2umx.dll+0x226a93. Likely cause: Mark12 reset
+an allocator after a 100 ms wait even when the GPU had not finished it. Now 8 allocators, a 2 s wait,
+and the marker turns itself off instead of resetting early. Doom FPS was the same with and without the
+proxy (54-98 vs 60-95), so the proxy is not the Doom slowdown.

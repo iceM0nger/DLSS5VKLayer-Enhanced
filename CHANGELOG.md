@@ -20,6 +20,8 @@ Branch `windows-port` only.
 - Info tab, "Hooked via" now says when the dxgi.dll proxy is in a game (DX12 or DX11, chained or not). For a
   game only the proxy sees, it also fills Game, Process, Resolution and Swapchain format. In a Vulkan game it
   shows both the layer and the proxy, since NVIDIA presents Vulkan through a DXGI swapchain.
+- DX hook: fixed a crash in Dune: Awakening a few seconds after start. The green square could reuse GPU
+  memory the card had not finished with.
 - Windows: lowering the window's opacity (Settings, Appearance) now blurs what is behind it (Windows 11's
   acrylic), as KDE's Blur effect does on Linux. Before, the window only turned see-through. Like every app's
   acrylic on Windows 11, it turns flat grey while another window is active.
