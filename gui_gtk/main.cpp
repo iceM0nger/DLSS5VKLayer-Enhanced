@@ -2466,7 +2466,8 @@ void BuildInfo(GtkWidget* stack) {
         I.binaries = InfoRow(s, "NGX binaries");
         I.shm = InfoRow(s, "Shared memory");
         I.log = InfoRow(s, "Helper log");
-        SetText(InfoRow(s, "Version"), DLSSNR_PRODUCT " " DLSSNR_VERSION);
+        // The build time, so a test build can be told from the one before it at a glance.
+        SetText(InfoRow(s, "Version"), DLSSNR_PRODUCT " " DLSSNR_VERSION "  -  NEW BUILD " __DATE__ " " __TIME__ " UTC");
         I.version = InfoRow(s, "Protocol");
     }
 }
@@ -4782,7 +4783,7 @@ void BuildSettings(GtkWidget* stack) {
                 kNativeWindows ? Dirname(SelfExe()) + "/CHANGELOG.md"
                                : Env("XDG_DATA_HOME", Home() + "/.local/share") + "/doc/dlssnr/CHANGELOG.md";
             GtkWidget* row = ActionRow(s, "Changelog", "What changed in each version.");
-            adw_action_row_set_subtitle(ADW_ACTION_ROW(row), (std::string("Version ") + DLSSNR_VERSION).c_str());
+            adw_action_row_set_subtitle(ADW_ACTION_ROW(row), (std::string("Version ") + DLSSNR_VERSION + "  -  NEW BUILD " __DATE__ " " __TIME__ " UTC").c_str());
             GtkWidget* b = Button("Open");
             g_object_set_data_full(G_OBJECT(b), "dlssnr-path", g_strdup(changelog.c_str()), g_free);
             g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton* btn, gpointer) {
@@ -5271,7 +5272,7 @@ void Activate(GtkApplication* app, gpointer) {
         g_signal_connect(keys, "key-pressed", G_CALLBACK(OnCaptureKey), nullptr);
         gtk_widget_add_controller(A.win, keys);
     }
-    gtk_window_set_title(GTK_WINDOW(A.win), "DLSS5-NR-VKLayer Enhanced");
+    gtk_window_set_title(GTK_WINDOW(A.win), "DLSS5-NR-VKLayer Enhanced  -  NEW BUILD " __DATE__ " " __TIME__ " UTC");
     gtk_window_set_default_size(GTK_WINDOW(A.win), A.gtkW, A.gtkH);
     gtk_widget_set_size_request(A.win, 560, 480);
 

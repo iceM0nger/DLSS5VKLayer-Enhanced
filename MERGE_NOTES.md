@@ -745,3 +745,7 @@ shown is the helper's FG feature still being set up/evaluated; to be checked onc
 Build time mark (asked for by the user): install.ps1 prints the time of the install and the DLL's
 LastWriteTimeUtc (zip extraction and Copy-Item keep the build's mtime); the layer's "loaded" log line prints
 __DATE__ __TIME__ (the build machine is on UTC).
+
+GUI build marker (asked for by the user): gui_gtk prints "NEW BUILD __DATE__ __TIME__ UTC" in the window
+title, the Info tab's Version row and the Changelog row's subtitle. No new widgets. The last test ran an old
+layer (its "loaded" line had no build time) after an install from the old unzipped folder.
