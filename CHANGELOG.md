@@ -100,6 +100,9 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
 ### Fixed
+- Frame generation froze Doom Eternal (Windows) right after the first generated frame. The layer imported the
+  helper's generated image with different usage flags than the helper made it with, so the driver read it
+  wrongly and the game's GPU work never finished.
 - Frame generation halved the game's own frame rate (Doom Eternal: 70 -> 22 real + 22 generated). The layer
   waited for the GPU to finish every frame after the generated one, and the pacing delay was counted into the
   frame time it is computed from, so it kept growing. Neither happens now.

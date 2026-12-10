@@ -779,3 +779,12 @@ present with the pacing hold in it, and the hold is half of intervalMs: a feedba
 time. The extra time (generated frame + hold) is now subtracted (dc->lastExtraMs).
 The helper's dumps (mfg-a-*.ppm) check out: the generated frame differs from each real frame by half as
 much as they differ from each other.
+
+Results: test 1 (copy of the real frame) 69-73 FPS, no freeze, interval 21 ms (was 46 ms) -- the pacing and
+fence fixes work. Test 3 (generated image read with IGNORED families) still froze: the ownership transfer
+was not the cause. Cause found by comparing the imports: the helper creates every exported image with
+TRANSFER_SRC|TRANSFER_DST|SAMPLED; the layer's proxy and answer imports match, but ImportGeneratedFd left out
+SAMPLED. OPAQUE_WIN32 memory is only valid in an image created with identical parameters, and NVIDIA picks
+the image's internal layout/compression from the usage, so the blit read it wrongly and Doom's queue
+stalled. ImportGeneratedFd now uses the same usage. Helper dumps b/c: each generated frame differs from the
+real frames by about half their difference, as expected.

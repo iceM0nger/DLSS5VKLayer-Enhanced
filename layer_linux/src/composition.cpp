@@ -1219,7 +1219,10 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    // The same usage as the helper's image (CreateExportable): imported memory is only promised to work
+    // in an image created the same way, and on NVIDIA the usage decides the image's internal layout.
+    // Without SAMPLED here, reading the generated frame stalled Doom Eternal's queue on Windows.
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (_vk->vkCreateImage(_device, &ci, nullptr, &_genXfer.image) != VK_SUCCESS) {
