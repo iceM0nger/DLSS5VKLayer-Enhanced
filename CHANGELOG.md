@@ -22,8 +22,9 @@ Branch `windows-port` only.
   shows both the layer and the proxy, since NVIDIA presents Vulkan through a DXGI swapchain.
 - Windows: a DX12/DX11 game run through vkd3d-proton or DXVK (e.g. Dune: Awakening) no longer crashes at start
   while the auto-injected layer is asleep. The layer gave its swapchain one extra image for frame generation;
-  such a game now gets it only while the layer is awake with frame generation on. Woken later, frame
-  generation starts after the game's next swapchain (change the resolution or window mode once).
+  such a game's swapchain is now left exactly as the game asked while the layer sleeps (no spare image, no
+  extra image usage). Woken later, neural rendering and frame generation start after the game's next
+  swapchain (change the resolution or window mode once). layer.log says when it sees such a game.
 - `FG.log` beside `layer.log` and `helper.log` (`%LOCALAPPDATA%\dlssnr\FG.log` on Windows,
   `~/.local/state/dlssnr/FG.log` on Linux): every frame generation line from the layer and the helper, with
   the time and which one wrote it. The lines also stay in the other logs.

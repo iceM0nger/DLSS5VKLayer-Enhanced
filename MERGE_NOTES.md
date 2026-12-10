@@ -886,3 +886,7 @@ for translators. InstanceChain::translator is set when pEngineName starts with v
 such a swapchain gets the spare only if FrameGenWanted (awake + fgMode). Doom and other native Vulkan
 games keep the always-on spare (Doom hung without it). DXVK's d3d11.dll also fixed the Alt+Tab/exit crash
 in nvwgf2umx.dll; dxvk.conf hideNvidiaGpu=False removes the AMD warning but crashes Dune at start.
+First fix (spare only) still crashed once with auto-inject on. Now an asleep translator swapchain gets no
+TRANSFER_SRC/DST usage either, and a swapchain without both usages is passThrough (composition copies need
+them) until the game recreates it. Two LogAlways lines (instance engine name, swapchain asleep/awake) show
+the detection even while asleep. Device extensions are still added; next suspect if it crashes again.

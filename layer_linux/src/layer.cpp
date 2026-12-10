@@ -1381,6 +1381,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     if (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName) {
         const char* e = pCreateInfo->pApplicationInfo->pEngineName;
         chain.translator = !strncasecmp_portable(e, "vkd3d", 5) || !strncasecmp_portable(e, "DXVK", 4);
+        if (chain.translator) dlssnr::LogAlways("[layer] instance from engine \"%s\": a vkd3d-proton/DXVK game", e);
     }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         if (!std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
@@ -2035,7 +2036,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     if (!dc || !dc->vkCreateSwapchainKHR) return VK_ERROR_INITIALIZATION_FAILED;
 
     VkSwapchainCreateInfoKHR m = *pCreateInfo;
-    if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat))
+    // A vkd3d-proton / DXVK game's swapchain made while the layer sleeps is left exactly as asked: Dune
+    // on native Windows lost the GPU at start with the spare image, and once with only the extra usage.
+    // Woken later, the layer composes after the game's next swapchain (resolution or window mode change).
+    const bool translatorAsleep = dc->instance && dc->instance->translator && !Awake();
+    if (dc->instance && dc->instance->translator)
+        dlssnr::LogAlways("[layer] vkd3d-proton/DXVK swapchain %ux%u: %s", pCreateInfo->imageExtent.width,
+                          pCreateInfo->imageExtent.height,
+                          translatorAsleep ? "layer asleep, left exactly as the game asked"
+                                           : "layer awake, set up for neural rendering");
+    if (!translatorAsleep && !dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat))
         m.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     // Frame generation presents a frame of its own while the application holds one, which needs an
@@ -2102,6 +2112,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     sc.height = pCreateInfo->imageExtent.height;
     const bool tooSmall = sc.width < kMinW || sc.height < kMinH;
     sc.passThrough = !SupportedFormat(sc.format) || sc.width > kMaxW || sc.height > kMaxH || tooSmall;
+    // Left as the game asked while asleep (translatorAsleep): composing needs copies to and from the
+    // images, so without those usages this swapchain stays untouched until the game makes a new one.
+    constexpr VkImageUsageFlags kCopyUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const bool noCopyUsage = (m.imageUsage & kCopyUsage) != kCopyUsage;
+    if (noCopyUsage) sc.passThrough = true;
     sc.extraImage = extraImage;
     if (!spareNote[0])
         snprintf(spareNote, sizeof(spareNote), "asked for %u images, got %zu", m.minImageCount, sc.images.size());
@@ -2115,7 +2130,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     Log("[layer] swapchain %p %ux%u fmt=%d hdr=%u passThrough=%d%s", (void*)*pSwapchain,
         pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
         (int)pCreateInfo->imageFormat, sc.hdrKind, (int)sc.passThrough,
-        sc.passThrough ? (!SupportedFormat(sc.format) ? " (unsupported format)"
+        sc.passThrough ? (noCopyUsage ? " (made while asleep in a vkd3d-proton/DXVK game: waits for its next swapchain)"
+                          : !SupportedFormat(sc.format) ? " (unsupported format)"
                           : tooSmall ? " (too small)" : " (too large)") : "");
     dc->swapchains[*pSwapchain] = std::move(sc);
     return VK_SUCCESS;
