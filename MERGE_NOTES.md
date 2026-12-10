@@ -741,3 +741,7 @@ not freeze: "spare image 0", so no generated frame was asked for or shown at all
 while the layer slept, and Log() is silent then, so the reason (refused count, or not asked) was lost.
 SwapchainState::spareNote now keeps it and the "no spare image" line prints it. The lower FPS with nothing
 shown is the helper's FG feature still being set up/evaluated; to be checked once the cause is known.
+
+Build time mark (asked for by the user): install.ps1 prints the time of the install and the DLL's
+LastWriteTimeUtc (zip extraction and Copy-Item keep the build's mtime); the layer's "loaded" log line prints
+__DATE__ __TIME__ (the build machine is on UTC).

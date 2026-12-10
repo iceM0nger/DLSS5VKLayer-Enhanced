@@ -10,6 +10,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- Build time mark: install.ps1 prints the install time and the layer's build time (UTC), and the layer log's
+  "loaded" line shows the same build time, so a log can be matched to the installed build.
 - When frame generation has no spare swapchain image, the log now says why (what happened when the game made
   its swapchain, which was often while the layer was asleep and not logging).
 - A watchdog: when the game freezes inside the layer, the layer log says every few seconds where

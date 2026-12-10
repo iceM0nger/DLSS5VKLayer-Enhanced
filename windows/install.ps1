@@ -62,7 +62,10 @@ foreach ($d in @($dest, $guiDest)) {
     if (Test-Path $d) { Get-ChildItem -Path $d -Recurse -File | Unblock-File -ErrorAction SilentlyContinue }
 }
 
-Write-Host "Installed to $dest"
+$stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+$built = (Get-Item (Join-Path $dest 'VkLayer_NV_dlssnr.dll')).LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
+Write-Host "[$stamp] Installed to $dest"
+Write-Host "Layer build: $built (the layer log's 'loaded' line shows the same build time)"
 Write-Host "Layer registered: $manifest"
 if ($autoOn) { Write-Host "Auto-inject is on: $auto" } else { Write-Host "Auto-inject is off (turn it on in the window)" }
 if (-not (Test-Path (Join-Path $env:LOCALAPPDATA 'dlssnr\binaries\nvngx_dlssnr.dll'))) {

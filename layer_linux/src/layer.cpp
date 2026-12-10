@@ -3728,8 +3728,13 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v) {
         const char* mixed = getenv("VKLayer_DLSS5");
         const char* upper = getenv("VKLAYER_DLSS5");
         const char* value = mixed ? mixed : upper;
-        if (dlssnr::LayerRequested()) Log("=== %s loaded (VKLayer_DLSS5=%s) ===", VK_LAYER_NAME, value ? value : "(unset)");
-        else dlssnr::LogAlways("=== %s loaded asleep (auto-inject): Inject or the inject key wakes it ===", VK_LAYER_NAME);
+        // The build time says which build is installed, for comparing a log with the install.
+        if (dlssnr::LayerRequested())
+            Log("=== %s loaded (VKLayer_DLSS5=%s), built %s %s UTC ===", VK_LAYER_NAME, value ? value : "(unset)",
+                __DATE__, __TIME__);
+        else
+            dlssnr::LogAlways("=== %s loaded asleep (auto-inject), built %s %s UTC: Inject or the inject key wakes it ===",
+                              VK_LAYER_NAME, __DATE__, __TIME__);
     });
     return VK_SUCCESS;
 }
