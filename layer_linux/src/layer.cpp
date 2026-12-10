@@ -3538,7 +3538,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     // Half the application's own gap, so the two land evenly. DLSSNR_MFG_PACE scales it (1.0 = half
     // the gap; 0 presents the real frame at once), or a file pace.txt beside the shared memory holding
     // the number. Not for a gap too long to be animation.
-    // pace.txt with 0 sends the two back to back, for comparing.
+    // pace.txt with 0 sends the two back to back, 1 holds the real frame half a frame.
     static const double pace = [] {
         const char* v = getenv("DLSSNR_MFG_PACE");
         if (v && *v) return atof(v);
@@ -3547,7 +3547,13 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
 #else
         const std::string path = ShmRuntimeDir() + "/pace.txt";
 #endif
+        // Windows: off by default. The hold blocks the game's own thread; in Doom Eternal (vsync) it took
+        // FG from 98-101 FPS down to 69-74.
+#ifdef _WIN32
+        const double fallback = 0.0;
+#else
         const double fallback = 1.0;
+#endif
         if (FILE* f = fopen(path.c_str(), "rb")) {
             char buf[32] = {};
             const size_t n = fread(buf, 1, sizeof(buf) - 1, f);

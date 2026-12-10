@@ -805,3 +805,7 @@ Main-menu FG run after the push: OSD total 69-74, jumping. The log's 600-frame b
 frame is the layer's (hold ~7 ms, the rest probably the extra present blocking on vsync). A per-frame time
 breakdown (compose+helper, previous copy, acquire, record+submit, generated present, hold, real present) is
 now logged with every 600 generated frames.
+
+pace.txt = 0 (no hold): Doom main menu FG 2x 98-101 FPS, short dips to 83, against 69-74 with the hold.
+The hold sleeps on the game's thread, and at vsync the display spaces the presents anyway. Windows now
+defaults to 0; Linux keeps 1 until measured there.
