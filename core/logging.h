@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstdarg>
+#include <cstring>
 
 namespace dlssnr {
 
@@ -45,6 +46,33 @@ inline void Log(const char* fmt, ...) {
     _snprintf(line, sizeof(line), "[dlssnr] %s\r\n", buf);
     OutputDebugStringA(line);
     if (f) { fputs(line, f); fflush(f); }
+    // Frame generation lines are also copied to FG.log beside the log (the layer writes its "[mfg]" lines
+    // there too), each with the time, since the helper's own lines carry none.
+    if (strncmp(buf, "[mfg]", 5) == 0) {
+        static FILE* fg = [] {
+            char path[MAX_PATH];
+            if (GetEnvironmentVariableA("DLSSNR_LOG", path, MAX_PATH) == 0) {
+                char local[MAX_PATH];
+                if (IsWine() || GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH) == 0) return (FILE*)nullptr;
+                _snprintf(path, MAX_PATH, "%s\\dlssnr\\FG.log", local);
+            } else {
+                char* slash = strrchr(path, '\\');
+                char* fwd = strrchr(path, '/');
+                if (fwd > slash) slash = fwd;
+                if (slash) *(slash + 1) = 0;
+                else path[0] = 0;
+                strncat(path, "FG.log", MAX_PATH - strlen(path) - 1);
+            }
+            return fopen(path, "a");
+        }();
+        if (fg) {
+            SYSTEMTIME t;
+            GetLocalTime(&t);
+            fprintf(fg, "%02u:%02u:%02u [helper %lu] %s\n", t.wHour, t.wMinute, t.wSecond,
+                    (unsigned long)GetCurrentProcessId(), buf);
+            fflush(fg);
+        }
+    }
 }
 
 }  // namespace dlssnr

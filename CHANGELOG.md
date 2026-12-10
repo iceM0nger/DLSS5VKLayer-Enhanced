@@ -20,6 +20,9 @@ Branch `windows-port` only.
 - Info tab, "Hooked via" now says when the dxgi.dll proxy is in a game (DX12 or DX11, chained or not). For a
   game only the proxy sees, it also fills Game, Process, Resolution and Swapchain format. In a Vulkan game it
   shows both the layer and the proxy, since NVIDIA presents Vulkan through a DXGI swapchain.
+- `FG.log` beside `layer.log` and `helper.log` (`%LOCALAPPDATA%\dlssnr\FG.log` on Windows,
+  `~/.local/state/dlssnr/FG.log` on Linux): every frame generation line from the layer and the helper, with
+  the time and which one wrote it. The lines also stay in the other logs.
 - DX hook: fixed a crash in Dune: Awakening a few seconds after start. The green square could reuse GPU
   memory the card had not finished with.
 - Windows: lowering the window's opacity (Settings, Appearance) now blurs what is behind it (Windows 11's

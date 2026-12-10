@@ -876,3 +876,6 @@ ALLOW_TEARING) and an access violation reading 0 in nvwgf2umx.dll+0x226a93. Like
 an allocator after a 100 ms wait even when the GPU had not finished it. Now 8 allocators, a 2 s wait,
 and the marker turns itself off instead of resetting early. Doom FPS was the same with and without the
 proxy (54-98 vs 60-95), so the proxy is not the Doom slowdown.
+FG.log (user asked): lines starting "[mfg]" are copied there. Layer: log.h WriteLogLine (one sink,
+same lock, 8 MB rotation, DLSSNR_LOG's folder when set). Helper: core/logging.h Log (adds HH:MM:SS and pid,
+since helper lines have no time). Both processes append to one file ("a" mode).

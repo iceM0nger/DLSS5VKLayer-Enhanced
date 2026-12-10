@@ -43,6 +43,35 @@ inline FILE* OpenLayerLog() {
     return f ? f : stderr;
 }
 
+// FG.log beside layer.log: a copy of every frame generation line ("[mfg] ..."), so FG can be read on its
+// own. The helper (core/logging.h) appends its "[mfg]" lines to the same file. Moved to FG.log.old past
+// 8 MB, like layer.log. With DLSSNR_LOG set, FG.log goes in that file's folder.
+inline FILE* OpenFgLog() {
+    std::string dir;
+    const char* p = getenv("DLSSNR_LOG");
+    if (p && *p) {
+        const std::string lp(p);
+        const size_t slash = lp.find_last_of("/\\");
+        dir = slash == std::string::npos ? std::string(".") : lp.substr(0, slash);
+    } else {
+        dir = plat::StateDir();
+        if (dir.empty()) return nullptr;
+        plat::MakeDirs(dir, 0755);
+    }
+#ifdef _WIN32
+    const std::string path = dir + "\\FG.log";
+#else
+    const std::string path = dir + "/FG.log";
+#endif
+    if (plat::FileSize(path) > 8 * 1024 * 1024) plat::RenameFile(path, path + ".old");
+    return plat::OpenFile(path, "a");
+}
+
+inline FILE* FgLogSink() {
+    static FILE* f = OpenFgLog();
+    return f;
+}
+
 // "12345 chiaki" -- which process a line came from.
 inline const char* ProcessTag() {
     static const std::string tag = [] {
@@ -60,6 +89,12 @@ inline void WriteLogLine(FILE* f, const char* text) {
     if (plat::LocalTime(now, &tmv)) strftime(when, sizeof(when), "%H:%M:%S", &tmv);
     fprintf(f, "%s [dlssnr-layer %s] %s\n", when, ProcessTag(), text);
     fflush(f);
+    if (strncmp(text, "[mfg]", 5) == 0) {
+        if (FILE* fg = FgLogSink()) {
+            fprintf(fg, "%s [layer %s] %s\n", when, ProcessTag(), text);
+            fflush(fg);
+        }
+    }
     if (f != stderr) {
         fprintf(stderr, "[dlssnr-layer] %s\n", text);
         fflush(stderr);
