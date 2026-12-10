@@ -712,15 +712,6 @@ void SetAccent(HWND hwnd, int state) {
     WinCompAttrData d{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
     set(hwnd, &d);
 }
-// Windows 11 swaps the acrylic for flat grey while another window is active. DWM goes by WM_NCACTIVATE, so
-// while the window is see-through it is told "still active" there; GTK's own focus follows WM_ACTIVATE
-// and is not touched. DLSSNR_GUI_KEEP_ACTIVE=0 turns this off.
-bool g_backdropOn = false;
-WNDPROC g_gtkWndProc = nullptr;
-LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_NCACTIVATE && g_backdropOn && !wp) wp = TRUE;
-    return CallWindowProcW(g_gtkWndProc, hwnd, msg, wp, lp);
-}
 void ApplyWinBackdrop(bool on) {
     if (!A.win || !gtk_widget_get_realized(A.win)) return;
     GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(A.win));
@@ -746,13 +737,6 @@ void ApplyWinBackdrop(bool on) {
         else if (mode == "blur") accent = 3;
     }
     if (modern) DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
-    g_backdropOn = on && Env("DLSSNR_GUI_KEEP_ACTIVE", "1") != "0";
-    static HWND subclassed = nullptr;
-    if (subclassed != hwnd && !subclassed) {
-        g_gtkWndProc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BackdropWndProc)));
-        if (g_gtkWndProc) subclassed = hwnd;
-    }
     SetAccent(hwnd, accent);
     static std::string logged;
     const std::string what = on ? mode : std::string("off");
@@ -761,7 +745,20 @@ void ApplyWinBackdrop(bool on) {
         g_message("[gui] window backdrop: %s (Windows build %lu)", what.c_str(), (unsigned long)WinBuild());
     }
 }
-void OnWinRealized(GtkWidget*, gpointer) { ApplyWinBackdrop(A.opacity < 0.995); }
+// Set again once the window is on screen (a request made while it is still being set up can be lost; moving
+// the slider afterwards always worked), and whenever it becomes the active window.
+gboolean ReapplyBackdrop(gpointer) {
+    ApplyWinBackdrop(A.opacity < 0.995);
+    return G_SOURCE_REMOVE;
+}
+void OnWinRealized(GtkWidget*, gpointer) {
+    ApplyWinBackdrop(A.opacity < 0.995);
+    g_timeout_add(300, ReapplyBackdrop, nullptr);
+    g_timeout_add(1500, ReapplyBackdrop, nullptr);
+}
+void OnWinActive(GObject*, GParamSpec*, gpointer) {
+    if (A.win && gtk_window_is_active(GTK_WINDOW(A.win))) g_idle_add(ReapplyBackdrop, nullptr);
+}
 #endif
 
 // The acrylic look: the window, header and cards become see-through; the cards stay more solid than the
@@ -5512,6 +5509,7 @@ void Activate(GtkApplication* app, gpointer) {
 #ifdef _WIN32
     g_signal_connect(A.win, "realize", G_CALLBACK(OnWinRealized), nullptr);
     g_signal_connect(A.win, "map", G_CALLBACK(OnWinRealized), nullptr);
+    g_signal_connect(A.win, "notify::is-active", G_CALLBACK(OnWinActive), nullptr);
 #endif
     SyncTray();
     if (g_startHidden && A.trayOn) {

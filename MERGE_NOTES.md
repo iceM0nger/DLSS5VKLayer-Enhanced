@@ -832,3 +832,7 @@ shows its flat fallback grey. "accent" on top of the glass is still solid black 
 content, so it stays a test value only. To keep the acrylic when inactive, the window procedure is wrapped
 (SetWindowLongPtr GWLP_WNDPROC; no comctl32 import) and WM_NCACTIVATE(FALSE) goes on as TRUE while the window
 is see-through. GTK's focus follows WM_ACTIVATE, not touched. DLSSNR_GUI_KEEP_ACTIVE=0 turns it off.
+
+WM_NCACTIVATE trick did not keep the acrylic on an inactive window: removed (inactive grey is Windows' rule).
+The 15:30 build was grey even while active from the start; the 15:10 one blurred after the slider moved. The
+backdrop is now set again 300 ms and 1.5 s after the window maps, and whenever it becomes active.

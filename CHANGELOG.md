@@ -11,8 +11,8 @@ Branch `windows-port` only.
 
 ### Added
 - Windows: lowering the window's opacity (Settings, Appearance) now blurs what is behind it (Windows 11's
-  acrylic), as KDE's Blur effect does on Linux. Before, the window only turned see-through. The blur stays
-  while another window is active (Windows would otherwise turn it flat grey).
+  acrylic), as KDE's Blur effect does on Linux. Before, the window only turned see-through. Like every app's
+  acrylic on Windows 11, it turns flat grey while another window is active.
 - Frame generation pacing can be set with a file `%LOCALAPPDATA%\dlssnr\pace.txt` (1 = real frame held half a
   frame after the generated one; 0 = both at once), and the log says which is used. On Windows 0 is now the
   default: in Doom Eternal FG went from 69-74 to 98-101 FPS without the hold.
