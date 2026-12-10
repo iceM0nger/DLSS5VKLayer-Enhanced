@@ -897,4 +897,4 @@ that is madeAsleep, or lacks the spare while FG is wanted, returns VK_SUBOPTIMAL
 swapchain, logged first/last) so DXVK/vkd3d recreate it. The "restart the game" text says so for
 translators. Still open: Alt+Tab / exit crash came back once the layer is awake (logs needed), and the
 UE AMD-driver warning. third_party gets DXVK 3.2.1 (dxgi, d3d11) and vkd3d-proton 3.2 (d3d12, d3d12core),
-sha256-identical sizes to the user's files; 2.7.1 vulkan-1.dll stays for the Linux Wine runtime.
+same file sizes as the user's files (hashes not compared); 2.7.1 vulkan-1.dll stays for the Linux Wine runtime.
