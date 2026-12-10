@@ -766,3 +766,16 @@ Doom is blocked on its own GPU work: the game's queue stalls after our extra pre
 GenTestMode(): 1 = present the spare image with a vkCmdCopyImage of the real (composed) frame, never reading
 the helper's imported image; 2 = no extra present, helper still generating. If 1 freezes, presenting a second
 image per frame is the cause; if only 0 freezes, reading/ownership of the imported image is.
+
+Test 1 (copy of the real frame in the extra present): no freeze for minutes, 1200 extra frames, 0 skipped.
+So presenting a second image is fine and reading the helper's image is what stalls Doom's queue. The only
+thing test 1 leaves out is the EXTERNAL queue-family acquire/release on the imported generated image;
+test 3 reads it with IGNORED families (Composition::SetGenNoOwnership).
+FPS in test 1: 22 + 22 against ~70 without FG, "application presents every 46 ms". Two causes in
+PresentGenerated/CountPresent: (1) vkWaitForFences(genFence) right after the generated submit blocked the
+game thread for its whole GPU frame; now the fence is waited only before genCb is re-recorded (the next
+frame's leg 1, behind it on the queue, was already waited for). (2) intervalMs was measured present to
+present with the pacing hold in it, and the hold is half of intervalMs: a feedback loop to twice the frame
+time. The extra time (generated frame + hold) is now subtracted (dc->lastExtraMs).
+The helper's dumps (mfg-a-*.ppm) check out: the generated frame differs from each real frame by half as
+much as they differ from each other.

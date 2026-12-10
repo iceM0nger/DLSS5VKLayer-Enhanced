@@ -12,7 +12,7 @@ Branch `windows-port` only.
 ### Added
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
-  extra present). 0 or no file is normal.
+  extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.
 - The window shows the build time: at the top left next to the icon, in its title, on the Info tab's Version row and under Changelog
   ("NEW BUILD <date> <time> UTC"), so a test build can be told from the previous one.
 - Build time mark: install.ps1 prints the install time and the layer's build time (UTC), and the layer log's
@@ -100,6 +100,9 @@ Shared-memory protocol: **v27** (auto-inject fields appended). Update the layer,
   (Wayland app ID, `io.github.dlss5vklayer.gui`) for KDE Window Rules and blur effects, with a button that copies it.
 
 ### Fixed
+- Frame generation halved the game's own frame rate (Doom Eternal: 70 -> 22 real + 22 generated). The layer
+  waited for the GPU to finish every frame after the generated one, and the pacing delay was counted into the
+  frame time it is computed from, so it kept growing. Neither happens now.
 - Turning frame generation on hung the game (Doom Eternal, Windows) right after the first generated frame.
   The game's wait for a free image held the layer's lock, and the present that frees an image needed that
   lock. Image acquires now use their own lock, and the layer skips a generated frame instead of waiting.

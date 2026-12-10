@@ -277,6 +277,8 @@ class Composition {
     // Take the generated frame from the helper and put it in a swapchain image of our own, scaled to
     // the swapchain, ready to present. The image was just acquired, so its contents do not matter.
     bool RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage);
+    // Test: read the helper's generated image without the queue-family ownership transfer.
+    void SetGenNoOwnership(bool v) { _genNoOwnership = v; }
 
     // The channel's readiness, restated every present: the exportable proxy is only built while it
     // is on, and leg 1 only writes it while it is on. Turning it off mid-run falls back to the
@@ -442,6 +444,7 @@ class Composition {
     Image _genXfer{};  // frame generation's in-between frame, imported from the helper
     Image _genLocal{};       // ... or uploaded from the shared-memory file
     HostBuffer _genStaging{};
+    bool _genNoOwnership = false;
     int _genSource = 0;      // where this frame's generated frame is: 0 none, 1 _genXfer, 2 _genLocal
     bool _dmaBuf = false;
     bool _answerViaFd = false;

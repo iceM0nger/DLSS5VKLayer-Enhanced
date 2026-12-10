@@ -1336,7 +1336,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     in[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     in[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     in[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    in[0].srcQueueFamilyIndex = kXferQueueFamily;
+    in[0].srcQueueFamilyIndex = _genNoOwnership ? VK_QUEUE_FAMILY_IGNORED : kXferQueueFamily;
     in[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     in[0].image = _genXfer.image;
     in[0].subresourceRange = range;
@@ -1378,7 +1378,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     out[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     out[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
     out[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    out[1].dstQueueFamilyIndex = kXferQueueFamily;
+    out[1].dstQueueFamilyIndex = _genNoOwnership ? VK_QUEUE_FAMILY_IGNORED : kXferQueueFamily;
     out[1].image = _genXfer.image;
     out[1].subresourceRange = range;
     _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,

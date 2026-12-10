@@ -802,6 +802,7 @@ struct SwapchainState {
     // the real one. Built on first use.
     VkCommandBuffer genCb = VK_NULL_HANDLE;
     VkFence genFence = VK_NULL_HANDLE;
+    bool genPending = false;   // genCb submitted with genFence and not yet waited for
     VkSemaphore genAcquire = VK_NULL_HANDLE;
     bool genOff = false;       // gave up on this swapchain
     bool genReady = false;     // this frame's answer came with a generated frame
@@ -893,6 +894,8 @@ struct DeviceChain {
     uint64_t framesComposed = 0;
     uint64_t framesPassedThrough = 0;
     double holdEmaMs = 0.0;   // the pacing hold, smoothed, for the window
+    double lastExtraMs = 0.0; // the last present's own extra time (generated frame and hold), left out
+                              // of the application's measured frame interval
     // Phase 5: the dma-buf exchange. The export sequences last imported; a new sequence means the
     // image behind the descriptor changed and the reference is taken again.
     uint32_t proxySeqSeen = 0;
@@ -2411,8 +2414,12 @@ static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
     const double now = NowMs();
     if (sc.lastRealMs > 0.0) {
         const double dt = now - sc.lastRealMs;
+        // The pacing hold is half this interval; measured with the hold in it, the interval would grow
+        // by the hold, the hold with it, and the game would end up at half its own rate.
+        const double own = std::max(1.0, dt - dc->lastExtraMs);
+        dc->lastExtraMs = 0.0;
         if (dt > 0.0 && dt < 100.0)
-            sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + dt * 0.1 : dt;
+            sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + own * 0.1 : own;
         // Every gap up to a second goes into the 1% low; a longer one is a pause, not a frame.
         if (dt > 0.0 && dt < 1000.0) {
             sc.gaps[sc.gapPos] = float(dt);
@@ -3297,6 +3304,7 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
 //   1  the spare image shows a copy of the real frame instead of the generated one (the helper's image is
 //      not read): tells presenting the extra image apart from reading the helper's image
 //   2  no extra present at all; the helper still generates and the layer still imports
+//   3  the generated frame, read without the queue-family ownership transfer to and from the helper
 static int GenTestMode() {
     static const int mode = [] {
         const char* v = getenv("DLSSNR_GEN_TEST");
@@ -3324,10 +3332,12 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         static std::atomic<bool> said{false};
         if (test && !said.exchange(true))
             Log("[mfg] TEST MODE %d: %s", test,
-                test == 1 ? "the spare image shows a copy of the real frame, the helper's image is not read"
-                          : "no extra present; the helper still generates");
+                test == 1   ? "the spare image shows a copy of the real frame, the helper's image is not read"
+                : test == 2 ? "no extra present; the helper still generates"
+                            : "the generated frame, read without the ownership transfer");
     }
     if (test == 2) return 0.0;
+    sc.comp->SetGenNoOwnership(test == 3);
     if (sc.genOff || !sc.comp || !sc.comp->HasGenerated() || !sc.comp->CanShowGenerated()) return 0.0;
     VkDevice d = dc->self;
     if (!sc.genCb) {
@@ -3361,6 +3371,18 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         return 0.0;
     }
 #endif
+    // The previous generated frame's command buffer, before it is recorded again. Long finished by now:
+    // the real frame's capture behind it on the same queue was waited for before the helper ran.
+    if (sc.genPending) {
+        Stage(g_stPresent, "generated frame: waiting for the previous copy");
+        if (dc->vkWaitForFences(d, 1, &sc.genFence, VK_TRUE, 200ull * 1000ull * 1000ull) != VK_SUCCESS) {
+            Log("[mfg] the previous generated frame's copy did not finish; off for this swapchain");
+            sc.genOff = true;
+            return 0.0;
+        }
+        dc->vkResetFences(d, 1, &sc.genFence);
+        sc.genPending = false;
+    }
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
     uint32_t index = 0;
     // The application's own acquire may be waiting right now (on another thread) for the image this
@@ -3459,15 +3481,11 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         sc.genOff = true;
         return 0.0;
     }
-    // Finished before it is shown and before the helper writes the next one into the same image. The
-    // copy is small; the wait also covers this frame's compose, queued in front of it.
-    Stage(g_stPresent, "generated frame: waiting for its copy");
-    if (dc->vkWaitForFences(d, 1, &sc.genFence, VK_TRUE, 200ull * 1000ull * 1000ull) != VK_SUCCESS) {
-        Log("[mfg] the generated frame's copy did not finish; off for this swapchain");
-        sc.genOff = true;
-        return 0.0;
-    }
-    dc->vkResetFences(d, 1, &sc.genFence);
+    // Not waited for here: the present behind it on the same queue shows it only once it is done, and the
+    // helper writes the next one only after the next frame's capture -- also behind it on this queue --
+    // has been waited for. Waiting here held the game's thread until the GPU had finished the whole
+    // frame, which halved its frame rate.
+    sc.genPending = true;
     VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain;
@@ -3594,6 +3612,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     bool waitsConsumed = false;
     // When the real frame goes out, after a generated one; 0 for now.
     double holdUntilMs = 0.0;
+    double extraFromMs = 0.0;  // when this present's generated frame started, for lastExtraMs
 
     // Held from here to the present at the end, alongside Hook_QueueSubmit{,2}. Vulkan requires
     // external synchronization for every operation on a queue; the repaint uses the application's
@@ -3671,6 +3690,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
                                                  /*repaint=*/false, &submittedWaits);
             waitsConsumed = waitsConsumed || submittedWaits;
             if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
+                extraFromMs = NowMs();
                 holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i],
                                                sc.images[pPresentInfo->pImageIndices[i]]);
                 if (sc.genShown == 1 && !sc.pNextLogged) {
@@ -3727,6 +3747,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         if (had) lk.lock();
     }
 
+    if (extraFromMs > 0.0) dc->lastExtraMs = NowMs() - extraFromMs;
     Stage(g_stPresent, "driver present of the real frame");
     if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
 
