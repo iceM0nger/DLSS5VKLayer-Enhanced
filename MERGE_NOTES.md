@@ -826,3 +826,9 @@ tests; gui.log says which ("[gui] window backdrop: ..."), since gui.log now also
 
 NEW BUILD mark: two lines (bold "NEW BUILD", then the stamp). gtk.ini keeps build= and build_runs=; the header
 mark and the title's stamp show for the first 3 starts of a build only. Info's Version/Changelog rows keep it.
+
+Acrylic test results (Windows 11): the system backdrop works while the window is active; inactive, Windows
+shows its flat fallback grey. "accent" on top of the glass is still solid black under GTK's DirectComposition
+content, so it stays a test value only. To keep the acrylic when inactive, the window procedure is wrapped
+(SetWindowLongPtr GWLP_WNDPROC; no comctl32 import) and WM_NCACTIVATE(FALSE) goes on as TRUE while the window
+is see-through. GTK's focus follows WM_ACTIVATE, not touched. DLSSNR_GUI_KEEP_ACTIVE=0 turns it off.

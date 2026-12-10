@@ -712,6 +712,15 @@ void SetAccent(HWND hwnd, int state) {
     WinCompAttrData d{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
     set(hwnd, &d);
 }
+// Windows 11 swaps the acrylic for flat grey while another window is active. DWM goes by WM_NCACTIVATE, so
+// while the window is see-through it is told "still active" there; GTK's own focus follows WM_ACTIVATE
+// and is not touched. DLSSNR_GUI_KEEP_ACTIVE=0 turns this off.
+bool g_backdropOn = false;
+WNDPROC g_gtkWndProc = nullptr;
+LRESULT CALLBACK BackdropWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCACTIVATE && g_backdropOn && !wp) wp = TRUE;
+    return CallWindowProcW(g_gtkWndProc, hwnd, msg, wp, lp);
+}
 void ApplyWinBackdrop(bool on) {
     if (!A.win || !gtk_widget_get_realized(A.win)) return;
     GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(A.win));
@@ -737,6 +746,13 @@ void ApplyWinBackdrop(bool on) {
         else if (mode == "blur") accent = 3;
     }
     if (modern) DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
+    g_backdropOn = on && Env("DLSSNR_GUI_KEEP_ACTIVE", "1") != "0";
+    static HWND subclassed = nullptr;
+    if (subclassed != hwnd && !subclassed) {
+        g_gtkWndProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&BackdropWndProc)));
+        if (g_gtkWndProc) subclassed = hwnd;
+    }
     SetAccent(hwnd, accent);
     static std::string logged;
     const std::string what = on ? mode : std::string("off");
