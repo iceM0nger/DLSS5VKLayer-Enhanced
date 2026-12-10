@@ -799,3 +799,9 @@ same-size BGRA swapchain (blit kept only as the fallback for other formats or si
 Copy instead of blit: no freeze. Doom main menu: no NR 165 (vsync), NR 76, NR + FG reported 68-71, with
 "the application presents every 14.1 ms" and 0 skipped over 5400 generated frames -- about 71 real + 71
 generated. Pacing hold left on by default (it costs little at 14 ms); pace.txt / DLSSNR_MFG_PACE for A/B.
+
+Main-menu FG run after the push: OSD total 69-74, jumping. The log's 600-frame blocks took ~18 s, so only
+~32 generated (and ~32 real) frames per second, while the game's own part stayed at ~14 ms: about 16 ms per
+frame is the layer's (hold ~7 ms, the rest probably the extra present blocking on vsync). A per-frame time
+breakdown (compose+helper, previous copy, acquire, record+submit, generated present, hold, real present) is
+now logged with every 600 generated frames.

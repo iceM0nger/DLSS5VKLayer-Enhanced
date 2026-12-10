@@ -148,6 +148,13 @@ static inline void Stage(StageMark& m, const char* what) {
 }
 static void StartWatchdog();
 
+// Where a frame's time goes with frame generation on, summed and logged with the generated-frame count:
+// the layer's compose (with the helper's round trip), then the generated frame's steps, the pacing hold
+// and the real frame's own present.
+enum { kTCompose, kTGenWait, kTGenAcquire, kTGenSubmit, kTGenPresent, kTHold, kTRealPresent, kTCount };
+static double g_frameT[kTCount] = {};
+static uint64_t g_frameTN = 0;
+
 static inline void CpuYield() {
 #if defined(__x86_64__) || defined(__i386__)
     __asm__ __volatile__("pause" ::: "memory");
@@ -3373,6 +3380,12 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
 #endif
     // The previous generated frame's command buffer, before it is recorded again. Long finished by now:
     // the real frame's capture behind it on the same queue was waited for before the helper ran.
+    double tStep = NowMs();
+    const auto lap = [&tStep](int k) {
+        const double n = NowMs();
+        g_frameT[k] += n - tStep;
+        tStep = n;
+    };
     if (sc.genPending) {
         Stage(g_stPresent, "generated frame: waiting for the previous copy");
         if (dc->vkWaitForFences(d, 1, &sc.genFence, VK_TRUE, 200ull * 1000ull * 1000ull) != VK_SUCCESS) {
@@ -3383,6 +3396,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         dc->vkResetFences(d, 1, &sc.genFence);
         sc.genPending = false;
     }
+    lap(kTGenWait);
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
     uint32_t index = 0;
     // The application's own acquire may be waiting right now (on another thread) for the image this
@@ -3393,6 +3407,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         ? dc->vkAcquireNextImageKHR(d, swapchain, 0, sc.genAcquire, VK_NULL_HANDLE, &index)
         : VK_NOT_READY;
     if (acqLk.owns_lock()) acqLk.unlock();
+    lap(kTGenAcquire);
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
         ++sc.genMissed;
         if (dc->shm.hdr) dc->shm.hdr->layerGenSkipped.store(uint32_t(sc.genMissed));
@@ -3486,6 +3501,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     // has been waited for. Waiting here held the game's thread until the GPU had finished the whole
     // frame, which halved its frame rate.
     sc.genPending = true;
+    lap(kTGenSubmit);
     VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain;
@@ -3493,6 +3509,8 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     Stage(g_stPresent, "generated frame: driver present");
     const VkResult pr = dc->vkQueuePresentKHR(queue, &pi);
     Stage(g_stPresent, "generated frame: presented");
+    lap(kTGenPresent);
+    ++g_frameTN;
     const double shownAt = NowMs();
     if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) return 0.0;
     ++sc.genShown;
@@ -3502,9 +3520,20 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
             sc.images.size());
         Log("[mfg] the game's pacing-related device extensions: %s", g_appPacingExts.c_str());
     }
-    if (sc.genShown % 600 == 0)
+    if (sc.genShown % 600 == 0) {
         Log("[mfg] %llu generated frames shown, %llu skipped; the application presents every %.2f ms",
             (unsigned long long)sc.genShown, (unsigned long long)sc.genMissed, sc.intervalMs);
+        if (g_frameTN) {
+            const double n = double(g_frameTN);
+            Log("[mfg] per frame, ms: compose+helper %.2f | generated: previous copy %.2f, acquire %.2f, "
+                "record+submit %.2f, present %.2f | hold %.2f | real present %.2f",
+                g_frameT[kTCompose] / n, g_frameT[kTGenWait] / n, g_frameT[kTGenAcquire] / n,
+                g_frameT[kTGenSubmit] / n, g_frameT[kTGenPresent] / n, g_frameT[kTHold] / n,
+                g_frameT[kTRealPresent] / n);
+            for (double& t : g_frameT) t = 0.0;
+            g_frameTN = 0;
+        }
+    }
 
     // Half the application's own gap, so the two land evenly. DLSSNR_MFG_PACE scales it (1.0 = half
     // the gap; 0 presents the real frame at once), or a file pace.txt beside the shared memory holding
@@ -3705,9 +3734,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
             const uint32_t waitCount = waitsConsumed ? 0u : pPresentInfo->waitSemaphoreCount;
             bool submittedWaits = false;
             CountPresent(dc, sc);
+            const double tCompose = NowMs();
             const bool composed = ProcessPresent(dc, sc, queue, sc.images[pPresentInfo->pImageIndices[i]],
                                                  waitCount, pPresentInfo->pWaitSemaphores,
                                                  /*repaint=*/false, &submittedWaits);
+            if (FrameGenWanted(dc)) g_frameT[kTCompose] += NowMs() - tCompose;
             waitsConsumed = waitsConsumed || submittedWaits;
             if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
                 extraFromMs = NowMs();
@@ -3756,6 +3787,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
         if (dc->shm.hdr && LayerEnabled() && Awake()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
     }
+    const double tHold = NowMs();
     if (holdUntilMs > 0.0) {
         Stage(g_stPresent, "holding the real frame for pacing");
         const bool had = lk.owns_lock();
@@ -3767,16 +3799,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
         if (had) lk.lock();
     }
 
-    if (extraFromMs > 0.0) dc->lastExtraMs = NowMs() - extraFromMs;
+    if (extraFromMs > 0.0) {
+        g_frameT[kTHold] += NowMs() - tHold;
+        dc->lastExtraMs = NowMs() - extraFromMs;
+    }
     Stage(g_stPresent, "driver present of the real frame");
-    if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
-
     // pNext is carried through untouched: present ids, present timing and the rest belong to the
     // caller and none of them are about semaphores.
     VkPresentInfoKHR pi = *pPresentInfo;
-    pi.waitSemaphoreCount = 0;
-    pi.pWaitSemaphores = nullptr;
-    return dc->vkQueuePresentKHR(queue, &pi);
+    if (waitsConsumed) {
+        pi.waitSemaphoreCount = 0;
+        pi.pWaitSemaphores = nullptr;
+    }
+    const double tReal = NowMs();
+    const VkResult realResult = dc->vkQueuePresentKHR(queue, &pi);
+    if (extraFromMs > 0.0) g_frameT[kTRealPresent] += NowMs() - tReal;
+    return realResult;
 }
 
 static DeviceChain* DeviceForQueue(VkQueue queue) {
