@@ -844,3 +844,6 @@ layerMsBits is now always measured (two steady-clock reads per frame) instead of
 so Processing / Load budget / Layer time per frame and the OSD WORK line have values; with FG in sync it is
 the whole round trip (~16.6 ms). The Info "29 generated / 28.7 answers" against the card's 49 was a dip
 caught in the second screenshot (graph min 54), not a counting bug. NEW BUILD mark: yellow with a pulsing glow.
+
+LinuxOnlyRow on a switch row: shown off on Windows, with its notify handlers blocked while it is set, so
+gtk.ini keeps the stored value (close_to_tray defaults to on, which showed as an "on" greyed switch).

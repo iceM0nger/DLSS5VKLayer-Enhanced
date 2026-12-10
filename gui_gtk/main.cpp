@@ -1583,6 +1583,14 @@ void LinuxOnly(Section& s) {
 void LinuxOnlyRow(GtkWidget* row) {
     if (!kNativeWindows || !row) return;
     gtk_widget_set_sensitive(row, FALSE);
+    if (ADW_IS_SWITCH_ROW(row)) {
+        // A switch for something Windows does not have shows off, whatever the Linux setting is. Its
+        // handlers do not run, so the stored setting stays as it was.
+        const guint notify = g_signal_lookup("notify", G_OBJECT_TYPE(row));
+        g_signal_handlers_block_matched(row, G_SIGNAL_MATCH_ID, notify, 0, nullptr, nullptr, nullptr);
+        adw_switch_row_set_active(ADW_SWITCH_ROW(row), FALSE);
+        g_signal_handlers_unblock_matched(row, G_SIGNAL_MATCH_ID, notify, 0, nullptr, nullptr, nullptr);
+    }
     GtkWidget* tag = gtk_label_new(nullptr);
     gtk_label_set_markup(GTK_LABEL(tag), kLinuxOnlyMarkup);
     gtk_widget_set_valign(tag, GTK_ALIGN_CENTER);

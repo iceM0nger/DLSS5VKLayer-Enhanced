@@ -19,6 +19,8 @@ Branch `windows-port` only.
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
   extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.
+- Windows: LINUX ONLY switches (like "Closing the window keeps it in the tray") now show off instead of the
+  Linux setting.
 - Info tab stats on Windows: CPU usage, the helper's VRAM, and the layer's time per frame (Processing, Load
   budget, Layer time per frame, and the OSD's WORK line) now show values; before they stayed empty or 0 unless the
   game was started with DLSSNR_TIME=1. Upload / readback says "none (GPU to GPU)" instead of 0.00 / 0.00, and
