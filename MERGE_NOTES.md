@@ -836,3 +836,11 @@ is see-through. GTK's focus follows WM_ACTIVATE, not touched. DLSSNR_GUI_KEEP_AC
 WM_NCACTIVATE trick did not keep the acrylic on an inactive window: removed (inactive grey is Windows' rule).
 The 15:30 build was grey even while active from the start; the 15:10 one blurred after the slider moved. The
 backdrop is now set again 300 ms and 1.5 s after the window maps, and whenever it becomes active.
+
+Info stats on Windows: cpu::Sample uses GetSystemTimes there (was /proc/stat only). helperVramMB was never
+written by the helper on any platform: the helper now publishes DXGI's per-process CurrentUsage
+(IDXGIAdapter3::QueryVideoMemoryInfo, largest hardware adapter; dxgi.dll loaded at run time, once a second).
+layerMsBits is now always measured (two steady-clock reads per frame) instead of only with DLSSNR_TIME=1,
+so Processing / Load budget / Layer time per frame and the OSD WORK line have values; with FG in sync it is
+the whole round trip (~16.6 ms). The Info "29 generated / 28.7 answers" against the card's 49 was a dip
+caught in the second screenshot (graph min 54), not a counting bug. NEW BUILD mark: yellow with a pulsing glow.

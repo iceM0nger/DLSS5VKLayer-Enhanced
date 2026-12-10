@@ -9,6 +9,7 @@
 #include "../common/version.h"
 #include "mvec_deadzone_spv.h"
 #include <vulkan/vulkan_win32.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <chrono>
@@ -2430,12 +2431,54 @@ static NgxTuning TuningFor(const ShmHeader* h, uint32_t pass) {
     return t;
 }
 
+// The helper's own video memory, for the window's "Helper VRAM" row: DXGI's per-process figure on the
+// largest adapter. dxgi.dll is loaded at run time, and any failure just leaves the row empty. At most
+// once a second.
+static void PublishVram(ShmMap& shm) {
+    if (!shm.hdr) return;
+    static IDXGIAdapter3* adapter = nullptr;
+    static bool tried = false;
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (tried && !adapter) return;
+    if (tried && now - last < std::chrono::seconds(1)) return;
+    last = now;
+    if (!tried) {
+        tried = true;
+        HMODULE dxgi = LoadLibraryA("dxgi.dll");
+        using CreateFn = HRESULT(WINAPI*)(REFIID, void**);
+        auto create = dxgi ? reinterpret_cast<CreateFn>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")))
+                           : nullptr;
+        IDXGIFactory1* factory = nullptr;
+        if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return;
+        SIZE_T best = 0;
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 d{};
+            IDXGIAdapter3* a3 = nullptr;
+            if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && d.DedicatedVideoMemory > best &&
+                SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3)))) {
+                if (adapter) adapter->Release();
+                adapter = a3;
+                best = d.DedicatedVideoMemory;
+            }
+            a->Release();
+        }
+        factory->Release();
+        if (!adapter) return;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        shm.hdr->helperVramMB.store(uint32_t(info.CurrentUsage / (1024 * 1024)));
+}
+
 static void PublishStatus(ShmMap& shm, NeuralState& ns, uint32_t state) {
     if (!shm.hdr) return;
     shm.hdr->helperState.store(state);
     shm.hdr->modelUp.store(ns.ngx.ready && !ns.ngx.disabled ? 1u : 0u);
     shm.hdr->helperFeatures.store(ns.livePasses);
     ShmStore64(shm.hdr->helperFramesLo, shm.hdr->helperFramesHi, ns.evaluates);
+    PublishVram(shm);
 }
 
 static float HalfToFloat(uint16_t h) {
@@ -3577,6 +3620,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         shm.hdr->helperEvalMsBits.store(FloatToBits(float(tEval - tUpload)));
         shm.hdr->helperFeatures.store(ns.livePasses);
         shm.hdr->modelUp.store(1);
+        PublishVram(shm);
     }
 
     if (time) {

@@ -19,7 +19,11 @@ Branch `windows-port` only.
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
   extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.
-- The window shows the build time: at the top left next to the icon ("NEW BUILD" over the date and time), in its
+- Info tab stats on Windows: CPU usage, the helper's VRAM, and the layer's time per frame (Processing, Load
+  budget, Layer time per frame, and the OSD's WORK line) now show values; before they stayed empty or 0 unless the
+  game was started with DLSSNR_TIME=1. Upload / readback says "none (GPU to GPU)" instead of 0.00 / 0.00, and
+  Measured white says it is HDR only.
+- The window shows the build time: at the top left next to the icon (yellow, glowing; "NEW BUILD" over the date and time), in its
   title, on the Info tab's Version row and under Changelog, so a test build can be told from the previous one.
   The mark at the top left and in the title goes after the build's first 3 starts.
 - Build time mark: install.ps1 prints the install time and the layer's build time (UTC), and the layer log's

@@ -2263,6 +2263,17 @@ void Sample() {
     if (!g_looked) Find();
     const gint64 now = g_get_monotonic_time();
     if (g_lastUs && now - g_lastUs < 1000000) return;
+#ifdef _WIN32
+    // GetSystemTimes: kernel time includes idle time.
+    unsigned long long idle = 0, total = 0;
+    {
+        FILETIME fi{}, fk{}, fu{};
+        if (!GetSystemTimes(&fi, &fk, &fu)) return;
+        auto u64 = [](const FILETIME& f) { return (unsigned long long)f.dwHighDateTime << 32 | f.dwLowDateTime; };
+        idle = u64(fi);
+        total = u64(fk) + u64(fu);
+    }
+#else
     // cpu  user nice system idle iowait irq softirq steal
     unsigned long long v[8] = {};
     {
@@ -2274,6 +2285,7 @@ void Sample() {
     const unsigned long long idle = v[3] + v[4];
     unsigned long long total = 0;
     for (auto x : v) total += x;
+#endif
     unsigned long long energy = 0;
     if (!g_energyPath.empty()) energy = std::strtoull(ReadLine(g_energyPath).c_str(), nullptr, 10);
     if (g_lastUs) {
@@ -2356,7 +2368,7 @@ void DrawGauges(GtkDrawingArea* area, cairo_t* cr, int w, int h, gpointer) {
     const Pacing& P = g_pace;
     const auto pct = [](double v) { return v >= 0 ? Fmt("%.0f%%", v) : std::string("—"); };
     DrawGauge(cr, step * 0.5, cy, r, P.procMs >= 0 ? P.procMs / 16.7 : -1,
-              P.procMs >= 0 ? Fmt("%.1f", P.procMs) : std::string("—"), "Processing (ms)", fg);
+              P.procMs > 0 ? Fmt("%.1f", P.procMs) : std::string("—"), "Processing (ms)", fg);
     DrawGauge(cr, step * 1.5, cy, r, P.gpuPct >= 0 ? P.gpuPct / 100.0 : -1, pct(P.gpuPct), "GPU usage", fg);
     DrawGauge(cr, step * 2.5, cy, r, P.cpuPct >= 0 ? P.cpuPct / 100.0 : -1, pct(P.cpuPct), "CPU usage", fg);
     DrawGauge(cr, step * 3.5, cy, r, P.loadPct >= 0 ? P.loadPct / 100.0 : -1, pct(P.loadPct), "Load budget", fg);
@@ -2420,7 +2432,7 @@ void UpdatePacing() {
                                  ? Fmt("%.2f ms before each real frame (pacing)", double(hold))
                                  : std::string("none (only with frame generation)"));
         P.procMs = double(BitsToFloat(h->layerMsBits.load()));
-        P.loadPct = A.perf.gameFps > 1.0 ? P.procMs / (1000.0 / A.perf.gameFps) * 100.0 : -1;
+        P.loadPct = A.perf.gameFps > 1.0 && P.procMs > 0 ? P.procMs / (1000.0 / A.perf.gameFps) * 100.0 : -1;
     }
     P.gpuPct = double(nvml::GpuPercent());
     cpu::Sample();
@@ -2632,7 +2644,7 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
         SetText(I.process, Fmt("pid %u", h->layerPid.load()));
         // Only the Vulkan layer exists today. A DX12 game reaches it through DXVK/vkd3d-proton (Proton on
         // Linux), so the layer still sees Vulkan. The planned DX12 hook (dxgi.dll) will need its own value here.
-        SetText(I.hook, kNativeWindows ? "Vulkan layer (implicit layer). DX12/DX11 games only through DXVK/vkd3d-proton"
+        SetText(I.hook, kNativeWindows ? "Vulkan layer (implicit). DX12/DX11 only through DXVK/vkd3d-proton"
                                        : "Vulkan layer (implicit layer). DX12/DX11 games through Proton's DXVK/vkd3d-proton");
         const uint32_t w = h->layerWidth.load(), ht = h->layerHeight.load();
         SetText(I.resolution, w && ht ? Fmt("%u × %u", w, ht) : dash);
@@ -2681,12 +2693,16 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
     SetText(I.mode, h->pipeline.load() ? "alongside the frame (pipelined)" : "the game waits for the model (in sync)");
     SetText(I.passes, Fmt("%u", ShmPasses(h)));
     SetText(I.evalMs, Fmt("%.2f ms", double(BitsToFloat(h->helperEvalMsBits.load()))));
-    SetText(I.uploadMs, Fmt("%.2f / %.2f ms", double(BitsToFloat(h->helperUploadMsBits.load())),
-                            double(BitsToFloat(h->helperReadbackMsBits.load()))));
+    {
+        const float up = BitsToFloat(h->helperUploadMsBits.load()), back = BitsToFloat(h->helperReadbackMsBits.load());
+        SetText(I.uploadMs, up > 0.0f || back > 0.0f ? Fmt("%.2f / %.2f ms", double(up), double(back))
+                                                     : std::string("none (GPU to GPU)"));
+    }
     SetText(I.answers, A.helperRunning ? Fmt("%.1f", answersPerSec) : dash);
     SetText(I.vram, h->helperVramMB.load() ? Fmt("%u MB", h->helperVramMB.load()) : dash);
     const float white = BitsToFloat(h->layerMeasuredWhiteBits.load());
-    SetText(I.whitePoint, white > 0.0f ? Fmt("%.3f", double(white)) : dash);
+    SetText(I.whitePoint, white > 0.0f ? Fmt("%.3f", double(white))
+                                       : std::string(h->hdrActive.load() ? "—" : "— (HDR only)"));
 }
 
 // ── Rendering ───────────────────────────────────────────────────────────────────────────────────
@@ -5104,6 +5120,10 @@ std::string BuildCss() {
         ".bigdot.st-idle { background-color: @orange_3; }\n"
         ".bigdot.st-bad { background-color: @red_3; }\n"
         ".info-value { font-family: monospace; }\n"
+        // The NEW BUILD mark: yellow, glowing softly.
+        "@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); } "
+        "to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }\n"
+        ".new-build { color: #ffd60a; animation: new-build-glow 1.6s ease-in-out infinite alternate; }\n"
         ".perf-big { font-family: monospace; font-size: 22pt; font-weight: 800; color: @green_4; }\n"
         ".perf-mid { font-family: monospace; font-size: 13pt; font-weight: 700; }\n"
         ".perf-fg { font-family: monospace; font-size: 9pt; font-weight: 800; color: @blue_3; }\n"
@@ -5418,7 +5438,7 @@ void Activate(GtkApplication* app, gpointer) {
             gtk_label_set_markup(GTK_LABEL(mark), (std::string("<b>NEW BUILD</b>\n") + kBuildStamp).c_str());
             gtk_label_set_justify(GTK_LABEL(mark), GTK_JUSTIFY_CENTER);
             gtk_widget_add_css_class(mark, "caption");
-            gtk_widget_add_css_class(mark, "dim-label");
+            gtk_widget_add_css_class(mark, "new-build");
             gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
             adw_header_bar_pack_start(ADW_HEADER_BAR(header), mark);
         }

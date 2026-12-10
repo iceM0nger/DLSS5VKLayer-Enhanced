@@ -2745,7 +2745,8 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     VkDevice d = dc->self;
     VkCommandBuffer cb = sc.cb;
     const bool time = TimeEnabled();
-    const double t0 = time ? NowMs() : 0.0;
+    // Always taken: the layer's time per frame goes to the header for the OSD's WORK line and the window.
+    const double t0 = NowMs();
 
     // The previous frame's compose, if it is still running, must finish before anything here
     // touches the surfaces it reads or the command buffer it was recorded into. Waiting here rather
@@ -3117,7 +3118,7 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     // the top of the next frame, where the reused surfaces actually need it.
     if (!endAndSubmit(sc.fenceLeg2)) return false;
     sc.leg2Pending = true;
-    const double tReturn = time ? NowMs() : 0.0;
+    const double tReturn = NowMs();
 
     if (dc->shm.hdr) {
         ShmStore64(dc->shm.hdr->layerFramesLo, dc->shm.hdr->layerFramesHi, ++dc->framesComposed);
@@ -3280,7 +3281,7 @@ static bool ProcessPresentPipelined(DeviceChain* dc, SwapchainState& sc, VkQueue
         shm.hdr->layerCompositionUp.store(1);
         shm.hdr->layerPid.store(dlssnr::plat::ProcessId());
         PublishGameName(shm.hdr);
-        shm.hdr->layerMsBits.store(FloatToBits(float((time ? NowMs() : 0.0) - t0)));
+        shm.hdr->layerMsBits.store(FloatToBits(float(NowMs() - t0)));
         shm.hdr->layerMeasuredWhiteBits.store(FloatToBits(sc.comp->MeasuredWhitePoint()));
         shm.hdr->layerHeartbeat.fetch_add(1);
     } else if (shm.hdr) {
