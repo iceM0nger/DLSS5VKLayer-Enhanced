@@ -1213,7 +1213,13 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = &ext;
     ci.imageType = VK_IMAGE_TYPE_2D;
+#ifdef _WIN32
+    // The helper makes it BGRA on Windows (the swapchain's usual order) so it can be copied, not blitted,
+    // into the swapchain; an opaque import has to use the format it was made with.
+    ci.format = VK_FORMAT_B8G8R8A8_UNORM;
+#else
     ci.format = IsSrgbFormat(_swapchainFormat) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+#endif
     ci.extent = { w, h, 1 };
     ci.mipLevels = 1;
     ci.arrayLayers = 1;
@@ -1241,8 +1247,8 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     }
     CloseXferFd(fd);
     _genXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    Log("[comp] generated frame imported at %ux%u (dma-buf, %s)", w, h,
-        ci.format == VK_FORMAT_R8G8B8A8_SRGB ? "sRGB" : "UNORM");
+    Log("[comp] generated frame imported at %ux%u (%s, %s)", w, h, kXferHandleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "dma-buf" : "Win32 handle",
+        ci.format == VK_FORMAT_R8G8B8A8_SRGB ? "RGBA sRGB" : ci.format == VK_FORMAT_B8G8R8A8_UNORM ? "BGRA UNORM, copied" : "RGBA UNORM");
     return true;
 }
 
@@ -1354,6 +1360,20 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
                               0, nullptr, 2, in);
 
+    // A plain copy when the bytes are already in the swapchain's order and size: a blit on the game's own
+    // queue into its swapchain froze Doom Eternal on Windows (as the overlays' blits once crashed it).
+    const bool sameSize = _genXfer.width == _width && _genXfer.height == _height;
+    const bool bgraChain = _swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM || _swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB;
+    const bool rgbaChain = _swapchainFormat == VK_FORMAT_R8G8B8A8_UNORM || _swapchainFormat == VK_FORMAT_R8G8B8A8_SRGB;
+    const bool bgraGen = _genXfer.format == VK_FORMAT_B8G8R8A8_UNORM;
+    if (sameSize && (bgraGen ? bgraChain : rgbaChain)) {
+        VkImageCopy c{};
+        c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.extent = { _width, _height, 1 };
+        _vk->vkCmdCopyImage(cb, _genXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    } else {
     // A blit: it converts the channel order to the swapchain's and scales when the model ran at
     // another raster than the swapchain.
     VkImageBlit b{};
@@ -1364,6 +1384,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     const bool same = _genXfer.width == _width && _genXfer.height == _height;
     _vk->vkCmdBlitImage(cb, _genXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    }
 
     // The swapchain image to presentation, and the generated frame back to the helper.
     VkImageMemoryBarrier out[2]{};

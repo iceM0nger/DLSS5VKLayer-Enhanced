@@ -3470,7 +3470,11 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
 
         // The generated frame, in the same submit and handed over the same way, when the layer holds
         // the image it goes into. Its corner of the frame generation surface is this frame's size.
-        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        // Windows: in the swapchain's usual channel order (BGRA), so the layer can put it on screen with a
+        // plain copy. A blit on the game's queue, into its swapchain, froze Doom Eternal; the conversion
+        // is done here, on this process's own queue, instead.
+        const VkFormat genFmt = Win32Exchange() ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h, genFmt);
         {
             // Once per change: why a generated frame does or does not take the GPU-to-GPU path.
             static uint32_t lastState = ~0u;
@@ -3501,12 +3505,23 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
             gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                  nullptr, 0, nullptr, 1, &gacq);
-            VkImageCopy gcp{};
-            gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            gcp.extent = { w, h, 1 };
-            vkCmdCopyImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
+            if (ns.vk.genOut.format == ns.fgInterp.format) {
+                VkImageCopy gcp{};
+                gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                gcp.extent = { w, h, 1 };
+                vkCmdCopyImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
+            } else {
+                // Same size, other channel order: a blit converts it.
+                VkImageBlit gb{};
+                gb.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                gb.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                gb.srcOffsets[1] = { int32_t(w), int32_t(h), 1 };
+                gb.dstOffsets[1] = { int32_t(w), int32_t(h), 1 };
+                vkCmdBlitImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gb, VK_FILTER_NEAREST);
+            }
             VkImageMemoryBarrier grel{};
             grel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             grel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

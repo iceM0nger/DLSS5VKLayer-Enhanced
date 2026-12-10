@@ -788,3 +788,10 @@ SAMPLED. OPAQUE_WIN32 memory is only valid in an image created with identical pa
 the image's internal layout/compression from the usage, so the blit read it wrongly and Doom's queue
 stalled. ImportGeneratedFd now uses the same usage. Helper dumps b/c: each generated frame differs from the
 real frames by about half their difference, as expected.
+
+The usage fix alone did not stop the freeze (same watchdog picture). Pattern over every run: whatever put an
+image into Doom's swapchain with vkCmdBlitImage on Doom's queue broke it -- the overlays (DEVICE_LOST, fixed
+by going blit-free), generated frames via shared memory (froze, Dec 8), generated frames imported (froze);
+test 1, which used vkCmdCopyImage, ran for minutes. So on Windows the helper makes genOut B8G8R8A8_UNORM and
+blits fgInterp into it on its own queue; the layer imports it as B8G8R8A8_UNORM and vkCmdCopyImage's it into a
+same-size BGRA swapchain (blit kept only as the fallback for other formats or sizes). Linux/Wine unchanged.
