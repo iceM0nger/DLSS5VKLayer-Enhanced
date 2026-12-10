@@ -293,6 +293,8 @@ struct App {
     bool trayOn = true;        // show a tray icon
     bool closeToTray = true;   // closing the window hides it to the tray
     bool startHelperOnOpen = false;  // start the helper when this window starts
+    std::string buildSeen;           // the build the last starts were of, and how many starts it has had:
+    int buildRuns = 0;               // the NEW BUILD mark shows for the first kNewBuildRuns of them
     GtkWidget* trayStatusRow = nullptr;
     GtkWidget* closeToTrayRow = nullptr;
 
@@ -646,6 +648,11 @@ constexpr double kMinOpacity = 0.2;
 
 std::string GtkIniPath() { return ConfigDir() + "/gtk.ini"; }
 
+// The NEW BUILD mark: shown for the first starts of a build only, then it goes.
+constexpr const char* kBuildStamp = __DATE__ " " __TIME__ " UTC";
+constexpr int kNewBuildRuns = 3;
+bool NewBuildShown() { return A.buildRuns <= kNewBuildRuns; }
+
 void LoadGtkIni() {
     for (const auto& kv : ReadIni(GtkIniPath())) {
         if (kv.first == "width") A.gtkW = std::max(560, atoi(kv.second.c_str()));
@@ -655,6 +662,8 @@ void LoadGtkIni() {
         else if (kv.first == "tray") A.trayOn = kv.second != "0";
         else if (kv.first == "close_to_tray") A.closeToTray = kv.second != "0";
         else if (kv.first == "start_helper") A.startHelperOnOpen = kv.second == "1";
+        else if (kv.first == "build") A.buildSeen = kv.second;
+        else if (kv.first == "build_runs") A.buildRuns = std::max(0, atoi(kv.second.c_str()));
     }
 }
 
@@ -671,7 +680,8 @@ void SaveGtkIni() {
     if (!out) return;
     out << "width=" << A.gtkW << "\nheight=" << A.gtkH << "\nopacity=" << FloatText(float(A.opacity))
         << "\ncolor_scheme=" << A.colorScheme << "\ntray=" << (A.trayOn ? 1 : 0)
-        << "\nclose_to_tray=" << (A.closeToTray ? 1 : 0) << "\nstart_helper=" << (A.startHelperOnOpen ? 1 : 0) << "\n";
+        << "\nclose_to_tray=" << (A.closeToTray ? 1 : 0) << "\nstart_helper=" << (A.startHelperOnOpen ? 1 : 0)
+        << "\nbuild=" << A.buildSeen << "\nbuild_runs=" << A.buildRuns << "\n";
 }
 
 #ifdef _WIN32
@@ -5355,7 +5365,9 @@ void Activate(GtkApplication* app, gpointer) {
         g_signal_connect(keys, "key-pressed", G_CALLBACK(OnCaptureKey), nullptr);
         gtk_widget_add_controller(A.win, keys);
     }
-    gtk_window_set_title(GTK_WINDOW(A.win), "DLSS5-NR-VKLayer Enhanced  -  NEW BUILD " __DATE__ " " __TIME__ " UTC");
+    gtk_window_set_title(GTK_WINDOW(A.win), NewBuildShown()
+                                                ? "DLSS5-NR-VKLayer Enhanced  -  NEW BUILD " __DATE__ " " __TIME__ " UTC"
+                                                : "DLSS5-NR-VKLayer Enhanced");
     gtk_window_set_default_size(GTK_WINDOW(A.win), A.gtkW, A.gtkH);
     gtk_widget_set_size_request(A.win, 560, 480);
 
@@ -5386,11 +5398,17 @@ void Activate(GtkApplication* app, gpointer) {
     adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.headerIcon);
     {
         // Which build this is, in plain sight next to the icon: test builds come often, and an install from
-        // an old folder otherwise looks exactly like the new one.
-        GtkWidget* mark = gtk_label_new("NEW BUILD " __DATE__ " " __TIME__ " UTC");
-        gtk_widget_add_css_class(mark, "caption");
-        gtk_widget_add_css_class(mark, "dim-label");
-        adw_header_bar_pack_start(ADW_HEADER_BAR(header), mark);
+        // an old folder otherwise looks exactly like the new one. Two lines; gone after the build's first
+        // kNewBuildRuns starts (the Info tab's Version row still says when it was built).
+        if (NewBuildShown()) {
+            GtkWidget* mark = gtk_label_new(nullptr);
+            gtk_label_set_markup(GTK_LABEL(mark), (std::string("<b>NEW BUILD</b>\n") + kBuildStamp).c_str());
+            gtk_label_set_justify(GTK_LABEL(mark), GTK_JUSTIFY_CENTER);
+            gtk_widget_add_css_class(mark, "caption");
+            gtk_widget_add_css_class(mark, "dim-label");
+            gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
+            adw_header_bar_pack_start(ADW_HEADER_BAR(header), mark);
+        }
     }
     {
         // The desktop's button layout (KDE: "icon:minimize,maximize,close") would add a second, static icon.
@@ -5510,6 +5528,13 @@ int main(int argc, char** argv) {
     argv[argc] = nullptr;
     LoadConfig();
     LoadGtkIni();
+    if (A.buildSeen == kBuildStamp) {
+        if (A.buildRuns <= kNewBuildRuns) ++A.buildRuns;
+    } else {
+        A.buildSeen = kBuildStamp;
+        A.buildRuns = 1;
+    }
+    SaveGtkIni();
     if (kNativeWindows) A.trayOn = false;  // no tray on Windows yet (LINUX ONLY in Settings)
     crashlog::Start();
     // The environment wins over the stored config, the order the layer and the helper use.

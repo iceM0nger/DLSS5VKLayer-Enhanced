@@ -18,8 +18,9 @@ Branch `windows-port` only.
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
   extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.
-- The window shows the build time: at the top left next to the icon, in its title, on the Info tab's Version row and under Changelog
-  ("NEW BUILD <date> <time> UTC"), so a test build can be told from the previous one.
+- The window shows the build time: at the top left next to the icon ("NEW BUILD" over the date and time), in its
+  title, on the Info tab's Version row and under Changelog, so a test build can be told from the previous one.
+  The mark at the top left and in the title goes after the build's first 3 starts.
 - Build time mark: install.ps1 prints the install time and the layer's build time (UTC), and the layer log's
   "loaded" line shows the same build time, so a log can be matched to the installed build.
 - When frame generation has no spare swapchain image, the log now says why (what happened when the game made

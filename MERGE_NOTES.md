@@ -823,3 +823,6 @@ becomes DWM glass (DwmExtendFrameIntoClientArea -1) and Windows 11 22H2+ puts it
 (DWMWA_SYSTEMBACKDROP_TYPE = 3), with DWMWA_USE_IMMERSIVE_DARK_MODE following the style; older builds use
 the accent with the glass. DLSSNR_GUI_BLUR = acrylic (default) / mica / tabbed / accent / blur / glass for
 tests; gui.log says which ("[gui] window backdrop: ..."), since gui.log now also keeps g_message lines.
+
+NEW BUILD mark: two lines (bold "NEW BUILD", then the stamp). gtk.ini keeps build= and build_runs=; the header
+mark and the title's stamp show for the first 3 starts of a build only. Info's Version/Changelog rows keep it.
