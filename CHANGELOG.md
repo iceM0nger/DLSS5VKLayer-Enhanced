@@ -10,6 +10,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- When frame generation has no spare swapchain image, the log now says why (what happened when the game made
+  its swapchain, which was often while the layer was asleep and not logging).
 - A watchdog: when the game freezes inside the layer, the layer log says every few seconds where
   (`[watchdog] present stuck for ... ms: ...`). `DLSSNR_WATCHDOG=0` turns it off.
 - The OSD, the DLSS5 badge and the in-game key labels are drawn on HDR games too (HDR10 and scRGB swapchains),

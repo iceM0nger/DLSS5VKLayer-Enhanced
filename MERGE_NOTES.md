@@ -735,3 +735,9 @@ screen, the present after it returned in 508 ms, then nothing. So the lock was n
 A watchdog thread now reports any present, acquire or submit call that has sat at one stage for two seconds
 (Stage() marks in the hooks, ProcessPresent's waits and PresentGenerated), so the next freeze names its
 place in the log.
+
+Watchdog build: no freeze, all keys work, but FG on gave 53-55 FPS against 64 off. The log shows why it did
+not freeze: "spare image 0", so no generated frame was asked for or shown at all. The swapchain was made
+while the layer slept, and Log() is silent then, so the reason (refused count, or not asked) was lost.
+SwapchainState::spareNote now keeps it and the "no spare image" line prints it. The lower FPS with nothing
+shown is the helper's FG feature still being set up/evaluated; to be checked once the cause is known.

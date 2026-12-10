@@ -797,6 +797,8 @@ struct SwapchainState {
     bool genOff = false;       // gave up on this swapchain
     bool genReady = false;     // this frame's answer came with a generated frame
     bool extraImage = false;   // asked for one more image at creation
+    char spareNote[160] = {};  // how the spare image went at creation, for a log written later (the
+                               // layer is often asleep then, and logs nothing)
     double lastRealMs = 0.0;   // when the application last presented, and the gap between its presents
     double intervalMs = 0.0;
     // The last 1000 gaps: the "1% low" and "0.1% low" (the slowest 1% / 0.1% of them), and the OSD's graph.
@@ -2010,11 +2012,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
         extraImage = FrameGenWantedAtCreate(dc);
 #endif
     }
+    char spareNote[160] = {};
     if (extraImage) m.minImageCount += 1;
+    else
+        snprintf(spareNote, sizeof(spareNote), "not asked for (inert %d, enabled %d, format %d supported %d)",
+                 int(dc->inert.load()), int(LayerEnabled()), int(pCreateInfo->imageFormat),
+                 int(SupportedFormat(pCreateInfo->imageFormat)));
 
     VkResult res = dc->vkCreateSwapchainKHR(device, &m, pAllocator, pSwapchain);
     if (res != VK_SUCCESS && extraImage) {
         Log("[mfg] the swapchain refused %u images (%d); creating it as asked", m.minImageCount, (int)res);
+        snprintf(spareNote, sizeof(spareNote), "the driver refused %u images (error %d)", m.minImageCount,
+                 (int)res);
         m.minImageCount -= 1;
         extraImage = false;
         res = dc->vkCreateSwapchainKHR(device, &m, pAllocator, pSwapchain);
@@ -2035,6 +2044,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     const bool tooSmall = sc.width < kMinW || sc.height < kMinH;
     sc.passThrough = !SupportedFormat(sc.format) || sc.width > kMaxW || sc.height > kMaxH || tooSmall;
     sc.extraImage = extraImage;
+    if (!spareNote[0])
+        snprintf(spareNote, sizeof(spareNote), "asked for %u images, got %zu", m.minImageCount, sc.images.size());
+    std::memcpy(sc.spareNote, spareNote, sizeof(spareNote));
     if (extraImage)
         Log("[mfg] swapchain asked for %u images (one more for frame generation), got %u", m.minImageCount,
             uint32_t(sc.images.size()));
@@ -2872,7 +2884,8 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
                 Log("[mfg] frame generation is on, but this swapchain has no spare image to show generated frames "
-                    "(made while DLSSNR_SPARE_IMAGE=0 or the surface refused one); restart the game");
+                    "(%ux%u, %zu images; at creation: %s); restart the game", sc.width, sc.height,
+                    sc.images.size(), sc.spareNote[0] ? sc.spareNote : "not seen by the layer");
         }
 #else
         const bool canPresentGen = true;
