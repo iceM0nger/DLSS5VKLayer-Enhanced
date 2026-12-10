@@ -915,3 +915,16 @@ same file sizes as the user's files (hashes not compared); 2.7.1 vulkan-1.dll st
 - The script refuses to run over the stage-1a proxy test (`dxgi.chain.dll` present).
 - Sources: `vkd3d\*.dll` beside the script (package layout), else `..\third_party\...` (repository layout).
 - Not run here: the container has no PowerShell. Untested until the user runs it.
+
+## vkd3d start-up pause (2026-12-10)
+
+- User's runs, Dune: Awakening with DXVK 3.2.1 + vkd3d-proton 3.2 on native Windows:
+  `;r.WarnOfBadDrivers=0` (box shown, OK clicked) ran; `r.WarnOfBadDrivers=0` crashed at start
+  (`LogRHI: Error: Breadcrumbs 'RHIThread'`, about 2 s after the window); with Auto-inject off and the
+  line active it crashed too. So the crash is vkd3d/DXVK with Dune, and the box only hid it.
+- Unreal checks the driver (and shows the box) after its adapter-probe D3D12 device and before the real
+  one (DuneSandbox.log: warning check at :026, breadcrumb setup for the real device at :394). The layer
+  now sleeps in vkCreateDevice before the first two devices of a vkd3d instance (engine "vkd3d"), 2000 ms
+  by default on Windows, 0 elsewhere; `DLSSNR_VKD3D_START_PAUSE_MS` overrides it (max 30000). Logged.
+- Untested: if 2 s is not enough, a longer wait is the next try; if a wait does not help at all, the
+  script goes back to leaving the warning on.
