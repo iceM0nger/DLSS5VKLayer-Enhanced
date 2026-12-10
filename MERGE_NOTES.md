@@ -751,3 +751,11 @@ title, the Info tab's Version row and the Changelog row's subtitle. No new widge
 layer (its "loaded" line had no build time) after an install from the old unzipped folder.
 The Info-tab row was too far down to be seen, so the marker is also a small dim label in the header bar,
 next to the app icon (the user asked for it to be visible).
+
+With DLSSNR_SPARE_IMAGE=0 and DLSSNR_ANSWER_FD=0 removed from the user's environment (both had been set by
+hand for earlier tests), FG froze Doom again right after "first generated frame on screen" -- and the
+watchdog logged nothing, so no hooked call was stuck. Doom froze in its own code: most likely waiting on a
+fence or semaphore (Reflex/low latency, present wait), or polling acquire with a short timeout. The watchdog
+now reports, once presents stop for 2 s, how many acquires (and the last result) and submits the game made
+since its last present; the first generated frame logs the game's pacing-related device extensions and the
+sTypes on its present's pNext chain.

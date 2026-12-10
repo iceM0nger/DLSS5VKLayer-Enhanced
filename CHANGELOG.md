@@ -16,7 +16,9 @@ Branch `windows-port` only.
   "loaded" line shows the same build time, so a log can be matched to the installed build.
 - When frame generation has no spare swapchain image, the log now says why (what happened when the game made
   its swapchain, which was often while the layer was asleep and not logging).
-- A watchdog: when the game freezes inside the layer, the layer log says every few seconds where
+- A watchdog: when the game stops presenting, the log says what it still does (acquires and their result,
+  submits) and, with the first generated frame, which pacing extensions (Reflex, present ids) the game uses.
+  When the game freezes inside the layer, the layer log says every few seconds where
   (`[watchdog] present stuck for ... ms: ...`). `DLSSNR_WATCHDOG=0` turns it off.
 - The OSD, the DLSS5 badge and the in-game key labels are drawn on HDR games too (HDR10 and scRGB swapchains),
   at the standard HDR "paper white" of 203 nits. They used to be skipped on HDR.

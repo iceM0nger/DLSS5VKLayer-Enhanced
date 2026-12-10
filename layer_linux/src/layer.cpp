@@ -133,6 +133,15 @@ struct StageMark {
     std::atomic<double> since{0.0};
 };
 static StageMark g_stPresent{"present"}, g_stAcquire{"acquire"}, g_stSubmit{"submit"};
+// What the application does once its presents stop: still acquiring (and what it gets back), still
+// submitting, or nothing (waiting on its own fence or semaphore, outside the layer).
+static std::atomic<uint64_t> g_nAcquire{0}, g_nSubmit{0}, g_nPresent{0};
+static std::atomic<int> g_lastAcquire{0};
+static std::atomic<double> g_lastPresentAt{0.0};
+static std::atomic<uint64_t> g_acqAtPresent{0}, g_subAtPresent{0};
+// The application's device extensions that touch presenting or frame pacing, kept at vkCreateDevice
+// (usually while the layer sleeps and logs nothing) and logged with the first generated frame.
+static std::string g_appPacingExts;
 static inline void Stage(StageMark& m, const char* what) {
     m.since.store(NowMs(), std::memory_order_relaxed);
     m.what.store(what, std::memory_order_relaxed);
@@ -797,6 +806,7 @@ struct SwapchainState {
     bool genOff = false;       // gave up on this swapchain
     bool genReady = false;     // this frame's answer came with a generated frame
     bool extraImage = false;   // asked for one more image at creation
+    bool pNextLogged = false;
     char spareNote[160] = {};  // how the spare image went at creation, for a log written later (the
                                // layer is often asleep then, and logs nothing)
     double lastRealMs = 0.0;   // when the application last presented, and the gap between its presents
@@ -1518,6 +1528,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
         for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
             for (size_t k = 0; k < kWantCount; ++k)
                     if (!std::strcmp(pCreateInfo->ppEnabledExtensionNames[i], kWantExts[k])) enabled[k] = true;
+        {
+            std::string exts;
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                const char* e = pCreateInfo->ppEnabledExtensionNames[i];
+                if (strstr(e, "latency") || strstr(e, "present") || strstr(e, "timeline") ||
+                    strstr(e, "swapchain") || strstr(e, "display_timing") || strstr(e, "synchronization2")) {
+                    if (!exts.empty()) exts += ", ";
+                    exts += e;
+                }
+            }
+            g_appPacingExts = exts.empty() ? std::string("(none)") : exts;
+        }
         for (size_t k = 0; k < kWantCount; ++k) {
             if (!ic->surfaceMaintenance1 &&
                 !std::strcmp(kWantExts[k], VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME))
@@ -3384,9 +3406,11 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) return 0.0;
     ++sc.genShown;
     if (dc->shm.hdr) dc->shm.hdr->layerGenFrames.fetch_add(1);
-    if (sc.genShown == 1)
+    if (sc.genShown == 1) {
         Log("[mfg] stage 2: first generated frame on screen (swapchain %ux%u, %zu images)", sc.width, sc.height,
             sc.images.size());
+        Log("[mfg] the game's pacing-related device extensions: %s", g_appPacingExts.c_str());
+    }
     if (sc.genShown % 600 == 0)
         Log("[mfg] %llu generated frames shown, %llu skipped; the application presents every %.2f ms",
             (unsigned long long)sc.genShown, (unsigned long long)sc.genMissed, sc.intervalMs);
@@ -3422,6 +3446,24 @@ static void StartWatchdog() {
                     any = true;
                     Log("[watchdog] %s stuck for %.0f ms: %s", marks[i]->kind, now - since, w);
                 }
+                // The presents stopped, with nothing of the layer's stuck: say what the application still
+                // does. Only while awake and after it has presented at least once.
+                static double gapReported = 0.0;
+                const double lastP = g_lastPresentAt.load(std::memory_order_relaxed);
+                if (Awake() && lastP > 0.0 && now - lastP > 2000.0) {
+                    if (gapReported == 0.0 || now - gapReported > 5000.0) {
+                        gapReported = now;
+                        Log("[watchdog] no present for %.0f ms; since the last one the game made %llu acquires "
+                            "(last result %d) and %llu submits; a present is %s",
+                            now - lastP,
+                            (unsigned long long)(g_nAcquire.load() - g_acqAtPresent.load()), g_lastAcquire.load(),
+                            (unsigned long long)(g_nSubmit.load() - g_subAtPresent.load()),
+                            g_stPresent.what.load() ? g_stPresent.what.load() : "not in the layer");
+                        any = true;
+                    }
+                } else {
+                    gapReported = 0.0;
+                }
                 if (any) {
                     for (int i = 0; i < 3; ++i) {
                         const char* w = marks[i]->what.load(std::memory_order_relaxed);
@@ -3449,6 +3491,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
     if (!dc || !dc->vkQueuePresentKHR) return VK_ERROR_INITIALIZATION_FAILED;
     StartWatchdog();
     Stage(g_stPresent, "entered the present hook");
+    g_nPresent.fetch_add(1, std::memory_order_relaxed);
+    g_lastPresentAt.store(NowMs(), std::memory_order_relaxed);
+    g_acqAtPresent.store(g_nAcquire.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_subAtPresent.store(g_nSubmit.load(std::memory_order_relaxed), std::memory_order_relaxed);
     const double enterMs = NowMs();
     const double prevMs = dc->lastPresentMs.exchange(enterMs, std::memory_order_relaxed);
     // A frozen picture, found: a present more than a second after the one before, and a present that
@@ -3551,8 +3597,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue,
                                                  waitCount, pPresentInfo->pWaitSemaphores,
                                                  /*repaint=*/false, &submittedWaits);
             waitsConsumed = waitsConsumed || submittedWaits;
-            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1)
+            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
                 holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i]);
+                if (sc.genShown == 1 && !sc.pNextLogged) {
+                    // What rides on the game's own present (present ids, Reflex/latency markers): a generated
+                    // present carries none of it.
+                    sc.pNextLogged = true;
+                    std::string types;
+                    for (auto* n = static_cast<const VkBaseInStructure*>(pPresentInfo->pNext); n; n = n->pNext)
+                        types += (types.empty() ? "" : ", ") + std::to_string(int(n->sType));
+                    Log("[mfg] the game's present carries: %s (%u wait semaphores)",
+                        types.empty() ? "nothing extra" : types.c_str(), pPresentInfo->waitSemaphoreCount);
+                }
+            }
             if (!composed) {
                 ++dc->framesPassedThrough;
                 if (dc->shm.hdr) dc->shm.hdr->layerPassedThrough.store(uint32_t(dc->framesPassedThrough));
@@ -3621,6 +3678,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t s
                                                         const VkSubmitInfo* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
     if (!dc || !dc->vkQueueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    g_nSubmit.fetch_add(1, std::memory_order_relaxed);
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
     Stage(g_stSubmit, "driver submit");
@@ -3633,6 +3691,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t 
                                                          const VkSubmitInfo2* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
     if (!dc || !dc->vkQueueSubmit2) return VK_ERROR_INITIALIZATION_FAILED;
+    g_nSubmit.fetch_add(1, std::memory_order_relaxed);
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
     Stage(g_stSubmit, "driver submit");
@@ -3664,6 +3723,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
     Stage(g_stAcquire, "driver acquire (the game waits for a free image)");
     const VkResult r = dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
     Stage(g_stAcquire, nullptr);
+    g_nAcquire.fetch_add(1, std::memory_order_relaxed);
+    g_lastAcquire.store(int(r), std::memory_order_relaxed);
     return r;
 }
 
