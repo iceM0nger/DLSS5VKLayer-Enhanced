@@ -1,0 +1,488 @@
+// dxgi.dll proxy for DX12 / DX11 games on Windows (stage 1a of the DX hook).
+//
+// Copied next to a game's .exe, Windows loads it in place of System32's dxgi.dll (dxgi is not a KnownDLL,
+// the same way ReShade gets in). Every export goes on to the real dxgi.dll. On the way it wraps the
+// factory's swapchain creation, so it sees each swapchain being made and, for D3D12, the command queue it
+// presents on, and it hooks the swapchain's Present / Present1 / ResizeBuffers.
+//
+// Stage 1a only proves the hook: a small green square in the top-left corner of every presented frame,
+// and %LOCALAPPDATA%\dlssnr\dx.log (API, size, format, buffers, sync interval, frames per second).
+// Neural rendering comes in stage 1b.
+
+#include <windows.h>
+#include <dxgi1_6.h>
+#include <d3d11_1.h>
+#include <d3d12.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace {
+
+// ── log ──────────────────────────────────────────────────────────────────────────────────────────
+std::mutex g_logLock;
+FILE* g_log = nullptr;
+
+std::wstring LogDir() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::wstring dir = (n && n < MAX_PATH) ? std::wstring(buf) : std::wstring(L".");
+    dir += L"\\dlssnr";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::string ExeName() {
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    const char* slash = strrchr(path, '\\');
+    return slash ? slash + 1 : path;
+}
+
+void Log(const char* fmt, ...) {
+    std::lock_guard<std::mutex> lk(g_logLock);
+    if (!g_log) {
+        g_log = _wfopen((LogDir() + L"\\dx.log").c_str(), L"a");
+        if (!g_log) return;
+    }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    static const std::string exe = ExeName();
+    fprintf(g_log, "%02u:%02u:%02u [dlssnr-dx %lu %s] ", t.wHour, t.wMinute, t.wSecond,
+            (unsigned long)GetCurrentProcessId(), exe.c_str());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+// ── the real dxgi.dll ────────────────────────────────────────────────────────────────────────────
+HMODULE g_real = nullptr;
+
+HMODULE Real() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t sys[MAX_PATH] = {};
+        GetSystemDirectoryW(sys, MAX_PATH);
+        g_real = LoadLibraryW((std::wstring(sys) + L"\\dxgi.dll").c_str());
+        if (!g_real) Log("could not load the system dxgi.dll (error %lu)", GetLastError());
+    });
+    return g_real;
+}
+
+template <typename Fn>
+Fn RealProc(const char* name) {
+    HMODULE m = Real();
+    return m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
+}
+
+// ── vtable patching ──────────────────────────────────────────────────────────────────────────────
+// The vtables live in dxgi.dll and are shared by every object of the class, so one patch covers every
+// swapchain and factory the game makes. Returns the original entry.
+void* PatchVtable(void* object, int index, void* hook) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    if (vtable[index] == hook) return nullptr;
+    DWORD old = 0;
+    if (!VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return nullptr;
+    void* orig = vtable[index];
+    vtable[index] = hook;
+    VirtualProtect(&vtable[index], sizeof(void*), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), &vtable[index], sizeof(void*));
+    return orig;
+}
+
+// IDXGIFactory2 vtable slots.
+constexpr int kFactoryCreateSwapChain = 10, kFactoryCreateForHwnd = 15, kFactoryCreateForCoreWindow = 16,
+              kFactoryCreateForComposition = 24;
+// IDXGISwapChain / IDXGISwapChain1 vtable slots.
+constexpr int kSwapPresent = 8, kSwapResizeBuffers = 13, kSwapPresent1 = 22;
+
+using PFN_Present = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using PFN_Present1 = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+using PFN_ResizeBuffers = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using PFN_CreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*,
+                                                         IDXGISwapChain**);
+using PFN_CreateForHwnd = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*,
+                                                       IDXGISwapChain1**);
+using PFN_CreateForCoreWindow = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, IUnknown*,
+                                                             const DXGI_SWAP_CHAIN_DESC1*, IDXGIOutput*,
+                                                             IDXGISwapChain1**);
+using PFN_CreateForComposition = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
+                                                              IDXGIOutput*, IDXGISwapChain1**);
+
+PFN_Present g_origPresent = nullptr;
+PFN_Present1 g_origPresent1 = nullptr;
+PFN_ResizeBuffers g_origResize = nullptr;
+PFN_CreateSwapChain g_origCreate = nullptr;
+PFN_CreateForHwnd g_origCreateHwnd = nullptr;
+PFN_CreateForCoreWindow g_origCreateCore = nullptr;
+PFN_CreateForComposition g_origCreateComp = nullptr;
+
+// ── per swapchain ────────────────────────────────────────────────────────────────────────────────
+constexpr UINT kRing = 4;  // command allocators in flight for the marker
+
+struct D3D12Marker {
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;  // the queue the swapchain presents on (as given at creation)
+    ID3D12DescriptorHeap* rtvHeap = nullptr;
+    ID3D12CommandAllocator* alloc[kRing] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    UINT64 fenceValue = 0, slotValue[kRing] = {};
+    UINT slot = 0;
+    bool broken = false;
+};
+
+struct SwapState {
+    bool d3d12 = false, d3d11 = false;
+    IUnknown* creator = nullptr;  // D3D12: the command queue; D3D11: the device
+    D3D12Marker m12;
+    // FPS log
+    LARGE_INTEGER lastLog{};
+    unsigned frames = 0;
+    UINT lastSync = 0, lastFlags = 0;
+    bool described = false;
+};
+
+std::mutex g_swapLock;
+std::unordered_map<IDXGISwapChain*, SwapState> g_swaps;
+LARGE_INTEGER g_freq{};
+
+const char* FormatName(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "R8G8B8A8_UNORM_SRGB";
+        case DXGI_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return "B8G8R8A8_UNORM_SRGB";
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return "R10G10B10A2_UNORM (HDR10 or 10-bit)";
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT (scRGB HDR)";
+        default: return "other";
+    }
+}
+
+void Describe(IDXGISwapChain* sc, SwapState& st) {
+    DXGI_SWAP_CHAIN_DESC d{};
+    if (FAILED(sc->GetDesc(&d))) return;
+    st.described = true;
+    Log("swapchain %p: %s, %ux%u, %s (%d), %u buffers, swap effect %d, flags 0x%x, %s", (void*)sc,
+        st.d3d12 ? "D3D12" : st.d3d11 ? "D3D11" : "unknown API", d.BufferDesc.Width, d.BufferDesc.Height,
+        FormatName(d.BufferDesc.Format), int(d.BufferDesc.Format), d.BufferCount, int(d.SwapEffect), d.Flags,
+        d.Windowed ? "windowed" : "fullscreen");
+}
+
+SwapState& StateFor(IDXGISwapChain* sc) {
+    std::lock_guard<std::mutex> lk(g_swapLock);
+    auto it = g_swaps.find(sc);
+    if (it != g_swaps.end()) return it->second;
+    SwapState& st = g_swaps[sc];
+    // A swapchain we did not see being made (made before we were loaded, or through another path).
+    ID3D12Device* d12 = nullptr;
+    ID3D11Device* d11 = nullptr;
+    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&d12))) && d12) {
+        st.d3d12 = true;
+        d12->Release();
+    } else if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d11))) && d11) {
+        st.d3d11 = true;
+        d11->Release();
+    }
+    return st;
+}
+
+// ── the marker: a small green square in the top-left corner ───────────────────────────────────────
+constexpr LONG kMarkX = 24, kMarkY = 24, kMarkSize = 48;
+const float kGreen[4] = {0.46f, 0.73f, 0.0f, 1.0f};  // NVIDIA green
+
+void Mark12(IDXGISwapChain* sc, SwapState& st) {
+    D3D12Marker& m = st.m12;
+    if (m.broken || !st.creator) return;
+    if (!m.device) {
+        if (FAILED(st.creator->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&m.queue))) ||
+            FAILED(m.queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&m.device)))) {
+            Log("D3D12: no command queue for this swapchain; the marker is off");
+            m.broken = true;
+            return;
+        }
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
+        bool ok = SUCCEEDED(m.device->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap),
+                                                           reinterpret_cast<void**>(&m.rtvHeap)));
+        for (UINT i = 0; ok && i < kRing; ++i)
+            ok = SUCCEEDED(m.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                            __uuidof(ID3D12CommandAllocator),
+                                                            reinterpret_cast<void**>(&m.alloc[i])));
+        ok = ok && SUCCEEDED(m.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m.alloc[0], nullptr,
+                                                         __uuidof(ID3D12GraphicsCommandList),
+                                                         reinterpret_cast<void**>(&m.list)));
+        if (ok) m.list->Close();
+        ok = ok && SUCCEEDED(m.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                                   reinterpret_cast<void**>(&m.fence)));
+        m.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        D3D12_COMMAND_QUEUE_DESC qd = m.queue->GetDesc();
+        Log("D3D12: marker %s (queue type %d)", ok ? "ready" : "could not be set up", int(qd.Type));
+        if (!ok || qd.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            m.broken = true;
+            return;
+        }
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3)))) return;
+    const UINT index = sc3->GetCurrentBackBufferIndex();
+    sc3->Release();
+    ID3D12Resource* bb = nullptr;
+    if (FAILED(sc->GetBuffer(index, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb)))) return;
+
+    // The allocator four frames back must be done before it is reset.
+    const UINT s = m.slot;
+    m.slot = (m.slot + 1) % kRing;
+    if (m.slotValue[s] && m.fence->GetCompletedValue() < m.slotValue[s]) {
+        m.fence->SetEventOnCompletion(m.slotValue[s], m.event);
+        WaitForSingleObject(m.event, 100);
+    }
+    m.alloc[s]->Reset();
+    m.list->Reset(m.alloc[s], nullptr);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = m.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    m.device->CreateRenderTargetView(bb, nullptr, rtv);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = bb;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    m.list->ResourceBarrier(1, &b);
+    const D3D12_RECT r{kMarkX, kMarkY, kMarkX + kMarkSize, kMarkY + kMarkSize};
+    m.list->ClearRenderTargetView(rtv, kGreen, 1, &r);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    m.list->ResourceBarrier(1, &b);
+    m.list->Close();
+    ID3D12CommandList* lists[] = {m.list};
+    m.queue->ExecuteCommandLists(1, lists);
+    m.queue->Signal(m.fence, ++m.fenceValue);
+    m.slotValue[s] = m.fenceValue;
+    bb->Release();
+}
+
+void Mark11(IDXGISwapChain* sc, SwapState& st) {
+    ID3D11Device* dev = nullptr;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev)))) return;
+    ID3D11Texture2D* bb = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) &&
+        SUCCEEDED(dev->CreateRenderTargetView(bb, nullptr, &rtv))) {
+        dev->GetImmediateContext(&ctx);
+        if (ctx && SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1)))) {
+            const D3D11_RECT r{kMarkX, kMarkY, kMarkX + kMarkSize, kMarkY + kMarkSize};
+            ctx1->ClearView(rtv, kGreen, &r, 1);
+        }
+    }
+    if (ctx1) ctx1->Release();
+    if (ctx) ctx->Release();
+    if (rtv) rtv->Release();
+    if (bb) bb->Release();
+    dev->Release();
+}
+
+thread_local int t_inPresent = 0;
+
+void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (flags & DXGI_PRESENT_TEST) return;
+    SwapState& st = StateFor(sc);
+    if (!st.described) Describe(sc, st);
+    if (st.d3d12) Mark12(sc, st);
+    else if (st.d3d11) Mark11(sc, st);
+
+    ++st.frames;
+    st.lastSync = sync;
+    st.lastFlags = flags;
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!st.lastLog.QuadPart) st.lastLog = now;
+    const double dt = double(now.QuadPart - st.lastLog.QuadPart) / double(g_freq.QuadPart);
+    if (dt >= 5.0) {
+        Log("swapchain %p: %.1f presents per second (sync interval %u, flags 0x%x)", (void*)sc, st.frames / dt,
+            st.lastSync, st.lastFlags);
+        st.frames = 0;
+        st.lastLog = now;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    if (!t_inPresent++) OnPresent(sc, sync, flags);
+    const HRESULT hr = g_origPresent(sc, sync, flags);
+    --t_inPresent;
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
+                                       const DXGI_PRESENT_PARAMETERS* params) {
+    if (!t_inPresent++) OnPresent(sc, sync, flags);
+    const HRESULT hr = g_origPresent1(sc, sync, flags, params);
+    --t_inPresent;
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt,
+                                            UINT flags) {
+    const HRESULT hr = g_origResize(sc, count, w, h, fmt, flags);
+    Log("swapchain %p: resized to %ux%u, %u buffers, format %d -> 0x%08lx", (void*)sc, w, h, count, int(fmt),
+        (unsigned long)hr);
+    std::lock_guard<std::mutex> lk(g_swapLock);
+    auto it = g_swaps.find(sc);
+    if (it != g_swaps.end()) it->second.described = false;
+    return hr;
+}
+
+void HookSwapchain(IDXGISwapChain* sc, IUnknown* creator, const char* how) {
+    if (!sc) return;
+    {
+        std::lock_guard<std::mutex> lk(g_swapLock);
+        SwapState& st = g_swaps[sc];
+        st = SwapState{};
+        ID3D12CommandQueue* q = nullptr;
+        ID3D11Device* d11 = nullptr;
+        if (creator && SUCCEEDED(creator->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&q)))) {
+            st.d3d12 = true;
+            st.creator = q;  // kept: the queue the swapchain presents on
+        } else if (creator &&
+                   SUCCEEDED(creator->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d11)))) {
+            st.d3d11 = true;
+            d11->Release();
+        }
+        Log("swapchain %p made with %s (%s)", (void*)sc, how, st.d3d12 ? "D3D12" : st.d3d11 ? "D3D11" : "other API");
+    }
+    static std::once_flag once;
+    std::call_once(once, [sc] {
+        g_origPresent = reinterpret_cast<PFN_Present>(PatchVtable(sc, kSwapPresent, reinterpret_cast<void*>(&HookPresent)));
+        g_origResize = reinterpret_cast<PFN_ResizeBuffers>(
+            PatchVtable(sc, kSwapResizeBuffers, reinterpret_cast<void*>(&HookResizeBuffers)));
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1)))) {
+            g_origPresent1 =
+                reinterpret_cast<PFN_Present1>(PatchVtable(sc1, kSwapPresent1, reinterpret_cast<void*>(&HookPresent1)));
+            sc1->Release();
+        }
+        Log("Present hooked (%s, Present1 %s)", g_origPresent ? "ok" : "FAILED", g_origPresent1 ? "ok" : "not hooked");
+    });
+}
+
+// ── factory hooks ────────────────────────────────────────────────────────────────────────────────
+HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* desc,
+                                              IDXGISwapChain** out) {
+    const HRESULT hr = g_origCreate(f, dev, desc, out);
+    if (SUCCEEDED(hr) && out) HookSwapchain(*out, dev, "CreateSwapChain");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, HWND hwnd,
+                                            const DXGI_SWAP_CHAIN_DESC1* desc,
+                                            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* output,
+                                            IDXGISwapChain1** out) {
+    const HRESULT hr = g_origCreateHwnd(f, dev, hwnd, desc, fs, output, out);
+    if (SUCCEEDED(hr) && out) HookSwapchain(*out, dev, "CreateSwapChainForHwnd");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateForCoreWindow(IDXGIFactory2* f, IUnknown* dev, IUnknown* window,
+                                                  const DXGI_SWAP_CHAIN_DESC1* desc, IDXGIOutput* output,
+                                                  IDXGISwapChain1** out) {
+    const HRESULT hr = g_origCreateCore(f, dev, window, desc, output, out);
+    if (SUCCEEDED(hr) && out) HookSwapchain(*out, dev, "CreateSwapChainForCoreWindow");
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookCreateForComposition(IDXGIFactory2* f, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC1* desc,
+                                                   IDXGIOutput* output, IDXGISwapChain1** out) {
+    const HRESULT hr = g_origCreateComp(f, dev, desc, output, out);
+    if (SUCCEEDED(hr) && out) HookSwapchain(*out, dev, "CreateSwapChainForComposition");
+    return hr;
+}
+
+void HookFactory(void* factory) {
+    if (!factory) return;
+    static std::once_flag once;
+    std::call_once(once, [factory] {
+        IUnknown* unk = static_cast<IUnknown*>(factory);
+        IDXGIFactory2* f2 = nullptr;
+        g_origCreate = reinterpret_cast<PFN_CreateSwapChain>(
+            PatchVtable(factory, kFactoryCreateSwapChain, reinterpret_cast<void*>(&HookCreateSwapChain)));
+        if (SUCCEEDED(unk->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&f2)))) {
+            g_origCreateHwnd = reinterpret_cast<PFN_CreateForHwnd>(
+                PatchVtable(f2, kFactoryCreateForHwnd, reinterpret_cast<void*>(&HookCreateForHwnd)));
+            g_origCreateCore = reinterpret_cast<PFN_CreateForCoreWindow>(
+                PatchVtable(f2, kFactoryCreateForCoreWindow, reinterpret_cast<void*>(&HookCreateForCoreWindow)));
+            g_origCreateComp = reinterpret_cast<PFN_CreateForComposition>(
+                PatchVtable(f2, kFactoryCreateForComposition, reinterpret_cast<void*>(&HookCreateForComposition)));
+            f2->Release();
+        }
+        Log("factory hooked (CreateSwapChain %s, ForHwnd %s)", g_origCreate ? "ok" : "FAILED",
+            g_origCreateHwnd ? "ok" : "FAILED");
+    });
+}
+
+}  // namespace
+
+// ── exports (dxgi.def maps the real names onto these) ───────────────────────────────────────────
+extern "C" {
+
+HRESULT WINAPI Proxy_CreateDXGIFactory(REFIID riid, void** out) {
+    auto fn = RealProc<HRESULT(WINAPI*)(REFIID, void**)>("CreateDXGIFactory");
+    if (!fn) return E_FAIL;
+    const HRESULT hr = fn(riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+
+HRESULT WINAPI Proxy_CreateDXGIFactory1(REFIID riid, void** out) {
+    auto fn = RealProc<HRESULT(WINAPI*)(REFIID, void**)>("CreateDXGIFactory1");
+    if (!fn) return E_FAIL;
+    const HRESULT hr = fn(riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+
+HRESULT WINAPI Proxy_CreateDXGIFactory2(UINT flags, REFIID riid, void** out) {
+    auto fn = RealProc<HRESULT(WINAPI*)(UINT, REFIID, void**)>("CreateDXGIFactory2");
+    if (!fn) return E_FAIL;
+    const HRESULT hr = fn(flags, riid, out);
+    if (SUCCEEDED(hr) && out) HookFactory(*out);
+    return hr;
+}
+
+HRESULT WINAPI Proxy_DXGIGetDebugInterface1(UINT flags, REFIID riid, void** out) {
+    auto fn = RealProc<HRESULT(WINAPI*)(UINT, REFIID, void**)>("DXGIGetDebugInterface1");
+    return fn ? fn(flags, riid, out) : E_NOINTERFACE;
+}
+
+HRESULT WINAPI Proxy_DXGIDeclareAdapterRemovalSupport() {
+    auto fn = RealProc<HRESULT(WINAPI*)()>("DXGIDeclareAdapterRemovalSupport");
+    return fn ? fn() : S_OK;
+}
+
+HRESULT WINAPI Proxy_DXGIDisableVBlankVirtualization() {
+    auto fn = RealProc<HRESULT(WINAPI*)()>("DXGIDisableVBlankVirtualization");
+    return fn ? fn() : S_OK;
+}
+
+}  // extern "C"
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        QueryPerformanceFrequency(&g_freq);
+        Log("=== dlssnr dxgi.dll proxy loaded, built %s %s UTC (stage 1a: hook test, green square) ===", __DATE__,
+            __TIME__);
+    }
+    return TRUE;
+}

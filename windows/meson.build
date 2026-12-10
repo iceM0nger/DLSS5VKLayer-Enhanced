@@ -19,6 +19,15 @@ executable('dlssnr_helper',
   gui_app: true
 )
 
+# The DX12 / DX11 hook (stage 1a): a dxgi.dll proxy, copied next to a game's .exe.
+shared_library('dxgi', '../dx_hook/dxgi_proxy.cpp',
+  name_prefix: '',
+  cpp_args: ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-femulated-tls'],
+  link_args: windows_cpp_link_args + ['-Wl,--allow-multiple-definition',
+                                      meson.current_source_dir() / '../dx_hook/dxgi.def'],
+  install: false,
+)
+
 executable('smoke', '../test_layer/smoke.cpp',
   include_directories: windows_inc,
   link_args: windows_cpp_link_args,

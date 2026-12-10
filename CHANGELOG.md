@@ -10,6 +10,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- DX12 / DX11 hook, stage 1a (test only): `dx/dxgi.dll`, a proxy copied next to a game's .exe, the way ReShade
+  gets in. It hooks the game's swapchain and Present, draws a small green square in the top-left corner and logs
+  to `%LOCALAPPDATA%\dlssnr\dx.log`. No neural rendering yet. Remove the file to undo.
 - Windows: lowering the window's opacity (Settings, Appearance) now blurs what is behind it (Windows 11's
   acrylic), as KDE's Blur effect does on Linux. Before, the window only turned see-through. Like every app's
   acrylic on Windows 11, it turns flat grey while another window is active.

@@ -850,3 +850,13 @@ gtk.ini keeps the stored value (close_to_tray defaults to on, which showed as an
 
 Auto-inject switch also in Settings (System tray and startup), same handler as Inspect's; UpdateInjectUi keeps
 both in step.
+
+DX hook stage 1a (dx_hook/): dxgi.dll proxy (user chose it over injecting into a running game: from the
+start it sees swapchain creation, so FG can later ask for a spare buffer, and for D3D12 it gets the present
+queue as CreateSwapChain*'s device argument). Exports CreateDXGIFactory/1/2, DXGIGetDebugInterface1,
+DXGIDeclareAdapterRemovalSupport, DXGIDisableVBlankVirtualization (ReShade's set), each forwarded to
+System32\dxgi.dll loaded on first use. Vtable patches (shared per class): factory CreateSwapChain (10),
+ForHwnd (15), ForCoreWindow (16), ForComposition (24); swapchain Present (8), ResizeBuffers (13),
+Present1 (22). Proof: a 48x48 green ClearRenderTargetView rect on the present queue (D3D12, 4 allocators
++ fence) or ClearView (D3D11), and dx.log with API, size, format, buffers, presents per second. Test game:
+Dune: Awakening in its single-player mode (no anti-cheat there, per the user).
