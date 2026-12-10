@@ -809,3 +809,10 @@ now logged with every 600 generated frames.
 pace.txt = 0 (no hold): Doom main menu FG 2x 98-101 FPS, short dips to 83, against 69-74 with the hold.
 The hold sleeps on the game's thread, and at vsync the display spaces the presents anyway. Windows now
 defaults to 0; Linux keeps 1 until measured there.
+
+GUI acrylic on Windows: no compositor blur rule to turn on there, so below 100 % opacity the window asks
+DWM for it itself: user32 SetWindowCompositionAttribute (WCA_ACCENT_POLICY, ACCENT_ENABLE_ACRYLICBLURBEHIND,
+tint alpha 1), set on realize/map and on every opacity change, removed at 100 %. GTK's client-side shadow
+margin would be blurred too, so while see-through the window drops its CSS shadow and rounded corners and
+DWM rounds the corners (DWMWA_WINDOW_CORNER_PREFERENCE, Windows 11). DLSSNR_GUI_ACCENT=3 gives plain blur,
+0 none, for tests. Links dwmapi.

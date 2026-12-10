@@ -19,7 +19,7 @@ if host_machine.system() == 'windows'
     cpp_args: ['-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX'],
     dependencies: [gtk4_dep, adw_dep],
     # libstdc++-6.dll, libgcc_s_seh-1.dll and libwinpthread-1.dll ship in the bundle (windows/bundle_gui.sh).
-    link_args: ['-lpthread'],
+    link_args: ['-lpthread', '-ldwmapi'],
     win_subsystem: 'windows',
     install: false,
   )

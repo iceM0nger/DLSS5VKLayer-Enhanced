@@ -27,6 +27,8 @@
 // exists on Linux stays in it, greyed out and marked LINUX ONLY.
 #include "../common/platform.h"
 #include <windows.h>
+#include <dwmapi.h>
+#include <gdk/win32/gdkwin32.h>
 #include <tlhelp32.h>
 #include <io.h>
 #include <fcntl.h>
@@ -672,6 +674,33 @@ void SaveGtkIni() {
         << "\nclose_to_tray=" << (A.closeToTray ? 1 : 0) << "\nstart_helper=" << (A.startHelperOnOpen ? 1 : 0) << "\n";
 }
 
+#ifdef _WIN32
+// Acrylic (blur + grain) behind the window through user32's SetWindowCompositionAttribute: the one call
+// that blurs behind a per-pixel transparent window on both Windows 10 and 11. DLSSNR_GUI_ACCENT picks
+// the accent for tests: 4 acrylic (default), 3 plain blur, 0 none.
+struct AccentPolicy { int state; int flags; DWORD gradient; int animation; };
+struct WinCompAttrData { int attrib; void* data; SIZE_T size; };
+void ApplyWinBackdrop(bool on) {
+    if (!A.win || !gtk_widget_get_realized(A.win)) return;
+    GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(A.win));
+    if (!surf) return;
+    HWND hwnd = gdk_win32_surface_get_handle(surf);
+    if (!hwnd) return;
+    const DWORD corners = 2;  // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND (Windows 11; ignored on 10)
+    DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
+    using SetWCA = BOOL(WINAPI*)(HWND, WinCompAttrData*);
+    static SetWCA set = reinterpret_cast<SetWCA>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute")));
+    if (!set) return;
+    int accent = 4;
+    if (const char* e = getenv("DLSSNR_GUI_ACCENT")) accent = atoi(e);
+    AccentPolicy pol{on ? accent : 0, 2, 0x01000000, 0};  // flags 2: draw over the whole window; tint ~none
+    WinCompAttrData d{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
+    set(hwnd, &d);
+}
+void OnWinRealized(GtkWidget*, gpointer) { ApplyWinBackdrop(A.opacity < 0.995); }
+#endif
+
 // The acrylic look: the window, header and cards become see-through; the cards stay more solid than the
 // window behind them so the text on them stays readable. The blur behind it is the compositor's job
 // (on KDE: Blur, or Better Blur with "force blur" for this window).
@@ -692,7 +721,18 @@ void ApplyOpacity(double op) {
               "alpha(@headerbar_bg_color, " + a + "); }\n" +
               "list.boxed-list, .card { background-color: alpha(@card_bg_color, " + c + "); }\n";
     }
+#ifdef _WIN32
+    // Windows has no compositor blur to turn on: ask DWM for acrylic behind the window ourselves. GTK's
+    // client-side shadow would get the blur too (a blurred frame around the window), so it goes while the
+    // window is see-through, and DWM rounds the corners instead.
+    if (op < 0.995)
+        css += "window.csd, window.csd.maximized { box-shadow: none; margin: 0; border-radius: 0; }\n"
+               "window.csd > .titlebar, window.csd headerbar { border-radius: 0; }\n";
+#endif
     gtk_css_provider_load_from_string(A.opacityCss, css.c_str());
+#ifdef _WIN32
+    ApplyWinBackdrop(op < 0.995);
+#endif
 }
 
 void ApplyColorScheme() {
@@ -4700,9 +4740,12 @@ void BuildSettings(GtkWidget* stack) {
     }
     {
         Section s = AddSection(page, "Appearance", "purple",
-                               "Lower opacity lets your desktop show through, for an acrylic look. The blur behind "
-                               "the window is done by your compositor: on KDE, turn on the Blur effect (or Better "
-                               "Blur's \"force blur\" for io.github.dlss5vklayer.gui).");
+                               kNativeWindows
+                                   ? "Lower opacity lets your desktop show through, for an acrylic look. Windows "
+                                     "blurs what is behind the window."
+                                   : "Lower opacity lets your desktop show through, for an acrylic look. The blur behind "
+                                     "the window is done by your compositor: on KDE, turn on the Blur effect (or Better "
+                                     "Blur's \"force blur\" for io.github.dlss5vklayer.gui).");
         GtkWidget* scheme = Append(s, Titled(ComboRow({"Follow the system", "Light", "Dark"}), "Style",
                                              "Light or dark, or whatever the desktop uses."));
         adw_combo_row_set_selected(ADW_COMBO_ROW(scheme), guint(A.colorScheme));
@@ -5392,6 +5435,10 @@ void Activate(GtkApplication* app, gpointer) {
     g_timeout_add_seconds(5, crashlog::StartedOk, nullptr);
     UpdateCompositionVisibility();
     g_signal_connect(A.win, "close-request", G_CALLBACK(OnClose), nullptr);
+#ifdef _WIN32
+    g_signal_connect(A.win, "realize", G_CALLBACK(OnWinRealized), nullptr);
+    g_signal_connect(A.win, "map", G_CALLBACK(OnWinRealized), nullptr);
+#endif
     SyncTray();
     if (g_startHidden && A.trayOn) {
         // Started at login: stay in the tray. If no tray shows up within 20 s, show the window instead.
