@@ -2601,6 +2601,52 @@ void SetDot(GtkWidget* dot, const char* state) {
     gtk_widget_add_css_class(dot, state);
 }
 
+// The DX12/DX11 hook (dxgi.dll proxy, Windows only) rewrites %LOCALAPPDATA%\dlssnr\dx_status.txt about once
+// a second while a game presents. It is used when it is fresh and names a live process.
+struct DxStatus {
+    bool live = false;
+    uint32_t pid = 0, width = 0, height = 0;
+    std::string exe, api, format;
+    double fps = 0.0;
+    bool chain = false, marker = true;
+};
+
+DxStatus ReadDxStatus() {
+    DxStatus d;
+    if (!kNativeWindows) return d;
+#ifdef _WIN32
+    std::ifstream in(WinDir() + "\\dx_status.txt");
+    if (!in) return d;
+    unsigned long long t = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "pid") d.pid = uint32_t(strtoul(v.c_str(), nullptr, 10));
+        else if (k == "exe") d.exe = v;
+        else if (k == "api") d.api = v;
+        else if (k == "width") d.width = uint32_t(strtoul(v.c_str(), nullptr, 10));
+        else if (k == "height") d.height = uint32_t(strtoul(v.c_str(), nullptr, 10));
+        else if (k == "format") d.format = v;
+        else if (k == "fps") d.fps = strtod(v.c_str(), nullptr);
+        else if (k == "chain") d.chain = v == "1";
+        else if (k == "marker") d.marker = v != "0";
+        else if (k == "time") t = strtoull(v.c_str(), nullptr, 10);
+    }
+    const unsigned long long now = static_cast<unsigned long long>(g_get_real_time() / 1000000);
+    d.live = d.pid && PidAlive(d.pid) && t + 5 >= now;
+#endif
+    return d;
+}
+
+std::string DxHookText(const DxStatus& d) {
+    std::string s = "dxgi.dll proxy, " + d.api;
+    if (d.chain) s += ", chained to the game's own dxgi.dll";
+    s += d.marker ? " — hook test (green square), no neural rendering yet" : " — hook test, no neural rendering yet";
+    return s;
+}
+
 void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const std::string& state, double fps,
                 double answersPerSec) {
     InfoLabels& I = A.info;
@@ -2645,16 +2691,24 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
     SetText(I.shm, A.shmPath);
     SetText(I.log, A.logPath);
     SetText(I.version, h ? Fmt("shared memory v%u, this build v%u", h->version.load(), kShmVersion) : dash);
-    if (!h || mismatch) return;
+    const DxStatus dx = ReadDxStatus();
+    if (!h || mismatch) {
+        if (dx.live) SetText(I.hook, DxHookText(dx));
+        return;
+    }
 
     if (layerAlive) {
         const std::string game = ShmLoadString(h->gameNameSeq, h->gameName, kNameBytes);
         SetText(I.game, game.empty() ? std::string("(unnamed)") : game);
         SetText(I.process, Fmt("pid %u", h->layerPid.load()));
-        // Only the Vulkan layer exists today. A DX12 game reaches it through DXVK/vkd3d-proton (Proton on
-        // Linux), so the layer still sees Vulkan. The planned DX12 hook (dxgi.dll) will need its own value here.
-        SetText(I.hook, kNativeWindows ? "Vulkan layer (implicit). DX12/DX11 only through DXVK/vkd3d-proton"
-                                       : "Vulkan layer (implicit layer). DX12/DX11 games through Proton's DXVK/vkd3d-proton");
+        // A DX12 game reaches the Vulkan layer through DXVK/vkd3d-proton (Proton on Linux). On Windows the
+        // dxgi.dll proxy may sit in the same process: NVIDIA presents Vulkan through a DXGI swapchain.
+        if (dx.live && dx.pid == h->layerPid.load())
+            SetText(I.hook, "Vulkan layer (implicit), plus the dxgi.dll proxy on the driver's " + dx.api +
+                                " swapchain (NVIDIA presents Vulkan through DXGI)");
+        else
+            SetText(I.hook, kNativeWindows ? "Vulkan layer (implicit). DX12/DX11 only through DXVK/vkd3d-proton"
+                                           : "Vulkan layer (implicit layer). DX12/DX11 games through Proton's DXVK/vkd3d-proton");
         const uint32_t w = h->layerWidth.load(), ht = h->layerHeight.load();
         SetText(I.resolution, w && ht ? Fmt("%u × %u", w, ht) : dash);
         const uint32_t fmt = h->layerFormat.load();
@@ -2676,6 +2730,13 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
         for (GtkWidget* l : {I.game, I.process, I.hook, I.resolution, I.format, I.hdr, I.layerMs, I.transport,
                              I.composition, I.layerSays})
             SetText(l, dash);
+        if (dx.live) {  // a DX12/DX11 game seen only by the dxgi.dll proxy
+            SetText(I.game, dx.exe);
+            SetText(I.process, Fmt("pid %u", dx.pid));
+            SetText(I.hook, DxHookText(dx));
+            SetText(I.resolution, Fmt("%u × %u, %.0f presents per second", dx.width, dx.height, dx.fps));
+            SetText(I.format, dx.format);
+        }
     }
 
     const uint32_t key = h->toggleKey.load();

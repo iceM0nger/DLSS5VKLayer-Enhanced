@@ -64,6 +64,7 @@ void Log(const char* fmt, ...) {
 
 // ── the real dxgi.dll ────────────────────────────────────────────────────────────────────────────
 HMODULE g_real = nullptr;
+bool g_chained = false;  // dxgi.chain.dll was found and loaded
 
 HMODULE Real() {
     static std::once_flag once;
@@ -80,7 +81,7 @@ HMODULE Real() {
         chain = (slash == std::wstring::npos ? std::wstring() : chain.substr(0, slash + 1)) + L"dxgi.chain.dll";
         if (GetFileAttributesW(chain.c_str()) != INVALID_FILE_ATTRIBUTES) {
             g_real = LoadLibraryW(chain.c_str());
-            if (g_real) { Log("chain-loaded dxgi.chain.dll from the game folder"); return; }
+            if (g_real) { g_chained = true; Log("chain-loaded dxgi.chain.dll from the game folder"); return; }
             Log("could not load dxgi.chain.dll (error %lu), using the system dxgi.dll", GetLastError());
         }
         wchar_t sys[MAX_PATH] = {};
@@ -218,7 +219,9 @@ struct SwapState {
     UINT lastSync = 0, lastFlags = 0;
     bool described = false;
     UINT traced = 0;
-    bool removedLogged = false;  // the first presents are logged step by step
+    bool removedLogged = false;
+    LARGE_INTEGER lastStatus{};
+    unsigned statusFrames = 0;  // the first presents are logged step by step
 };
 
 std::mutex g_swapLock;
@@ -363,6 +366,27 @@ void Mark11(IDXGISwapChain* sc, SwapState& st) {
     dev->Release();
 }
 
+// ── status for the GUI: %LOCALAPPDATA%\dlssnr\dx_status.txt, rewritten about once a second ────────
+// The GUI's Info tab ("Hooked via") reads it; a file that is old or names a dead process is ignored.
+void WriteStatus(IDXGISwapChain* sc, const SwapState& st, double fps) {
+    DXGI_SWAP_CHAIN_DESC d{};
+    if (FAILED(sc->GetDesc(&d))) return;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    const unsigned long long unixSec =
+        ((static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 10000000ULL - 11644473600ULL;
+    const std::wstring dir = LogDir();
+    const std::wstring tmp = dir + L"\\dx_status.tmp", dst = dir + L"\\dx_status.txt";
+    FILE* f = _wfopen(tmp.c_str(), L"w");
+    if (!f) return;
+    fprintf(f, "pid=%lu\nexe=%s\napi=%s\nwidth=%u\nheight=%u\nformat=%s\nbuffers=%u\nfps=%.1f\nchain=%d\nmarker=%d\ntime=%llu\n",
+            (unsigned long)GetCurrentProcessId(), ExeName().c_str(), st.d3d12 ? "D3D12" : st.d3d11 ? "D3D11" : "other",
+            d.BufferDesc.Width, d.BufferDesc.Height, FormatName(d.BufferDesc.Format), d.BufferCount, fps,
+            g_chained ? 1 : 0, g_marker ? 1 : 0, unixSec);
+    fclose(f);
+    MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 thread_local int t_inPresent = 0;
 
 void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
@@ -378,11 +402,19 @@ void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     }
 
     ++st.frames;
+    ++st.statusFrames;
     st.lastSync = sync;
     st.lastFlags = flags;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!st.lastLog.QuadPart) st.lastLog = now;
+    if (!st.lastStatus.QuadPart) st.lastStatus = now;
+    const double ds = double(now.QuadPart - st.lastStatus.QuadPart) / double(g_freq.QuadPart);
+    if (ds >= 1.0 || st.traced == 0) {
+        WriteStatus(sc, st, ds > 0.0 ? st.statusFrames / ds : 0.0);
+        st.statusFrames = 0;
+        st.lastStatus = now;
+    }
     const double dt = double(now.QuadPart - st.lastLog.QuadPart) / double(g_freq.QuadPart);
     if (dt >= 5.0) {
         Log("swapchain %p: %.1f presents per second (sync interval %u, flags 0x%x)", (void*)sc, st.frames / dt,

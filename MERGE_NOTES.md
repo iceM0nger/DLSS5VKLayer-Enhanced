@@ -866,3 +866,8 @@ First Dune run: crashed right after "marker ready" (no presents logged). Added: 
 a vectored handler logging fatal exceptions (AV, stack overrun, heap corruption; module+offset, max 8),
 step logs for the first 3 presents, and DEVICE REMOVED + GetDeviceRemovedReason after Present. Log lock
 is recursive so the handler cannot deadlock inside Log().
+GUI status without touching shm (still v27): the proxy rewrites %LOCALAPPDATA%\dlssnr\dx_status.txt
+(key=value: pid, exe, api, width, height, format, buffers, fps, chain, marker, time in unix seconds) about
+once a second, via a .tmp file and MoveFileEx. The GUI (ReadDxStatus, Windows only) uses it when time is
+within 5 s and the pid is alive. User saw the proxy hook Doom Eternal: NVIDIA's Vulkan present goes through
+a DXGI swapchain, so in a Vulkan game both show (same pid as the layer).

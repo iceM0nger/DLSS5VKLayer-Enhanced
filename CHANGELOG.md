@@ -17,6 +17,9 @@ Branch `windows-port` only.
   `dxgi.chain.dll` and put ours beside it: ours loads it instead of the system one, so both work.
   A file `%LOCALAPPDATA%\dlssnr\dx.txt` with the line `marker=0` turns the green square off. If the game
   crashes, dx.log now says where (module and offset), and the first three frames are logged step by step.
+- Info tab, "Hooked via" now says when the dxgi.dll proxy is in a game (DX12 or DX11, chained or not). For a
+  game only the proxy sees, it also fills Game, Process, Resolution and Swapchain format. In a Vulkan game it
+  shows both the layer and the proxy, since NVIDIA presents Vulkan through a DXGI swapchain.
 - Windows: lowering the window's opacity (Settings, Appearance) now blurs what is behind it (Windows 11's
   acrylic), as KDE's Blur effect does on Linux. Before, the window only turned see-through. Like every app's
   acrylic on Windows 11, it turns flat grey while another window is active.
