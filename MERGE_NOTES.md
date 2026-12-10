@@ -898,3 +898,20 @@ swapchain, logged first/last) so DXVK/vkd3d recreate it. The "restart the game" 
 translators. Still open: Alt+Tab / exit crash came back once the layer is awake (logs needed), and the
 UE AMD-driver warning. third_party gets DXVK 3.2.1 (dxgi, d3d11) and vkd3d-proton 3.2 (d3d12, d3d12core),
 same file sizes as the user's files (hashes not compared); 2.7.1 vulkan-1.dll stays for the Linux Wine runtime.
+
+## game-setup.ps1: vkd3d-proton/DXVK into a game, with Unreal's driver warning off (2026-12-10)
+
+- What Dune: Awakening needed by hand, in one script: DXVK 3.2.1 `dxgi.dll` + `d3d11.dll` and vkd3d-proton 3.2
+  `d3d12.dll` + `d3d12core.dll` next to the .exe. DXVK's `d3d11.dll` is required: without it Alt+Tab and exit
+  crashed in `nvwgf2umx.dll` (vkd3d's DXGI and NVIDIA's D3D11 mixed).
+- DXVK reports the NVIDIA GPU as AMD (VendorId 1002). `dxgi.hideNvidiaGpu = False` removed Unreal's driver
+  warning but crashed Dune at start, so the spoof stays and the warning is turned off instead:
+  `[SystemSettings] r.WarnOfBadDrivers=0` in `%LOCALAPPDATA%\<Project>\Saved\Config\Windows*\Engine.ini`,
+  where `<Project>` is the folder above `Binaries\Win64`. If no Engine.ini exists yet but `Saved` does, the
+  script creates `Saved\Config\Windows\Engine.ini`.
+- Every change is listed in `<game>\dlssnr-backup\setup.txt` (`installed=`, `replaced=`, `ini=line|section`);
+  `-Undo` reads it, removes our DLLs, moves the backups back and takes out only the line (and the section,
+  if the script added it and it is still empty). The record is written even if a step fails half way.
+- The script refuses to run over the stage-1a proxy test (`dxgi.chain.dll` present).
+- Sources: `vkd3d\*.dll` beside the script (package layout), else `..\third_party\...` (repository layout).
+- Not run here: the container has no PowerShell. Untested until the user runs it.

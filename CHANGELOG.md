@@ -28,6 +28,11 @@ Branch `windows-port` only.
 - Windows, vkd3d-proton/DXVK games: after Inject the layer asks the game for a new swapchain by itself (it
   answers the present with VK_SUBOPTIMAL_KHR; vkd3d/DXVK remake their Vulkan swapchain without the game
   noticing), so neural rendering and frame generation start without a resolution change or restart.
+- Windows: `game-setup.ps1` sets up a DX12/DX11 game for the layer in one step. It copies DXVK 3.2.1
+  (`dxgi.dll`, `d3d11.dll`) and vkd3d-proton 3.2 (`d3d12.dll`, `d3d12core.dll`) next to the game's .exe, keeps
+  any file it replaces in `dlssnr-backup`, and in an Unreal game adds `r.WarnOfBadDrivers=0` to Engine.ini so
+  the "AMD driver with known issues" window no longer shows. `-Undo` puts everything back. Experimental; not
+  for games with anti-cheat.
 - `third_party/dxvk/3.2.1` (dxgi.dll, d3d11.dll) and `third_party/vkd3d-proton/3.2` (d3d12.dll,
   d3d12core.dll): the unmodified release files that run Dune: Awakening's DX12 through our Vulkan layer on
   native Windows. Upstream calls native Windows use developer testing.
