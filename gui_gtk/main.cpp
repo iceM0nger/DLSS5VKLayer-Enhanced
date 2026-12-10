@@ -5302,6 +5302,14 @@ void Activate(GtkApplication* app, gpointer) {
     gtk_widget_set_tooltip_text(A.headerIcon, "DLSS5-NR-VKLayer Enhanced");
     adw_header_bar_pack_start(ADW_HEADER_BAR(header), A.headerIcon);
     {
+        // Which build this is, in plain sight next to the icon: test builds come often, and an install from
+        // an old folder otherwise looks exactly like the new one.
+        GtkWidget* mark = gtk_label_new("NEW BUILD " __DATE__ " " __TIME__ " UTC");
+        gtk_widget_add_css_class(mark, "caption");
+        gtk_widget_add_css_class(mark, "dim-label");
+        adw_header_bar_pack_start(ADW_HEADER_BAR(header), mark);
+    }
+    {
         // The desktop's button layout (KDE: "icon:minimize,maximize,close") would add a second, static icon.
         gchar* layout = nullptr;
         g_object_get(gtk_settings_get_default(), "gtk-decoration-layout", &layout, nullptr);

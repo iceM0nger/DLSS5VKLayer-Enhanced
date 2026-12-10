@@ -749,3 +749,5 @@ __DATE__ __TIME__ (the build machine is on UTC).
 GUI build marker (asked for by the user): gui_gtk prints "NEW BUILD __DATE__ __TIME__ UTC" in the window
 title, the Info tab's Version row and the Changelog row's subtitle. No new widgets. The last test ran an old
 layer (its "loaded" line had no build time) after an install from the old unzipped folder.
+The Info-tab row was too far down to be seen, so the marker is also a small dim label in the header bar,
+next to the app icon (the user asked for it to be visible).

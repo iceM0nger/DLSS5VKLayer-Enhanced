@@ -10,7 +10,7 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
-- The window shows the build time: in its title, on the Info tab's Version row and under Changelog
+- The window shows the build time: at the top left next to the icon, in its title, on the Info tab's Version row and under Changelog
   ("NEW BUILD <date> <time> UTC"), so a test build can be told from the previous one.
 - Build time mark: install.ps1 prints the install time and the layer's build time (UTC), and the layer log's
   "loaded" line shows the same build time, so a log can be matched to the installed build.
