@@ -19,6 +19,8 @@ Branch `windows-port` only.
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
   extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.
+- Settings, System tray and startup: an Auto-inject switch next to "Start the helper when the app starts". It is the
+  same setting as the one on the Inspect tab; both follow each other.
 - Windows: LINUX ONLY switches (like "Closing the window keeps it in the tray") now show off instead of the
   Linux setting.
 - Info tab stats on Windows: CPU usage, the helper's VRAM, and the layer's time per frame (Processing, Load

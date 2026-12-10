@@ -312,6 +312,7 @@ struct App {
     GtkWidget* injectKeyRow = nullptr;
     GtkWidget* fgKeyRow = nullptr;
     GtkWidget* autoInjectRow = nullptr;
+    GtkWidget* autoInjectSettingsRow = nullptr;  // the same switch in Settings, beside the helper's autostart
     GtkWidget* injectStateRow = nullptr;
     GtkWidget* captureSpin = nullptr;
 
@@ -3195,10 +3196,12 @@ void UpdateInjectUi() {
         if (injected) gtk_widget_add_css_class(A.injectBtn, "accent");
         else gtk_widget_remove_css_class(A.injectBtn, "accent");
     }
-    if (A.autoInjectRow && adw_switch_row_get_active(ADW_SWITCH_ROW(A.autoInjectRow)) != on) {
-        g_injectUiReloading = true;
-        adw_switch_row_set_active(ADW_SWITCH_ROW(A.autoInjectRow), on);
-        g_injectUiReloading = false;
+    for (GtkWidget* row : {A.autoInjectRow, A.autoInjectSettingsRow}) {
+        if (row && adw_switch_row_get_active(ADW_SWITCH_ROW(row)) != on) {
+            g_injectUiReloading = true;
+            adw_switch_row_set_active(ADW_SWITCH_ROW(row), on);
+            g_injectUiReloading = false;
+        }
     }
     if (A.injectStateRow)
         adw_action_row_set_subtitle(ADW_ACTION_ROW(A.injectStateRow),
@@ -4572,6 +4575,13 @@ void BuildTraySection(GtkWidget* page) {
                                          "With autostart on, the helper is ready before you launch a game."));
     adw_switch_row_set_active(ADW_SWITCH_ROW(helper), A.startHelperOnOpen);
     g_signal_connect(helper, "notify::active", G_CALLBACK(OnStartHelperSwitch), nullptr);
+
+    // The Inspect tab's Auto-inject switch, here too: both show the same setting.
+    A.autoInjectSettingsRow = Append(s, Titled(adw_switch_row_new(), "Auto-inject",
+                                               "Loads the layer, asleep, into every Vulkan game started from now on. "
+                                               "Wake it with Inject or the inject key."));
+    adw_switch_row_set_active(ADW_SWITCH_ROW(A.autoInjectSettingsRow), autoinject::On());
+    g_signal_connect(A.autoInjectSettingsRow, "notify::active", G_CALLBACK(OnAutoInjectSwitch), nullptr);
 
     A.trayStatusRow = ActionRow(s, "Tray status");
     UpdateTrayRow();

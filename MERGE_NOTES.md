@@ -847,3 +847,6 @@ caught in the second screenshot (graph min 54), not a counting bug. NEW BUILD ma
 
 LinuxOnlyRow on a switch row: shown off on Windows, with its notify handlers blocked while it is set, so
 gtk.ini keeps the stored value (close_to_tray defaults to on, which showed as an "on" greyed switch).
+
+Auto-inject switch also in Settings (System tray and startup), same handler as Inspect's; UpdateInjectUi keeps
+both in step.
