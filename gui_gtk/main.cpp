@@ -675,28 +675,65 @@ void SaveGtkIni() {
 }
 
 #ifdef _WIN32
-// Acrylic (blur + grain) behind the window through user32's SetWindowCompositionAttribute: the one call
-// that blurs behind a per-pixel transparent window on both Windows 10 and 11. DLSSNR_GUI_ACCENT picks
-// the accent for tests: 4 acrylic (default), 3 plain blur, 0 none.
+// Acrylic behind the see-through window. GTK draws through DirectComposition on top of the window's own
+// (black) surface, so first the whole client area becomes DWM "glass" (DwmExtendFrameIntoClientArea -1),
+// then Windows 11 (22H2+) paints its acrylic backdrop under it (DWMWA_SYSTEMBACKDROP_TYPE). Older builds
+// get the user32 accent instead. DLSSNR_GUI_BLUR picks one for tests: acrylic (default), mica, tabbed,
+// accent (acrylic accent), blur (plain blur accent), glass (see-through, no blur).
 struct AccentPolicy { int state; int flags; DWORD gradient; int animation; };
 struct WinCompAttrData { int attrib; void* data; SIZE_T size; };
+DWORD WinBuild() {
+    static DWORD build = [] {
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+        auto fn = reinterpret_cast<RtlGetVersionFn>(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+        OSVERSIONINFOW v{};
+        v.dwOSVersionInfoSize = sizeof(v);
+        return (fn && fn(&v) == 0) ? v.dwBuildNumber : DWORD(0);
+    }();
+    return build;
+}
+void SetAccent(HWND hwnd, int state) {
+    using SetWCA = BOOL(WINAPI*)(HWND, WinCompAttrData*);
+    static SetWCA set = reinterpret_cast<SetWCA>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute")));
+    if (!set) return;
+    AccentPolicy pol{state, 2, 0x01000000, 0};
+    WinCompAttrData d{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
+    set(hwnd, &d);
+}
 void ApplyWinBackdrop(bool on) {
     if (!A.win || !gtk_widget_get_realized(A.win)) return;
     GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(A.win));
     if (!surf) return;
     HWND hwnd = gdk_win32_surface_get_handle(surf);
     if (!hwnd) return;
+    std::string mode = Env("DLSSNR_GUI_BLUR", "acrylic");
+    const bool modern = WinBuild() >= 22621;
+    if (mode == "acrylic" && !modern) mode = "accent";
+    const BOOL dark = adw_style_manager_get_dark(adw_style_manager_get_default());
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     const DWORD corners = 2;  // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND (Windows 11; ignored on 10)
     DwmSetWindowAttribute(hwnd, 33, &corners, sizeof(corners));
-    using SetWCA = BOOL(WINAPI*)(HWND, WinCompAttrData*);
-    static SetWCA set = reinterpret_cast<SetWCA>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute")));
-    if (!set) return;
-    int accent = 4;
-    if (const char* e = getenv("DLSSNR_GUI_ACCENT")) accent = atoi(e);
-    AccentPolicy pol{on ? accent : 0, 2, 0x01000000, 0};  // flags 2: draw over the whole window; tint ~none
-    WinCompAttrData d{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
-    set(hwnd, &d);
+    const MARGINS glass{-1, -1, -1, -1}, none{0, 0, 0, 0};
+    DwmExtendFrameIntoClientArea(hwnd, on ? &glass : &none);
+    DWORD backdrop = 1;  // DWMSBT_NONE
+    int accent = 0;
+    if (on) {
+        if (mode == "mica") backdrop = 2;
+        else if (mode == "acrylic") backdrop = 3;
+        else if (mode == "tabbed") backdrop = 4;
+        else if (mode == "accent") accent = 4;
+        else if (mode == "blur") accent = 3;
+    }
+    if (modern) DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
+    SetAccent(hwnd, accent);
+    static std::string logged;
+    const std::string what = on ? mode : std::string("off");
+    if (what != logged) {
+        logged = what;
+        g_message("[gui] window backdrop: %s (Windows build %lu)", what.c_str(), (unsigned long)WinBuild());
+    }
 }
 void OnWinRealized(GtkWidget*, gpointer) { ApplyWinBackdrop(A.opacity < 0.995); }
 #endif
@@ -739,6 +776,9 @@ void ApplyColorScheme() {
     static const AdwColorScheme schemes[] = {ADW_COLOR_SCHEME_DEFAULT, ADW_COLOR_SCHEME_FORCE_LIGHT,
                                              ADW_COLOR_SCHEME_FORCE_DARK};
     adw_style_manager_set_color_scheme(adw_style_manager_get_default(), schemes[A.colorScheme]);
+#ifdef _WIN32
+    ApplyWinBackdrop(A.opacity < 0.995);
+#endif
 }
 
 void Toast(const std::string& text) {
@@ -5165,7 +5205,7 @@ void OnFatal(int sig) {
 }
 
 GLogWriterOutput Writer(GLogLevelFlags level, const GLogField* fields, gsize n, gpointer) {
-    if (g_fd >= 0 && (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_WARNING))) {
+    if (g_fd >= 0 && (level & (G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_WARNING | G_LOG_LEVEL_MESSAGE))) {
         gchar* line = g_log_writer_format_fields(level, fields, n, FALSE);
         GDateTime* now = g_date_time_new_now_local();
         gchar* when = g_date_time_format(now, "%H:%M:%S ");

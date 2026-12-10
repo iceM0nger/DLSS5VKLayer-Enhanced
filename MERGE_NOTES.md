@@ -816,3 +816,10 @@ tint alpha 1), set on realize/map and on every opacity change, removed at 100 %.
 margin would be blurred too, so while see-through the window drops its CSS shadow and rounded corners and
 DWM rounds the corners (DWMWA_WINDOW_CORNER_PREFERENCE, Windows 11). DLSSNR_GUI_ACCENT=3 gives plain blur,
 0 none, for tests. Links dwmapi.
+
+First try (accent policy alone) made the window solid dark at 47 %: GTK 4.24 draws through DirectComposition
+over the window's own black surface, and the accent made DWM show that surface opaque. Now: the client area
+becomes DWM glass (DwmExtendFrameIntoClientArea -1) and Windows 11 22H2+ puts its acrylic backdrop under it
+(DWMWA_SYSTEMBACKDROP_TYPE = 3), with DWMWA_USE_IMMERSIVE_DARK_MODE following the style; older builds use
+the accent with the glass. DLSSNR_GUI_BLUR = acrylic (default) / mica / tabbed / accent / blur / glass for
+tests; gui.log says which ("[gui] window backdrop: ..."), since gui.log now also keeps g_message lines.
