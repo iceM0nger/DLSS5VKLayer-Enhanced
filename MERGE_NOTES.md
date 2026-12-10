@@ -795,3 +795,7 @@ by going blit-free), generated frames via shared memory (froze, Dec 8), generate
 test 1, which used vkCmdCopyImage, ran for minutes. So on Windows the helper makes genOut B8G8R8A8_UNORM and
 blits fgInterp into it on its own queue; the layer imports it as B8G8R8A8_UNORM and vkCmdCopyImage's it into a
 same-size BGRA swapchain (blit kept only as the fallback for other formats or sizes). Linux/Wine unchanged.
+
+Copy instead of blit: no freeze. Doom main menu: no NR 165 (vsync), NR 76, NR + FG reported 68-71, with
+"the application presents every 14.1 ms" and 0 skipped over 5400 generated frames -- about 71 real + 71
+generated. Pacing hold left on by default (it costs little at 14 ms); pace.txt / DLSSNR_MFG_PACE for A/B.

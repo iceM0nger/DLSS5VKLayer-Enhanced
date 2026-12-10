@@ -10,6 +10,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Branch `windows-port` only.
 
 ### Added
+- Frame generation pacing can be set with a file `%LOCALAPPDATA%\dlssnr\pace.txt` (1 = default, real frame
+  held half a frame after the generated one; 0 = both at once), and the log says which is used.
 - Frame generation test switch (for the Doom Eternal freeze): `DLSSNR_GEN_TEST` or a file
   `%LOCALAPPDATA%\dlssnr\gentest.txt` holding 1 (show a copy of the real frame in the extra present) or 2 (no
   extra present), or 3 (the generated frame, read without the ownership handover). 0 or no file is normal.

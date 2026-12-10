@@ -3507,11 +3507,31 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
             (unsigned long long)sc.genShown, (unsigned long long)sc.genMissed, sc.intervalMs);
 
     // Half the application's own gap, so the two land evenly. DLSSNR_MFG_PACE scales it (1.0 = half
-    // the gap; 0 presents the real frame at once). Not for a gap too long to be animation.
+    // the gap; 0 presents the real frame at once), or a file pace.txt beside the shared memory holding
+    // the number. Not for a gap too long to be animation.
+    // pace.txt with 0 sends the two back to back, for comparing.
     static const double pace = [] {
         const char* v = getenv("DLSSNR_MFG_PACE");
-        return v && *v ? atof(v) : 1.0;
+        if (v && *v) return atof(v);
+#ifdef _WIN32
+        const std::string path = ShmRuntimeDir() + "\\pace.txt";
+#else
+        const std::string path = ShmRuntimeDir() + "/pace.txt";
+#endif
+        const double fallback = 1.0;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            char buf[32] = {};
+            const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            if (n) return atof(buf);
+        }
+        return fallback;
     }();
+    {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) Log("[mfg] pacing hold: %.2f of half the frame interval%s", pace,
+                                      pace <= 0.0 ? " (off: generated and real frames go out back to back)" : "");
+    }
     if (sc.intervalMs < 4.0 || sc.intervalMs > 50.0 || pace <= 0.0) return 0.0;
     return shownAt + 0.5 * sc.intervalMs * pace;
 }
