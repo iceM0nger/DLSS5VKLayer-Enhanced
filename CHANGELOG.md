@@ -7,7 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
-Branch `windows-port` only.
+Now on `enhanced` too (2026-12-11): the Windows port branch was brought in whole, so Linux gets every shared fix and
+feature below. Entries marked Windows or native Windows change nothing on Linux. Shared memory stays at **v27**.
 
 ### Added
 - DX12 / DX11 hook, stage 1a (test only): `dx/dxgi.dll`, a proxy copied next to a game's .exe, the way ReShade

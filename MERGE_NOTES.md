@@ -501,6 +501,24 @@ check; on Windows `%LOCALAPPDATA%` is already private to the user.
 Windows (stage 2 replaces dma-buf with Win32 handles). Checked: Linux syntax check of `layer.cpp`,
 `capture.cpp` and `composition.cpp` shows the same 68 old warnings and no new ones.
 
+## The Windows port brought into enhanced (2026-12-11)
+
+`enhanced` was fast-forwarded to `windows-port` (14c91b4): no merge commit, the two branches are equal again.
+All of the port's code is shared with Linux behind `_WIN32` guards or `host_machine.system() == 'windows'` in meson,
+and the shared memory stays v27, so nothing has to be updated in step.
+
+What Linux gains (from the shared code): key combinations (Ctrl/Alt/Shift/Super + key, the GTK key buttons); the
+OSD, badge and key labels on HDR10 and scRGB swapchains; the HDR10 8-bit rebuild-every-frame fix; the frame
+generation hang fixes (image acquires outside the layer lock, no idle repaint while a present is in progress); the
+asleep-layer stale-Inject fix; FG.log; the watchdog; the "Hooked via" row and the NEW BUILD mark; the digit-key fix;
+the Auto-inject switch in Settings. Kept Linux-only defaults: F10 for the OSD, the idle repaint on, FG pacing hold on.
+Windows-only parts (DX hook, `game-setup.ps1`, the DXVK 3.2.1 / vkd3d-proton 3.2 files in `third_party`, acrylic,
+`install.ps1`) are not built or packaged on Linux.
+
+Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `composition.cpp`, `capture.cpp`,
+`hotkey.cpp`, `osd_vk.cpp`, `badge_vk.cpp`, `shmctl.cpp` and `gui_gtk/main.cpp`, with no errors. The helper is not
+checked here (mingw), and nothing was run on Linux yet.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).
