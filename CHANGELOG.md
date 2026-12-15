@@ -14,6 +14,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   half its real frame rate at 2x (Atomic Heart: 44 fps off, 24 + 24 with FG). The game's present id, present
   fence and present mode go along with the real frame; a present carrying anything else stays on the old
   path. `DLSSNR_ASYNC_PRESENT=0` turns it off. Linux swapchains get two spare images while it is on.
+  The steps are counted from the first generated frame of each set, so a late frame no longer pushes the
+  rest back, and through shared memory the next frame is copied in while the one before waits its turn
+  (first 4x test: 18 + 54, the game waiting 7.7 ms a frame for the set to finish).
 - **Frame generation 3x-6x, part 2: every generated frame is shown.** The helper copies each one into a
   stack (one image, frame k at row k) and the stack crosses to the layer the same way the single frame did
   (GPU to GPU, or shared memory for a game in the Steam Runtime container). The layer shows the first at

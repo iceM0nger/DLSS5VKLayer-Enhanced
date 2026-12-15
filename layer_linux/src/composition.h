@@ -277,7 +277,9 @@ class Composition {
     }
     // Or it came through the shared-memory file: copied into a staging buffer here, uploaded by
     // RecordGenerated. Tightly packed RGBA8, w x h.
-    bool UploadGenerated(const void* pixels, uint32_t w, uint32_t h);
+    // 3x-6x: each of `slots` frames has its own part of the staging buffer, so the next one can be copied
+    // in while the previous one's upload is still on the GPU.
+    bool UploadGenerated(const void* pixels, uint32_t w, uint32_t h, uint32_t slot = 0, uint32_t slots = 1);
     bool HasGenerated() const { return _genSource != 0; }
     // Take the generated frame from the helper and put it in a swapchain image of our own, scaled to
     // the swapchain, ready to present. The image was just acquired, so its contents do not matter.
@@ -449,6 +451,7 @@ class Composition {
     Image _genXfer{};  // frame generation's in-between frame, imported from the helper
     Image _genLocal{};       // ... or uploaded from the shared-memory file
     HostBuffer _genStaging{};
+    size_t _genStagingOffset = 0;  // where the frame RecordGenerated uploads starts
     bool _genNoOwnership = false;
     int _genSource = 0;      // where this frame's generated frame is: 0 none, 1 _genXfer, 2 _genLocal
     uint32_t _genRows = 1;   // frames stacked in _genXfer (v30)

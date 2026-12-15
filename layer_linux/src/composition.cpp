@@ -1254,7 +1254,7 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h, uint32_t row
     return true;
 }
 
-bool Composition::UploadGenerated(const void* pixels, uint32_t w, uint32_t h) {
+bool Composition::UploadGenerated(const void* pixels, uint32_t w, uint32_t h, uint32_t slot, uint32_t slots) {
     _genSource = 0;
     if (!pixels || !w || !h || !CanShowGenerated()) return false;
     const VkFormat fmt = IsSrgbFormat(_swapchainFormat) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
@@ -1270,14 +1270,19 @@ bool Composition::UploadGenerated(const void* pixels, uint32_t w, uint32_t h) {
         Log("[comp] generated frames through shared memory at %ux%u (%s)", w, h,
             fmt == VK_FORMAT_R8G8B8A8_SRGB ? "sRGB" : "UNORM");
     }
-    if (_genStaging.size < bytes &&
-        !MakeHostBuffer(_genStaging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+    if (slots < 1) slots = 1;
+    if (slot >= slots) return false;
+    if (_genStaging.size < bytes * slots && _genStaging.buffer && _vk->vkDeviceWaitIdle)
+        _vk->vkDeviceWaitIdle(_device);  // grown: an upload may still read the old one
+    if (_genStaging.size < bytes * slots &&
+        !MakeHostBuffer(_genStaging, bytes * slots, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
         Log("[comp] could not make the staging buffer for generated frames");
         return false;
     }
     // The previous frame's upload is finished: the layer waits for the generated frame's copy
     // before it presents it.
-    std::memcpy(_genStaging.mapped, pixels, bytes);
+    _genStagingOffset = bytes * slot;
+    std::memcpy(static_cast<uint8_t*>(_genStaging.mapped) + _genStagingOffset, pixels, bytes);
     _genSource = 2;
     return true;
 }
@@ -1304,6 +1309,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
         _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
         VkBufferImageCopy region{};
+        region.bufferOffset = _genStagingOffset;
         region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         region.imageExtent = { _genLocal.width, _genLocal.height, 1 };
         _vk->vkCmdCopyBufferToImage(cb, _genStaging.buffer, _genLocal.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

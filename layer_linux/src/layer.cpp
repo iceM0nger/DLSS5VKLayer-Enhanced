@@ -827,6 +827,7 @@ struct SwapchainState {
     // 3x-6x (v30): how many it came with, and where they are: 1 the imported image (stacked), 2 the
     // shared-memory region (genPx, genW x genH each, stacked). Each present picks one (GenPrepare).
     uint32_t genCount = 0;
+    uint32_t genPrepared = 0;  // slot + 1 whose frame is already in the staging buffer (shared-memory route)
     uint32_t genWhere = 0;
     const uint8_t* genPx = nullptr;
     uint32_t genW = 0, genH = 0;
@@ -3715,8 +3716,11 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     {
         bool prepared = false;
         if (sc.genWhere == 1) prepared = sc.comp->UseImportedGenerated(slot);
+        else if (sc.genWhere == 2 && sc.genPrepared == slot + 1) prepared = sc.comp->HasGenerated();
         else if (sc.genWhere == 2 && sc.genPx)
-            prepared = sc.comp->UploadGenerated(sc.genPx + size_t(slot) * sc.genW * sc.genH * 4, sc.genW, sc.genH);
+            prepared = sc.comp->UploadGenerated(sc.genPx + size_t(slot) * sc.genW * sc.genH * 4, sc.genW, sc.genH,
+                                                slot, std::max(1u, sc.genCount));
+        sc.genPrepared = 0;
         if (!prepared) return 0.0;
     }
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
@@ -3986,19 +3990,36 @@ static void PresentThreadMain(DeviceChain* dc) {
             job = dc->job;
         }
         SwapchainState& sc = *job.sc;
-        // The generated frames, each at its step; then the real one.
-        double next = 0.0;
+        // The generated frames, each at its step; then the real one. The steps are counted from the first
+        // frame, not from when the one before went out, so a late frame does not push the rest (and the
+        // real one, and the game waiting on it) back.
+        double next = 0.0, first = 0.0, step = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(dc->lock);
+            sc.genPrepared = 0;  // nothing left from a set that ended early
+        }
         for (uint32_t k = 0; k < job.total; ++k) {
             if (k > 0 && next > 0.0) SleepUntilMs(next);
             bool shown = false;
+            double after;
             {
                 std::lock_guard<std::mutex> lk(dc->lock);
-                next = PresentGenerated(dc, sc, job.queue, job.swapchain, job.real, k, job.total + 1, &shown);
+                after = PresentGenerated(dc, sc, job.queue, job.swapchain, job.real, k, job.total + 1, &shown);
+                // The next one into the staging buffer now, while this one waits its turn.
+                if (shown && k + 1 < job.total && sc.genWhere == 2 && sc.genPx && sc.comp &&
+                    sc.comp->UploadGenerated(sc.genPx + size_t(k + 1) * sc.genW * sc.genH * 4, sc.genW, sc.genH,
+                                             k + 1, job.total))
+                    sc.genPrepared = k + 2;
             }
             if (!shown) {
                 next = 0.0;
                 break;
             }
+            if (k == 0) {
+                first = after;                      // when the second frame is due
+                step = std::max(0.0, after - NowMs());
+            }
+            next = after > 0.0 ? first + double(k) * step : 0.0;
         }
         const double holdFrom = NowMs();
         if (next > 0.0) SleepUntilMs(next);

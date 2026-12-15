@@ -1165,4 +1165,9 @@ The first 4x test showed "24 + 24 FG" against 44 fps with FG off, and the helper
   the F8 key all keep it current, the helper builds for it when fgMode is 0, and F8 turns FG on at it.
 - Checked: layer, composition, shmctl and the window compile (only old warnings); the helper shows the same
   8 libstdc++ errors as before and none in project code. Not run yet.
+- First run of the thread (4x, Atomic Heart, shared memory): 18 + 54 FG, 0-61 skipped per 6000, the game's
+  own interval 31 ms plus 7.7 ms waiting for the set. Each step was counted from the previous frame's
+  present, after its fence wait and a 20 MB memcpy, so the set ran longer than the game's frame. Now the
+  steps are anchored on the first frame (first + k * step), and the staging buffer has a part per slot:
+  slot k+1 is copied in right after slot k is presented (genPrepared), before the wait for its turn.
 
