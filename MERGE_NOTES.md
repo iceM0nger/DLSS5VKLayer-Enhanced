@@ -575,6 +575,16 @@ and `DrawToggleLabel` rebuilds it when `g_labelText` changes.
 Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `badge_vk.cpp`, `composition.cpp`,
 `osd_vk.cpp`, `shmctl.cpp` and `gui_gtk/main.cpp`. Not built or run.
 
+## Compare tags as pictures (2026-12-15)
+
+The text tags became pictures: `badge/tags/tag_off.svg` and `tag_on.svg` (a slanted rounded panel, black at 88%,
+a neon edge in red / green with a blurred glow and a thin white core, "DLSS" in white and "OFF" / "ON" in the edge
+colour, Noto Sans Black Italic). `tools/gen_tag_images.sh` renders them with rsvg-convert and writes the PNG bytes
+into `badge/Tag_Images.h`. `BadgeVk` decodes them with stb_image (`core/stb_image.h`, v2.30, public domain;
+`STB_IMAGE_STATIC` + `STBI_ONLY_PNG` + `STBI_NO_STDIO`, so nothing is exported into the game) and area-averages
+them down to height / 12 as premultiplied RGBA, which is what the badge shader already expects. Checked by
+running the same decode and scale outside the layer: 360x120 and 324x120 at 1440p, clean edges.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

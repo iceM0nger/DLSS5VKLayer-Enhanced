@@ -25,8 +25,10 @@ and `dlssnr-shmctl` together.
   Windows; not for games presenting through native Wayland. The click also reaches the game, so it is for
   menus, pauses and photo modes; while a game holds the mouse for its camera, use the keys.
   `DLSSNR_COMPARE_MOUSE=0` turns the mouse off.
-- Compare wipe: small **DLSS-5 OFF** (grey) and **DLSS-5 ON** (green) tags at the top of the line, OFF over the
-  untouched side and ON over the edited one. They follow the line, and Swap sides swaps them.
+- Compare wipe: **DLSS OFF** and **DLSS ON** tags at the top of the line (black slanted panels with a red / green neon
+  edge), OFF over the untouched side and ON over the edited one. They follow the line, and Swap sides swaps them.
+  They are pictures drawn for this project (`layer_linux/src/badge/tags/*.svg`, rebuilt with
+  `tools/gen_tag_images.sh`), scaled to a twelfth of the screen height.
 - While the compare view is on, **Up** and **Down** add or remove one model pass (Passes on the Rendering page,
   1 up to what the VRAM budget allows), with a PASSES n label. Set on the Inspect tab under Compare ("One pass
   more key", "One pass fewer key"), `passupkey` / `passdownkey` in `dlssnr-shmctl`, or `DLSSNR_PASS_UP_KEY` /

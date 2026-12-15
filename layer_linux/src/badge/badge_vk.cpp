@@ -1,7 +1,23 @@
 #include "badge_vk.h"
 
 #include "Badge_Shader_Vk.h"
+#include "Tag_Images.h"
 #include "../log.h"
+
+// PNG only, and every function static: the layer lives inside someone else's process, which may carry
+// its own stb_image.
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "../../../core/stb_image.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -12,6 +28,47 @@
 namespace dlssnr {
 
 namespace {
+
+// The compare tag's picture (Tag_Images.h), decoded and scaled to `height` pixels tall: premultiplied
+// RGBA8, each output pixel the area average of the source pixels it covers. Empty if it cannot decode.
+std::vector<uint8_t> LoadTag(bool on, uint32_t height, uint32_t* outW) {
+    *outW = 0;
+    const unsigned char* png = on ? kTagOnPng : kTagOffPng;
+    const int bytes = on ? int(sizeof(kTagOnPng)) : int(sizeof(kTagOffPng));
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char* src = stbi_load_from_memory(png, bytes, &sw, &sh, &comp, 4);
+    if (!src || sw <= 0 || sh <= 0 || height == 0) {
+        if (src) stbi_image_free(src);
+        return {};
+    }
+    const uint32_t dh = std::min<uint32_t>(height, uint32_t(sh));
+    const uint32_t dw = std::max<uint32_t>(1, uint32_t(std::lround(double(sw) * dh / sh)));
+    const double fx = double(sw) / dw, fy = double(sh) / dh;
+    std::vector<uint8_t> out(size_t(dw) * dh * 4);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const double y0 = y * fy, y1 = y0 + fy;
+        for (uint32_t x = 0; x < dw; ++x) {
+            const double x0 = x * fx, x1 = x0 + fx;
+            double acc[4] = { 0, 0, 0, 0 }, wsum = 0;
+            for (int sy = int(y0); sy < int(std::ceil(y1)) && sy < sh; ++sy) {
+                const double wy = std::min(y1, sy + 1.0) - std::max(y0, double(sy));
+                for (int sx = int(x0); sx < int(std::ceil(x1)) && sx < sw; ++sx) {
+                    const double w = wy * (std::min(x1, sx + 1.0) - std::max(x0, double(sx)));
+                    const unsigned char* p = src + (size_t(sy) * sw + sx) * 4;
+                    const double a = p[3] / 255.0;
+                    for (int c = 0; c < 3; ++c) acc[c] += w * p[c] * a;
+                    acc[3] += w * p[3];
+                    wsum += w;
+                }
+            }
+            uint8_t* o = &out[(size_t(y) * dw + x) * 4];
+            for (int c = 0; c < 4; ++c) o[c] = uint8_t(std::lround(std::min(255.0, wsum > 0 ? acc[c] / wsum : 0.0)));
+        }
+    }
+    stbi_image_free(src);
+    *outW = dw;
+    return out;
+}
 
 // 5x7 capitals, one byte per row, bit 4 = leftmost column. Only what the badge spells, plus a few
 // spares; anything else draws as a space.
@@ -80,7 +137,6 @@ uint32_t TextWidth(const char* s, uint32_t scale) {
 // NVIDIA-ish green, a near-black panel, near-white text.
 constexpr float kGreen[3] = { 0.46f, 0.73f, 0.0f };
 constexpr float kLabelGreen[3] = { 0.33f, 0.55f, 0.0f };   // toggle labels: a deeper green than the badge
-constexpr float kTagOffGrey[3] = { 0.62f, 0.62f, 0.62f };   // the compare tag on the untouched side
 constexpr float kPanel[3] = { 0.03f, 0.03f, 0.03f };
 constexpr float kPanelAlpha = 0.72f;
 constexpr float kText[3] = { 0.93f, 0.93f, 0.93f };
@@ -132,13 +188,23 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
     } else {
         // Twice the badge's font size: 6 px font pixels at 1440p, 42 px tall letters. The border is
         // half a font pixel wide, plus one dark pixel outside it so it reads on bright scenes too.
-        // The compare tags are half that, so they sit beside the line without covering the picture.
-        const bool tag = _kind == BadgeKind::CompareTagOff || _kind == BadgeKind::CompareTagOn;
-        _labelScale = tag ? s : 2 * s;
-        _outline = std::max<uint32_t>(tag ? 1 : 2, _labelScale / 2);
+        _labelScale = 2 * s;
+        _outline = std::max<uint32_t>(2, _labelScale / 2);
         const uint32_t edge = _outline + 1;
         _w = TextWidth(LabelText(), _labelScale) + 2 * edge;
         _h = 7 * _labelScale + 2 * edge;
+        // The compare tags are pictures (badge/tags/*.svg): a twelfth of the screen tall, glow included.
+        if (_kind == BadgeKind::CompareTagOff || _kind == BadgeKind::CompareTagOn) {
+            uint32_t tw = 0;
+            _tagRgba = LoadTag(_kind == BadgeKind::CompareTagOn,
+                               std::max<uint32_t>(24, uint32_t(std::lround(swapchainHeight / 12.0))), &tw);
+            if (_tagRgba.empty()) {
+                _reason = "the compare tag's picture did not decode";
+                return;
+            }
+            _w = tw;
+            _h = uint32_t(_tagRgba.size() / (size_t(tw) * 4));
+        }
     }
     const uint32_t margin = std::max<uint32_t>(16, uint32_t(swapchainHeight * 0.03));
     if (_w + 2 * margin > swapchainWidth || _h + 2 * margin > swapchainHeight) {
@@ -177,6 +243,7 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
     std::vector<uint8_t> rgba;
     if (_kind == BadgeKind::Active) Paint(rgba);
     else if (_kind == BadgeKind::EnvMod) PaintEnvMod(rgba);
+    else if (!_tagRgba.empty()) rgba = std::move(_tagRgba);
     else PaintLabel(rgba);
     void* mapped = nullptr;
     if (!CreateBufferResource(&_staging, &_stagingMem, rgba.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -426,7 +493,7 @@ void BadgeVk::PaintLabel(std::vector<uint8_t>& rgba) const {
         const float silver[3] = { v, v, v + 0.03f };
         for (uint32_t x = 0; x < _w; ++x) {
             const size_t i = size_t(y) * _w + x;
-            if (glyph[i]) put(x, y, _kind == BadgeKind::CompareTagOff ? kTagOffGrey : kLabelGreen, 1.0f);
+            if (glyph[i]) put(x, y, kLabelGreen, 1.0f);
             else if (ring[i] == 1) put(x, y, silver, 1.0f);
             else if (ring[i] == 2) put(x, y, dark, 0.55f);
         }

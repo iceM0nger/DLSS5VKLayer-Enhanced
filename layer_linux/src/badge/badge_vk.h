@@ -95,6 +95,7 @@ class BadgeVk : public Shader_Vk {
     uint32_t _scale = 1;           // font pixel size of the second line; the title is one larger
     uint32_t _w = 0, _h = 0;       // badge size in pixels
     uint32_t _swW = 0, _swH = 0;   // the swapchain's size
+    std::vector<uint8_t> _tagRgba; // a compare tag's picture until it is painted (premultiplied RGBA8)
     int32_t _x = 0, _y = 0;        // where it sits on the swapchain image
 
     VkImage _badge = VK_NULL_HANDLE;
