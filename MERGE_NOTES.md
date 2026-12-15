@@ -1145,3 +1145,24 @@ all 3 pictures, about 10.6 ms for the set, the 2 extra about 2 ms. Only the midd
   libstdc++ diagnostics before and after and none in project code. Not run yet.
 - Next: part 3, the limit for streaming apps (chiaki-ng: what the monitor fits).
 
+## Frame generation's present thread, and the remembered FG mode (2026-12-15)
+
+The first 4x test showed "24 + 24 FG" against 44 fps with FG off, and the helper had been built for 2x.
+- Why the real rate halved: the hold before the real frame (half the interval at 2x) ran on the game's
+  present, so the game could not start its next frame; GPU 63 % instead of 88 %. It never showed with
+  chiaki-ng, whose stream sets the pace. At 4x the wait would be three quarters of the frame.
+- Present thread (Linux, on unless DLSSNR_ASYNC_PRESENT=0): when a composed frame has generated frames, the
+  only swapchain, the game's waits already consumed by our submit, and a pNext chain CopyPresentChain can
+  carry (present id / id2, swapchain-maintenance1 fence and mode; incremental-present regions dropped),
+  ProcessPresent's work stays on the game's thread and a PresentJob is queued. PresentThreadMain shows the
+  generated frames via PresentGenerated (dc->lock per present, waits outside it) and then the real frame
+  with the copied chain. The game's present returns the previous job's error, if any. The next present,
+  DestroySwapchain and DestroyDevice wait for the job first (the time a present waits is left out of the
+  measured interval). presentsInFlight stays raised while a job is queued so the repaint keeps out.
+  Spare images: 2 while the thread is enabled (the game acquires its next image while the real one waits).
+- Helper built for 2x: fgMode was 0 at its start (F8), and MfgWantedFrames fell back to 1. v31 adds
+  fgLastOn (offset 2136, size 2140), saved as set_frame_generation_last; the helper, the window's tick and
+  the F8 key all keep it current, the helper builds for it when fgMode is 0, and F8 turns FG on at it.
+- Checked: layer, composition, shmctl and the window compile (only old warnings); the helper shows the same
+  8 libstdc++ errors as before and none in project code. Not run yet.
+

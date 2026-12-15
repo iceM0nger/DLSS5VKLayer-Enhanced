@@ -8,6 +8,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Added
+- **Frame generation no longer slows the game down.** The generated frames and the real frame now go
+  out from a present thread of the layer's own, each at its step of the game's frame time, and the game's
+  present returns at once. Before, the game waited out the spacing on its own thread, which cost it about
+  half its real frame rate at 2x (Atomic Heart: 44 fps off, 24 + 24 with FG). The game's present id, present
+  fence and present mode go along with the real frame; a present carrying anything else stays on the old
+  path. `DLSSNR_ASYNC_PRESENT=0` turns it off. Linux swapchains get two spare images while it is on.
 - **Frame generation 3x-6x, part 2: every generated frame is shown.** The helper copies each one into a
   stack (one image, frame k at row k) and the stack crosses to the layer the same way the single frame did
   (GPU to GPU, or shared memory for a game in the Steam Runtime container). The layer shows the first at
@@ -25,6 +31,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   glowing green line under it; a warm glow joins behind NEW BUILD while one is offered.
 
 ### Fixed
+- Frame generation started with the helper while it was off (the in-game key) was built for 2x whatever
+  mode was chosen, and the key turned it back on at 2x. The last mode that was on is now remembered
+  (`set_frame_generation_last`, shared memory v31): the helper builds for it and the key goes back to it.
 - After **Update now** the NEW BUILD mark stayed, and every check after it waited two minutes and gave up:
   the check's lock was passed on to the restarted helper, window and ENV_MOD, which kept it. The lock now
   ends with each check, and no program started during a check (git, or what git leaves running) gets it.

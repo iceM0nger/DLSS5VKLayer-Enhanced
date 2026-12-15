@@ -78,6 +78,7 @@ inline const SettingEntry kSettings[] = {
     {"set_toggle_key", &ShmHeader::toggleKey, false, false},
     {"set_compare_key", &ShmHeader::compareKey, false, false},
     {"set_frame_generation", &ShmHeader::fgMode, false, false},
+    {"set_frame_generation_last", &ShmHeader::fgLastOn, false, false},
     {"set_osd", &ShmHeader::osdShown, false, false},
     {"set_osd_key", &ShmHeader::osdKey, false, false},
     {"set_inject_key", &ShmHeader::injectKey, false, false},

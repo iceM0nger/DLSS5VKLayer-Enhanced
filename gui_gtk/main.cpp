@@ -2208,6 +2208,8 @@ void SamplePerf() {
     if (++P.tick % 3 != 0) return;
     {
         const uint32_t fg = ShmHeaderValid(h) ? h->fgMode.load() : 0u;
+        // Remembered while no helper runs too: the helper builds for it when it starts with FG off.
+        if (fg >= 1 && fg <= 5 && h->fgLastOn.load() != fg) const_cast<ShmHeader*>(h)->fgLastOn.store(fg);
         const bool showing = P.live && P.genFps >= 0.5;
         if (fg && alive) {
             SetText(P.fgLabel, showing ? Fmt("FG %ux", fg + 1) : Fmt("FG %ux · waiting", fg + 1));

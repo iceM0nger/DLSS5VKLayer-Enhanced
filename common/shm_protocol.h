@@ -56,7 +56,9 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v29: passUpKey / passDownKey (one pass more / fewer in game, while comparing) appended after them.
 // v30: genCount (3x-6x: every generated frame crosses, stacked in one image) appended after them, and
 // the generated frames' region doubled (kGenRegion) so five 4K frames fit.
-static constexpr uint32_t kShmVersion = 30;
+// v31: fgLastOn (the last frame generation mode that was on, so a helper started with it off still builds
+// for it, and the in-game key turns it back on at it) appended after genCount.
+static constexpr uint32_t kShmVersion = 31;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -686,6 +688,10 @@ struct ShmHeader {
     // genExportSeq (the image's size depends on it) and stored with genWhere for each answer. 0 or 1:
     // one frame, as before v30.
     std::atomic<uint32_t> genCount;
+    // The last fgMode that was not 0 (1 = 2x ... 5 = 6x); 0 when never on. Saved with the settings. The
+    // helper builds frame generation for fgMode, or this when fgMode is 0 at its start, so switching it
+    // on later (the in-game key, which also goes back to this) gets the multiple that was chosen.
+    std::atomic<uint32_t> fgLastOn;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -701,7 +707,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2136, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2140, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, fgLastOn) == 2136, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, genCount) == 2132, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, passUpKey) == 2124, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, compareLeftKey) == 2116, "layout changed -- bump kShmVersion");
@@ -780,7 +787,7 @@ inline void ShmResetSettings(ShmHeader* h) {
         uint32_t layerProxySeq, layerAnswerSeq;
         uint32_t hdrDetected, hdrActive, proxyFormat, hdrEncode;
         uint32_t genExportSeq, genPid, genFd, genGen, layerGenSeq, genReq, layerGenFrames;
-        uint32_t layerGenShm, genWhere, genW, genH, genCount;
+        uint32_t layerGenShm, genWhere, genW, genH, genCount, fgLastOn;
         uint32_t layerFrameP99Bits, layerHoldMsBits, layerGenSkipped, layerPassedThrough;
         uint32_t injectSeq, injectWant, injectBid, injectQuietMs, injectOwner, injectBeatMs;
     } v;
@@ -805,6 +812,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_SAVE(layerGenSeq); DLSSNR_SAVE(genReq); DLSSNR_SAVE(layerGenFrames);
     DLSSNR_SAVE(layerGenShm); DLSSNR_SAVE(genWhere); DLSSNR_SAVE(genW); DLSSNR_SAVE(genH);
     DLSSNR_SAVE(genCount);
+    DLSSNR_SAVE(fgLastOn);
     DLSSNR_SAVE(layerFrameP99Bits); DLSSNR_SAVE(layerHoldMsBits); DLSSNR_SAVE(layerGenSkipped);
     DLSSNR_SAVE(layerPassedThrough);
     DLSSNR_SAVE(injectSeq); DLSSNR_SAVE(injectWant); DLSSNR_SAVE(injectBid); DLSSNR_SAVE(injectQuietMs);
@@ -837,6 +845,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_LOAD(layerGenSeq); DLSSNR_LOAD(genReq); DLSSNR_LOAD(layerGenFrames);
     DLSSNR_LOAD(layerGenShm); DLSSNR_LOAD(genWhere); DLSSNR_LOAD(genW); DLSSNR_LOAD(genH);
     DLSSNR_LOAD(genCount);
+    DLSSNR_LOAD(fgLastOn);
     DLSSNR_LOAD(layerFrameP99Bits); DLSSNR_LOAD(layerHoldMsBits); DLSSNR_LOAD(layerGenSkipped);
     DLSSNR_LOAD(layerPassedThrough);
     DLSSNR_LOAD(injectSeq); DLSSNR_LOAD(injectWant); DLSSNR_LOAD(injectBid); DLSSNR_LOAD(injectQuietMs);

@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <condition_variable>
 #include <chrono>
 #include <unordered_map>
 #include <vector>
@@ -927,7 +928,39 @@ struct DeviceChain {
     uint32_t proxySeqSeen = 0;
     uint32_t answerSeqSeen = 0;
     uint32_t genSeqSeen = 0;   // frame generation's crossing image
+
+    // Frame generation's present thread (Linux). The game's present composes the real frame and hands
+    // the rest -- the generated frames and then the real one, each at its step of the game's frame time
+    // -- to this thread, and returns at once, so the game never waits out the spacing on its own thread
+    // (which cost it half its frame rate at 2x). The next present waits for the job before it starts.
+    struct PresentJob {
+        VkQueue queue = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        SwapchainState* sc = nullptr;
+        uint32_t imageIndex = 0;
+        VkImage real = VK_NULL_HANDLE;
+        uint32_t total = 0;          // generated frames
+        // What the game's present carried, copied (see CopyPresentChain).
+        VkStructureType idType{};
+        uint64_t presentId = 0;
+        bool hasId = false;
+        VkStructureType fenceType{};
+        VkFence fence = VK_NULL_HANDLE;
+        bool hasFence = false;
+        VkPresentModeKHR mode{};
+        bool hasMode = false;
+    };
+    std::thread presentThread;
+    std::mutex jobMutex;
+    std::condition_variable jobCv;
+    bool jobPending = false;     // a job is queued or running (under jobMutex)
+    bool presentRun = true;      // under jobMutex
+    PresentJob job;
+    VkResult asyncResult = VK_SUCCESS;  // the last deferred real present's result, handed to the game next
 };
+static bool AsyncPresentEnabled();
+static double WaitPresentJob(DeviceChain* dc);
+static void StopPresentThread(DeviceChain* dc);
 
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
 // Which window each surface was made for (under g_stateMutex), read when a swapchain is made on it.
@@ -1333,10 +1366,11 @@ static void PollHotkeys(DeviceChain* dc) {
     const uint32_t fkey = FgKey(h);
     if (fkey && fkey != key && fkey != ckey && fkey != okey && g_hotkeys.Pressed(fkey)) {
         // Back on at the mode it had (2x ... 6x), 2x when it was never on.
-        static uint32_t lastOn = 1;
         const uint32_t was = h->fgMode.load();
         const bool on = was != 0;
-        if (on) lastOn = was;
+        uint32_t lastOn = on ? was : h->fgLastOn.load();
+        if (lastOn < 1 || lastOn > 5) lastOn = 1;
+        if (on) h->fgLastOn.store(was);
         h->fgMode.store(on ? 0u : lastOn);
         h->controlSeq.fetch_add(1);
         if (on)
@@ -2080,6 +2114,7 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
     }
     if (!dc) return;
     // Before anything it touches is destroyed, and outside the lock it takes.
+    StopPresentThread(dc);
     if (dc->repaintThread.joinable()) {
         dc->repaintRun.store(false);
         dc->repaintThread.join();
@@ -2243,8 +2278,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
 #else
         std::lock_guard<std::mutex> lk(dc->lock);
         extraImage = FrameGenWantedAtCreate(dc);
-        // 3x-6x: several generated frames are in the presentation queue at once, so two spare images.
-        if (extraImage && dc->shm.hdr && dc->shm.hdr->fgMode.load() >= 2) spareImages = 2;
+        // Two spare images: with the present thread the game acquires its next image while this frame's
+        // real image still waits for its turn, and at 3x-6x several generated frames are queued at once.
+        if (extraImage && (AsyncPresentEnabled() || (dc->shm.hdr && dc->shm.hdr->fgMode.load() >= 2)))
+            spareImages = 2;
 #endif
     }
     char spareNote[160] = {};
@@ -2322,6 +2359,7 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         if (it != g_devices.end()) dc = it->second;
     }
     if (!dc) return;
+    WaitPresentJob(dc);  // the present thread may be showing frames on it
     ReleasePrimary(device, swapchain);
     LifecycleGuard lifecycle(dc);
     std::unique_lock<std::mutex> lk(dc->lock);
@@ -3857,6 +3895,157 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     return shownAt + sc.intervalMs * pace / double(parts < 2 ? 2 : parts);
 }
 
+// ---- frame generation's present thread -------------------------------------------------------------
+
+// On by default on Linux; DLSSNR_ASYNC_PRESENT=0 keeps the generated frames and the hold on the game's own
+// thread (as before 0.5.9). Windows keeps that path: its frame generation has its own constraints.
+static bool AsyncPresentEnabled() {
+#ifdef _WIN32
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = getenv("DLSSNR_ASYNC_PRESENT");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+#endif
+}
+
+static void SleepUntilMs(double t) {
+    double left = t - NowMs();
+    if (left > 40.0) left = 40.0;  // a stale target never parks the thread for long
+    if (left > 1.5) std::this_thread::sleep_for(std::chrono::microseconds(int64_t((left - 1.0) * 1000.0)));
+    while (NowMs() < t && t - NowMs() < 40.0) CpuYield();
+}
+
+// The extension structures a game's present may carry, read through their own layouts (each is sType,
+// pNext, swapchainCount, then a pointer to one value per swapchain): VK_KHR_present_id / present_id2,
+// VK_EXT/KHR_swapchain_maintenance1's present fence and present mode. Incremental present's regions are
+// a hint and are dropped (the whole image is presented). Anything else: false, and the present stays on
+// the game's thread, where its chain goes to the driver untouched.
+struct PresentChainEntry {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t swapchainCount;
+    const void* values;
+};
+static bool CopyPresentChain(const VkPresentInfoKHR* pi, DeviceChain::PresentJob& job) {
+    for (auto* n = static_cast<const VkBaseInStructure*>(pi->pNext); n; n = n->pNext) {
+        const int t = int(n->sType);
+        const auto* e = reinterpret_cast<const PresentChainEntry*>(n);
+        switch (t) {
+        case 1000294000:  // VkPresentIdKHR
+        case 1000479001:  // VkPresentId2KHR
+            if (e->swapchainCount != 1) return false;
+            job.hasId = e->values != nullptr;
+            job.idType = n->sType;
+            job.presentId = e->values ? *static_cast<const uint64_t*>(e->values) : 0;
+            break;
+        case 1000275001:  // VkSwapchainPresentFenceInfoEXT/KHR
+            if (e->swapchainCount != 1 || !e->values) return false;
+            job.hasFence = true;
+            job.fenceType = n->sType;
+            job.fence = *static_cast<const VkFence*>(e->values);
+            break;
+        case 1000275003:  // VkSwapchainPresentModeInfoEXT/KHR
+            if (e->swapchainCount != 1 || !e->values) return false;
+            job.hasMode = true;
+            job.mode = *static_cast<const VkPresentModeKHR*>(e->values);
+            break;
+        case 1000084000:  // VkPresentRegionsKHR: dropped
+            break;
+        default: {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1) < 3)
+                Log("[mfg] the game's present carries structure %d, which the present thread cannot copy; "
+                    "generated frames stay on the game's thread", t);
+            return false;
+        }
+        }
+    }
+    return true;
+}
+
+// Waits for the previous job (generated frames and the real frame on screen). Returns how long it waited.
+static double WaitPresentJob(DeviceChain* dc) {
+    std::unique_lock<std::mutex> jl(dc->jobMutex);
+    if (!dc->jobPending) return 0.0;
+    const double t0 = NowMs();
+    Stage(g_stPresent, "waiting for the previous frame's generated frames");
+    dc->jobCv.wait(jl, [dc] { return !dc->jobPending; });
+    return NowMs() - t0;
+}
+
+static void PresentThreadMain(DeviceChain* dc) {
+    for (;;) {
+        DeviceChain::PresentJob job;
+        {
+            std::unique_lock<std::mutex> jl(dc->jobMutex);
+            dc->jobCv.wait(jl, [dc] { return dc->jobPending || !dc->presentRun; });
+            if (!dc->jobPending) return;  // stopped, nothing queued
+            job = dc->job;
+        }
+        SwapchainState& sc = *job.sc;
+        // The generated frames, each at its step; then the real one.
+        double next = 0.0;
+        for (uint32_t k = 0; k < job.total; ++k) {
+            if (k > 0 && next > 0.0) SleepUntilMs(next);
+            bool shown = false;
+            {
+                std::lock_guard<std::mutex> lk(dc->lock);
+                next = PresentGenerated(dc, sc, job.queue, job.swapchain, job.real, k, job.total + 1, &shown);
+            }
+            if (!shown) {
+                next = 0.0;
+                break;
+            }
+        }
+        const double holdFrom = NowMs();
+        if (next > 0.0) SleepUntilMs(next);
+        VkResult r;
+        {
+            std::lock_guard<std::mutex> lk(dc->lock);
+            // The game's present again, with what it carried.
+            const void* chain = nullptr;
+            PresentChainEntry id{job.idType, nullptr, 1, &job.presentId};
+            PresentChainEntry fence{job.fenceType, nullptr, 1, &job.fence};
+            PresentChainEntry mode{VkStructureType(1000275003), nullptr, 1, &job.mode};
+            if (job.hasMode) { mode.pNext = chain; chain = &mode; }
+            if (job.hasFence) { fence.pNext = chain; chain = &fence; }
+            if (job.hasId) { id.pNext = chain; chain = &id; }
+            VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+            pi.pNext = chain;
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &job.swapchain;
+            pi.pImageIndices = &job.imageIndex;
+            Stage(g_stPresent, "present thread: the real frame");
+            r = dc->vkQueuePresentKHR(job.queue, &pi);
+            Stage(g_stPresent, nullptr);
+            const double held = next > 0.0 ? std::max(0.0, NowMs() - holdFrom) : 0.0;
+            dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
+            if (dc->shm.hdr && LayerEnabled() && Awake())
+                dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
+        }
+        {
+            std::lock_guard<std::mutex> jl(dc->jobMutex);
+            if (r != VK_SUCCESS) dc->asyncResult = r;
+            dc->jobPending = false;
+        }
+        dc->presentsInFlight.fetch_sub(1, std::memory_order_relaxed);
+        dc->jobCv.notify_all();
+    }
+}
+
+static void StopPresentThread(DeviceChain* dc) {
+    if (!dc->presentThread.joinable()) return;
+    {
+        std::lock_guard<std::mutex> jl(dc->jobMutex);
+        dc->presentRun = false;
+    }
+    dc->jobCv.notify_all();
+    dc->presentThread.join();  // a queued job is finished first
+}
+
 static void StartWatchdog() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -3943,6 +4132,19 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             if (took > 500.0 && Awake()) Log("[present] this present took %.0f ms", took);
         }
     } slowPresent{enterMs, dc};
+
+    // Frame generation's present thread: the previous frame's generated frames and real frame first (they
+    // use the shared state this present is about to refill). Usually long done; a wait here means the game
+    // outran the screen. Left out of the measured frame interval, like the old hold.
+    VkResult asyncPrev = VK_SUCCESS;
+    if (dc->presentThread.joinable()) {
+        dc->lastExtraMs += WaitPresentJob(dc);
+        std::lock_guard<std::mutex> jl(dc->jobMutex);
+        asyncPrev = dc->asyncResult;
+        dc->asyncResult = VK_SUCCESS;
+    }
+    DeviceChain::PresentJob asyncJob;
+    bool asyncQueued = false;
 
     // Whether this call's wait semaphores have already been consumed by a submit of ours. They are
     // handed to the first swapchain we actually process; every path after that presents with none,
@@ -4041,7 +4243,22 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                                                  /*repaint=*/false, &submittedWaits);
             if (FrameGenWanted(dc)) g_frameT[kTCompose] += NowMs() - tCompose;
             waitsConsumed = waitsConsumed || submittedWaits;
-            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
+            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1 && AsyncPresentEnabled() &&
+                waitsConsumed && CopyPresentChain(pPresentInfo, asyncJob)) {
+                // Handed to the present thread, with the real frame (see PresentThreadMain).
+                asyncJob.queue = queue;
+                asyncJob.swapchain = pPresentInfo->pSwapchains[i];
+                asyncJob.sc = &sc;
+                asyncJob.imageIndex = pPresentInfo->pImageIndices[i];
+                asyncJob.real = sc.images[pPresentInfo->pImageIndices[i]];
+                asyncJob.total = sc.genCount;
+                asyncQueued = true;
+                static std::once_flag said;
+                std::call_once(said, [&] {
+                    Log("[mfg] generated frames and the real frame go out from the present thread (%u per real "
+                        "frame); the game's present returns at once", sc.genCount);
+                });
+            } else if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
                 extraFromMs = NowMs();
                 bool shown = false;
                 const uint32_t total = sc.genCount;
@@ -4087,6 +4304,19 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             }
         }
         DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
+    }
+
+    if (asyncQueued) {
+        if (!dc->presentThread.joinable()) dc->presentThread = std::thread(PresentThreadMain, dc);
+        {
+            std::lock_guard<std::mutex> jl(dc->jobMutex);
+            dc->job = asyncJob;
+            dc->jobPending = true;
+        }
+        dc->presentsInFlight.fetch_add(1, std::memory_order_relaxed);  // the repaint keeps away until it is done
+        dc->jobCv.notify_all();
+        if (lk.owns_lock()) lk.unlock();
+        return asyncPrev;
     }
 
     // A generated frame went out: hold the real one back so the two are evenly spaced. Not under the
@@ -4144,7 +4374,8 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
     const double tReal = NowMs();
     const VkResult realResult = dc->vkQueuePresentKHR(queue, &pi);
     if (extraFromMs > 0.0) g_frameT[kTRealPresent] += NowMs() - tReal;
-    return realResult;
+    // A deferred present that failed (out of date, surface lost) is reported on the next one.
+    return realResult == VK_SUCCESS && asyncPrev != VK_SUCCESS ? asyncPrev : realResult;
 }
 
 // vkd3d-proton / DXVK swapchains made while the layer slept are left exactly as the game asked (no copy

@@ -2840,8 +2840,12 @@ static bool MfgEnabled() {
 static constexpr uint32_t kMaxFgMode = 5;
 
 // Generated frames per real pair the user asks for: fgMode (1 = 2x ... 5 = 6x), at least 1.
+// With frame generation off: the last mode that was on (fgLastOn), so turning it on later needs no restart.
 static uint32_t MfgWantedFrames() {
-    const uint32_t m = g_fgHdr ? g_fgHdr->fgMode.load() : 0u;
+    if (!g_fgHdr) return 1u;
+    uint32_t m = g_fgHdr->fgMode.load();
+    if (m >= 1 && m <= kMaxFgMode && g_fgHdr->fgLastOn.load() != m) g_fgHdr->fgLastOn.store(m);
+    if (m < 1) m = g_fgHdr->fgLastOn.load();
     return m < 1 ? 1u : (m > kMaxFgMode ? kMaxFgMode : m);
 }
 
