@@ -11,6 +11,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - Updates, "Every new commit": a clone that already had the new commits while an older build was installed
   said "nothing to install" (it compared the clone with GitHub, not with what is installed). A clone ahead of
   the last release (pushed commits) no longer counts as local work.
+- Info -> ENV_MOD kept showing a game after it was closed while Wine's own processes (explorer.exe,
+  wineserver, steam.exe ...) stayed behind. It now counts only a real game process in the launch, and says
+  "Wine is still closing: ..." while those are left.
 
 ## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window
 

@@ -2796,6 +2796,69 @@ std::string DxHookText(const DxStatus& d) {
     return s;
 }
 
+// Is the game ENV_MOD started still running? The process it handed over (env_mod-run becomes the launch
+// chain: systemd-inhibit, gamemoderun, umu-run, pressure-vessel, Proton) can outlive the game by minutes:
+// when a game quits, Wine's own processes (wineserver, explorer.exe, services.exe ...) often stay. So the
+// tree under that process counts as running only while something in it is not one of those helpers.
+// Also says which helpers are left. Linux only (/proc). ENV_MOD's exit watcher uses the same list.
+bool LaunchHasGame(int pid, std::string* leftovers) {
+#ifdef _WIN32
+    (void)pid; (void)leftovers;
+    return false;
+#else
+    static const std::set<std::string> kHelpers = {
+        // launchers and containers
+        "systemd-inhibit", "powerprofilesct", "gamemoderun", "python3", "python", "umu-run", "srt-bwrap",
+        "bwrap", "pv-adverb", "x86_64-linux-gn", "i386-linux-gnu-", "steam-runtime-l", "proton", "reaper",
+        "sh", "bash", "dash", "env", "timeout", "sleep", "tee", "cat", "env_mod-run",
+        // Wine / Proton's own
+        "wineserver", "wine", "wine64", "wine-preloader", "wine64-preloade", "start.exe", "steam.exe",
+        "services.exe", "winedevice.exe", "svchost.exe", "plugplay.exe", "explorer.exe", "rpcss.exe",
+        "tabtip.exe", "xalia.exe", "lsass.exe", "conhost.exe", "rundll32.exe", "winemenubuilder",
+        "wineboot.exe", "mscorsvw.exe", "sihost.exe", "taskhostw.exe", "cmd.exe", "winedbg", "winedbg.exe"};
+    if (pid <= 0 || !Exists("/proc/" + std::to_string(pid))) return false;
+    std::unordered_map<int, std::vector<int>> children;
+    if (GDir* dir = g_dir_open("/proc", 0, nullptr)) {
+        while (const char* name = g_dir_read_name(dir)) {
+            const int p = atoi(name);
+            if (p <= 0) continue;
+            gchar* stat = nullptr;
+            if (!g_file_get_contents(("/proc/" + std::string(name) + "/stat").c_str(), &stat, nullptr, nullptr))
+                continue;
+            // "pid (comm) state ppid ...": the comm may hold spaces and parentheses, so after the last ')'.
+            const char* close = strrchr(stat, ')');
+            int ppid = 0;
+            if (close) sscanf(close + 1, " %*c %d", &ppid);
+            g_free(stat);
+            if (ppid > 0) children[ppid].push_back(p);
+        }
+        g_dir_close(dir);
+    }
+    std::set<std::string> left;
+    std::vector<int> todo{pid};
+    while (!todo.empty()) {
+        const int p = todo.back();
+        todo.pop_back();
+        gchar* comm = nullptr;
+        if (g_file_get_contents(("/proc/" + std::to_string(p) + "/comm").c_str(), &comm, nullptr, nullptr)) {
+            std::string c = comm;
+            g_free(comm);
+            while (!c.empty() && (c.back() == '\n' || c.back() == ' ')) c.pop_back();
+            if (!kHelpers.count(c)) return true;
+            left.insert(c);
+        }
+        for (int k : children[p]) todo.push_back(k);
+    }
+    if (leftovers) {
+        leftovers->clear();
+        for (const auto& c : left)
+            if ((c.size() > 4 && c.compare(c.size() - 4, 4, ".exe") == 0) || c == "wineserver")
+                *leftovers += (leftovers->empty() ? "" : ", ") + c;
+    }
+    return false;
+#endif
+}
+
 void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const std::string& state, double fps,
                 double answersPerSec) {
     InfoLabels& I = A.info;
@@ -2853,11 +2916,27 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
             else if (kv.first == "fg") fg = kv.second;
             else if (kv.first == "pid") pid = kv.second;
         }
-        // Running: the process env_mod-run handed over (it becomes the game) is still there. Files from
-        // before the pid was written cannot tell, so they count as ended.
-        const bool running = ok && !game.empty() && atoi(pid.c_str()) > 0 && Exists("/proc/" + pid);
+        // Running: a game process is still in the launch ENV_MOD handed over (see LaunchHasGame). The first
+        // minute counts as running too: the chain starts before the game does. Files from before the pid
+        // was written cannot tell, so they count as ended.
+        std::string leftovers;
+        const int gamePid = atoi(pid.c_str());
+        const bool chainAlive = ok && !game.empty() && gamePid > 0 && Exists("/proc/" + pid);
+        GDateTime* started = nullptr;
+        {
+            GTimeZone* tz = g_time_zone_new_local();
+            std::string iso = time;
+            if (iso.size() > 10) iso[10] = 'T';
+            started = g_date_time_new_from_iso8601(iso.c_str(), tz);
+            g_time_zone_unref(tz);
+        }
+        const gint64 age = started ? g_get_real_time() / G_USEC_PER_SEC - g_date_time_to_unix(started) : 9999;
+        if (started) g_date_time_unref(started);
+        const bool running = chainAlive && (age < 60 || LaunchHasGame(gamePid, &leftovers));
         if (!running) {
-            SetText(I.envGame, ok && !game.empty() ? "no game running through ENV_MOD (last: " + game + ")"
+            std::string last = "no game running through ENV_MOD (last: " + game + ")";
+            if (chainAlive && !leftovers.empty()) last += "; Wine is still closing: " + leftovers;
+            SetText(I.envGame, ok && !game.empty() ? last
                                                    : std::string("no game started through ENV_MOD since the last reboot"));
             for (GtkWidget* w : {I.envProfile, I.envDlss5, I.envSettings, I.envTime}) SetText(w, dash);
         } else {
