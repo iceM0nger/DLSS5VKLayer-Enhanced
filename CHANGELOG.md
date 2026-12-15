@@ -7,14 +7,6 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
-### Fixed
-- After **Update now** the NEW BUILD mark stayed, and every check after it waited two minutes and gave up:
-  the check's lock was passed on to the restarted helper, window and ENV_MOD, which kept it. The lock now
-  ends with each check. (Restart those three once to free a lock held from before.)
-- The taskbar badge never showed: the one signal sent at start came before Plasma had the window's button.
-  It is now sent again every 15 s while a build is offered (ENV_MOD too); ENV_MOD's tray glow showed only
-  as its normal icon and now goes to the tray as a picture.
-
 ### Added
 - A new build shows outside the window too: the **tray icon blinks** between its normal look and a glowing one
   with a yellow badge (and asks for attention, so Plasma does not hide it), and the **taskbar** button gets a
@@ -23,8 +15,16 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - A small theme icon before each section's coloured dot (only for the look).
 - Info: the logo banner sits on a rounded card: a green glow behind the 5 tile, a faint circuit grid and a
   thin glowing green edge (dark and light versions follow the theme).
+- The title bar gets a background: a green glow behind the app icon, a faint green sheen across and a thin
+  glowing green line under it; a warm glow joins behind NEW BUILD while one is offered.
 
 ### Fixed
+- After **Update now** the NEW BUILD mark stayed, and every check after it waited two minutes and gave up:
+  the check's lock was passed on to the restarted helper, window and ENV_MOD, which kept it. The lock now
+  ends with each check. (Restart those three once to free a lock held from before.)
+- The taskbar badge never showed: the one signal sent at start came before Plasma had the window's button.
+  It is now sent again every 15 s while a build is offered (ENV_MOD too); ENV_MOD's tray glow showed only
+  as its normal icon and now goes to the tray as a picture.
 - Updates, "Every new commit": a clone that already had the new commits while an older build was installed
   said "nothing to install" (it compared the clone with GitHub, not with what is installed). A clone ahead of
   the last release (pushed commits) no longer counts as local work.

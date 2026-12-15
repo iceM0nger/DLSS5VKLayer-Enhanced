@@ -665,6 +665,7 @@ namespace update {
 void Refresh();
 void BuildSection(GtkWidget* page);
 extern bool g_offered;  // a new build is offered: the tray icon glows
+extern GtkWidget* g_header;
 }  // namespace update
 
 void LoadGtkIni() {
@@ -5614,6 +5615,18 @@ std::string BuildCss() {
         "linear-gradient(135deg, #ffffff, #eef5e4 60%, #f7fbf1); "
         "box-shadow: inset 0 0 0 1px alpha(#5a9a00, .35), inset 0 -2px alpha(#76b900, .50), "
         "0 0 16px alpha(#76b900, .15); }\n"
+        // The title bar: a green glow behind the app icon (left), a faint green sheen fading across, and a
+        // thin glowing green line along the bottom; a warm glow behind NEW BUILD while one is offered.
+        "headerbar.dlss-header { background-image: "
+        "radial-gradient(ellipse 150px 60px at 34px 50%, alpha(#76b900, .38), transparent), "
+        "linear-gradient(90deg, alpha(#76b900, .16), alpha(#76b900, .05) 30%, transparent 55%, "
+        "alpha(#76b900, .04) 85%, alpha(#76b900, .10)); "
+        "box-shadow: inset 0 -1px alpha(#76b900, .55), 0 1px 6px alpha(#76b900, .25); }\n"
+        "headerbar.dlss-header.update-offered { background-image: "
+        "radial-gradient(ellipse 150px 60px at 34px 50%, alpha(#76b900, .38), transparent), "
+        "radial-gradient(ellipse 130px 50px at 150px 50%, alpha(#ffd60a, .22), transparent), "
+        "linear-gradient(90deg, alpha(#76b900, .16), alpha(#76b900, .05) 30%, transparent 55%, "
+        "alpha(#76b900, .04) 85%, alpha(#76b900, .10)); }\n"
         // The NEW BUILD mark: yellow, glowing softly.
         "@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); } "
         "to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }\n"
@@ -5860,6 +5873,7 @@ GtkWidget* g_head = nullptr;     // the popover's first line
 GtkWidget* g_notes = nullptr;    // the popover's text
 GtkWidget* g_updateBtn = nullptr;
 GtkWidget* g_checkedRow = nullptr;
+GtkWidget* g_header = nullptr;   // the title bar: warmer while a build is offered
 bool g_stamp = false;            // the build stamp is still due (the first starts of a build)
 gint64 g_seen = -2;              // the state file's mtime last read
 bool g_offered = false;
@@ -6001,6 +6015,10 @@ void Refresh() {
                                          : "No newer build found (checked " + checked + ").");
     }
     gtk_widget_set_visible(g_updateBtn, g_offered);
+    if (g_header) {
+        if (g_offered) gtk_widget_add_css_class(g_header, "update-offered");
+        else gtk_widget_remove_css_class(g_header, "update-offered");
+    }
     gtk_widget_set_visible(g_mark, g_offered || g_stamp);
 
     if (g_checkedRow) {
@@ -6186,6 +6204,10 @@ void Activate(GtkApplication* app, gpointer) {
     WriteSchema();
 
     GtkWidget* header = adw_header_bar_new();
+    // The look of the bar: NVIDIA green behind the icon, a sheen across, a glowing line under it (CSS
+    // .dlss-header). The window's transparency still applies: the colours sit over its background colour.
+    gtk_widget_add_css_class(header, "dlss-header");
+    update::g_header = header;
     GtkWidget* switcher = adw_view_switcher_new();
     adw_view_switcher_set_stack(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_STACK(stack));
     adw_view_switcher_set_policy(ADW_VIEW_SWITCHER(switcher), ADW_VIEW_SWITCHER_POLICY_WIDE);
