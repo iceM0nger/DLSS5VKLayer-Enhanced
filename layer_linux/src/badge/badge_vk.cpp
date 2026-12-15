@@ -80,6 +80,7 @@ uint32_t TextWidth(const char* s, uint32_t scale) {
 // NVIDIA-ish green, a near-black panel, near-white text.
 constexpr float kGreen[3] = { 0.46f, 0.73f, 0.0f };
 constexpr float kLabelGreen[3] = { 0.33f, 0.55f, 0.0f };   // toggle labels: a deeper green than the badge
+constexpr float kTagOffGrey[3] = { 0.62f, 0.62f, 0.62f };   // the compare tag on the untouched side
 constexpr float kPanel[3] = { 0.03f, 0.03f, 0.03f };
 constexpr float kPanelAlpha = 0.72f;
 constexpr float kText[3] = { 0.93f, 0.93f, 0.93f };
@@ -131,8 +132,10 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
     } else {
         // Twice the badge's font size: 6 px font pixels at 1440p, 42 px tall letters. The border is
         // half a font pixel wide, plus one dark pixel outside it so it reads on bright scenes too.
-        _labelScale = 2 * s;
-        _outline = std::max<uint32_t>(2, _labelScale / 2);
+        // The compare tags are half that, so they sit beside the line without covering the picture.
+        const bool tag = _kind == BadgeKind::CompareTagOff || _kind == BadgeKind::CompareTagOn;
+        _labelScale = tag ? s : 2 * s;
+        _outline = std::max<uint32_t>(tag ? 1 : 2, _labelScale / 2);
         const uint32_t edge = _outline + 1;
         _w = TextWidth(LabelText(), _labelScale) + 2 * edge;
         _h = 7 * _labelScale + 2 * edge;
@@ -142,6 +145,8 @@ BadgeVk::BadgeVk(const DeviceTable* vk, const InstanceTable* instance, VkDevice 
         _reason = "the window is too small for it";
         return;
     }
+    _swW = swapchainWidth;
+    _swH = swapchainHeight;
     _x = int32_t(_kind == BadgeKind::EnvMod ? swapchainWidth - margin - _w : margin);   // ENV_MOD: lower right
     _y = int32_t(swapchainHeight - margin - _h);
 
@@ -421,7 +426,7 @@ void BadgeVk::PaintLabel(std::vector<uint8_t>& rgba) const {
         const float silver[3] = { v, v, v + 0.03f };
         for (uint32_t x = 0; x < _w; ++x) {
             const size_t i = size_t(y) * _w + x;
-            if (glyph[i]) put(x, y, kLabelGreen, 1.0f);
+            if (glyph[i]) put(x, y, _kind == BadgeKind::CompareTagOff ? kTagOffGrey : kLabelGreen, 1.0f);
             else if (ring[i] == 1) put(x, y, silver, 1.0f);
             else if (ring[i] == 2) put(x, y, dark, 0.55f);
         }

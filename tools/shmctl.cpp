@@ -89,6 +89,8 @@ const Setting kSettings[] = {
     { "fgkey", &ShmHeader::fgKey, false, "Linux KEY_ code that switches frame generation off / 2x, 0 for none" },
     { "compareleftkey", &ShmHeader::compareLeftKey, false, "key that moves the compare line left while held (default 26, [)" },
     { "comparerightkey", &ShmHeader::compareRightKey, false, "key that moves the compare line right while held (default 27, ])" },
+    { "passupkey", &ShmHeader::passUpKey, false, "key for one model pass more while comparing (default 103, Up)" },
+    { "passdownkey", &ShmHeader::passDownKey, false, "key for one model pass fewer while comparing (default 108, Down)" },
 };
 
 void Usage() {

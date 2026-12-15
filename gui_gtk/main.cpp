@@ -313,6 +313,8 @@ struct App {
     GtkWidget* fgKeyRow = nullptr;
     GtkWidget* compareLeftKeyRow = nullptr;
     GtkWidget* compareRightKeyRow = nullptr;
+    GtkWidget* passUpKeyRow = nullptr;
+    GtkWidget* passDownKeyRow = nullptr;
     GtkWidget* autoInjectRow = nullptr;
     GtkWidget* autoInjectSettingsRow = nullptr;  // the same switch in Settings, beside the helper's autostart
     GtkWidget* injectStateRow = nullptr;
@@ -2916,7 +2918,9 @@ void BuildComposition(GtkWidget* page) {
 GtkWidget* g_keyCapture = nullptr;  // the button waiting for a key, or nullptr
 
 Field KeyField(intptr_t which) {
-    return which == 6   ? &ShmHeader::compareRightKey
+    return which == 8   ? &ShmHeader::passDownKey
+           : which == 7 ? &ShmHeader::passUpKey
+           : which == 6 ? &ShmHeader::compareRightKey
            : which == 5 ? &ShmHeader::compareLeftKey
            : which == 4 ? &ShmHeader::fgKey
            : which == 3 ? &ShmHeader::injectKey
@@ -2944,6 +2948,8 @@ void ReloadToggleKey() {
     ReloadKeyRow(A.fgKeyRow, A.hdr->fgKey.load());
     ReloadKeyRow(A.compareLeftKeyRow, A.hdr->compareLeftKey.load());
     ReloadKeyRow(A.compareRightKeyRow, A.hdr->compareRightKey.load());
+    ReloadKeyRow(A.passUpKeyRow, A.hdr->passUpKey.load());
+    ReloadKeyRow(A.passDownKeyRow, A.hdr->passDownKey.load());
 }
 
 void StoreKey(GtkWidget* btn, uint32_t code) {
@@ -3381,6 +3387,13 @@ void BuildInspect(GtkWidget* stack) {
                                      5, A.hdr ? A.hdr->compareLeftKey.load() : 0u);
         A.compareRightKeyRow = KeyRow(s, "Move line right key", "The same, to the right.",
                                       6, A.hdr ? A.hdr->compareRightKey.load() : 0u);
+        A.passUpKeyRow = KeyRow(s, "One pass more key",
+                                "While the compare view is on: one more model pass (Passes, on the Rendering page), "
+                                "with a PASSES label. Up to what the VRAM budget allows. Works only while comparing, "
+                                "so the game keeps the key otherwise.",
+                                7, A.hdr ? A.hdr->passUpKey.load() : 0u);
+        A.passDownKeyRow = KeyRow(s, "One pass fewer key", "The same, one pass fewer (not below 1).",
+                                  8, A.hdr ? A.hdr->passDownKey.load() : 0u);
     }
     {
         Section s = AddSection(page, "Auto-inject", "red",

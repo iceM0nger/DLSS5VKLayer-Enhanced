@@ -1070,6 +1070,7 @@ static double g_lastComposedMs = -1.0e9;
 static bool g_skipNextBadge = false;   // the toggle key's own label already says NR is back
 static double g_toggleMs = -1.0e9;
 static dlssnr::BadgeKind g_labelKind = dlssnr::BadgeKind::NrOn;   // which label the keys last asked for
+static std::string g_labelText;   // the Passes label's text ("PASSES 3")
 
 // The compare view's key: DLSSNR_COMPARE_KEY, else the header (the interface's setting).
 static uint32_t CompareKey(const ShmHeader* hdr) {
@@ -1109,6 +1110,25 @@ static uint32_t CompareRightKey(const ShmHeader* hdr) {
     }();
     if (fromEnv) return fromEnv;
     return hdr ? hdr->compareRightKey.load() : 0u;
+}
+
+// The pass keys (one more / one fewer, while comparing): DLSSNR_PASS_UP_KEY / DLSSNR_PASS_DOWN_KEY, else the header.
+static uint32_t PassUpKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_PASS_UP_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->passUpKey.load() : 0u;
+}
+
+static uint32_t PassDownKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_PASS_DOWN_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->passDownKey.load() : 0u;
 }
 
 // Frame generation's key (off / 2x): DLSSNR_FG_KEY, else the header (unbound unless the window sets it).
@@ -1267,6 +1287,29 @@ static void PollHotkeys(DeviceChain* dc) {
             if (next != split) h->compareSplitBits.store(FloatToBits(next));
         }
         lastDir = dir;
+    }
+
+    // Passes: one more or one fewer, only while the compare view is on (so the arrows stay the game's
+    // otherwise), between 1 and what the helper's VRAM budget allows. A PASSES n label says the count.
+    if (h->compareMode.load() != 0) {
+        const uint32_t ukey = PassUpKey(h), dkey = PassDownKey(h);
+        const bool up = ukey && ukey != key && ukey != ckey && g_hotkeys.Pressed(ukey);
+        const bool down = dkey && dkey != key && dkey != ckey && dkey != ukey && g_hotkeys.Pressed(dkey);
+        if (up != down) {
+            const uint32_t ceiling = h->helperPassCeiling.load();
+            const uint32_t most = ceiling ? std::min<uint32_t>(ceiling, kMaxPasses) : kMaxPasses;
+            const uint32_t now = std::max<uint32_t>(1, h->passes.load());
+            const uint32_t next = up ? std::min(most, now + 1) : std::max<uint32_t>(1, now - 1);
+            if (next != now) {
+                h->passes.store(next);
+                h->controlSeq.fetch_add(1);
+            }
+            char text[32];
+            snprintf(text, sizeof(text), "PASSES %u", next);
+            g_labelText = text;
+            Log("[hotkey] %s -> %s", dlssnr::KeyNameFromCode(up ? ukey : dkey), text);
+            ShowLabel(dlssnr::BadgeKind::Passes);
+        }
     }
 
     // The OSD: shown or hidden. Stored in the header, so the window's switch follows it.
@@ -2567,12 +2610,44 @@ static void RecordEnvModBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuff
 }
 
 // Both corner badges. BadgeFade first: EnvModFade reads the start it latches.
+// The compare wipe's tags: "DLSS-5 OFF" over the untouched side and "DLSS-5 ON" over the edited one, at
+// the top of the line and either side of it, following it as it moves. Swap sides swaps them.
+static void RecordCompareTags(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
+    const ShmHeader* h = dc->shm.hdr;
+    if (!h || h->compareMode.load() != 2 || sc.labelsOff || !dc->instance || HdrOverlaySkipped(sc)) return;
+    float split = BitsToFloat(h->compareSplitBits.load());
+    if (!(split >= 0.0f && split <= 1.0f)) split = 0.5f;
+    const bool swapped = h->compareSwap.load() != 0;
+    const int32_t lineX = int32_t(std::lround(split * float(sc.width)));
+    const int32_t gap = std::max<int32_t>(8, int32_t(sc.height / 120));
+    const int32_t top = std::max<int32_t>(12, int32_t(sc.height * 0.03));
+    for (int side = 0; side < 2; ++side) {   // 0 left of the line, 1 right
+        const bool original = (side == 0) != swapped;
+        const dlssnr::BadgeKind kind = original ? dlssnr::BadgeKind::CompareTagOff : dlssnr::BadgeKind::CompareTagOn;
+        std::unique_ptr<dlssnr::BadgeVk>& tag = sc.labels[uint32_t(kind)];
+        if (!tag) {
+            tag = std::make_unique<dlssnr::BadgeVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
+                                                    sc.format, sc.width, sc.height, kind);
+            if (!tag->Usable()) {
+                Log("[badge] compare tag unavailable: %s", tag->Reason());
+                tag.reset();
+                return;
+            }
+        }
+        const int32_t x = side == 0 ? lineX - gap - int32_t(tag->Width()) : lineX + gap;
+        tag->SetPosition(x, top);
+        tag->SetHdrMode(OverlayHdrMode(sc));
+        tag->Record(cb, image, 1.0f);
+    }
+}
+
 static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
     const double now = NowMs();
     const float fade = BadgeFade(now);
     const float envFade = EnvModFade(now);
     RecordDlssBadge(dc, sc, cb, image, fade);
     RecordEnvModBadge(dc, sc, cb, image, envFade);
+    RecordCompareTags(dc, sc, cb, image);
 }
 
 // The gap between the application's presents: the interval the generated frame splits, the 1% low and the
@@ -2806,9 +2881,13 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         dlssnr::BadgeVk* labelToDraw = nullptr;
         if (fade > 0.0f && !sc.labelsOff) {
             std::unique_ptr<dlssnr::BadgeVk>& label = sc.labels[uint32_t(g_labelKind)];
+            // The Passes label says a number, so it is rebuilt when the number changes.
+            if (label && g_labelKind == dlssnr::BadgeKind::Passes && label->Hint() != g_labelText) label.reset();
             if (!label && dc->instance) {
                 label = std::make_unique<dlssnr::BadgeVk>(&dc->table, &dc->instance->table, d, dc->physical,
-                                                          sc.format, sc.width, sc.height, g_labelKind);
+                                                          sc.format, sc.width, sc.height, g_labelKind,
+                                                          g_labelKind == dlssnr::BadgeKind::Passes ? g_labelText
+                                                                                                    : std::string());
                 if (!label->Usable()) {
                     Log("[badge] toggle label unavailable: %s", label->Reason());
                     label.reset();

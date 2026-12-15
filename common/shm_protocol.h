@@ -53,7 +53,8 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v22: compareKey appended after the round-trip stamps (the compare view's in-game key).
 // v27: auto-inject (injectKey, fgKey and the inject request / owner fields) appended after osdKey.
 // v28: compareLeftKey / compareRightKey (move the compare line in game) appended after injectBeatMs.
-static constexpr uint32_t kShmVersion = 28;
+// v29: passUpKey / passDownKey (one pass more / fewer in game, while comparing) appended after them.
+static constexpr uint32_t kShmVersion = 29;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -667,6 +668,11 @@ struct ShmHeader {
     // is on. Bindings as above (KEY_ code plus modifier bits); defaults [ and ].
     std::atomic<uint32_t> compareLeftKey;
     std::atomic<uint32_t> compareRightKey;
+
+    // v29: one model pass more / fewer (passes), in game while the compare view is on, with a PASSES n
+    // label. Defaults Up and Down.
+    std::atomic<uint32_t> passUpKey;
+    std::atomic<uint32_t> passDownKey;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -682,7 +688,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2124, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2132, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, passUpKey) == 2124, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, compareLeftKey) == 2116, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, injectKey) == 2084, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, osdShown) == 2076, "layout changed -- bump kShmVersion");
@@ -860,6 +867,8 @@ inline void ShmInitDefaults(ShmHeader* h) {
     h->osdKey.store(ShmNativeWindows() ? 67 : 68);
     h->compareLeftKey.store(26);   // KEY_LEFTBRACE  [
     h->compareRightKey.store(27);  // KEY_RIGHTBRACE ]
+    h->passUpKey.store(103);       // KEY_UP
+    h->passDownKey.store(108);     // KEY_DOWN
     h->autoMask.store(1);
     h->intensityBits.store(FloatToBits(1.0f));
     h->localToneBits.store(FloatToBits(1.0f));

@@ -10,7 +10,7 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 Now on `enhanced` too (2026-12-11): the Windows port branch was brought in whole, so Linux gets every shared fix and
 feature below. Entries marked Windows or native Windows change nothing on Linux.
 
-Shared-memory protocol: **v28** (compareLeftKey / compareRightKey appended). Update the layer, the helper, the windows
+Shared-memory protocol: **v29** (compareLeftKey / compareRightKey, then passUpKey / passDownKey appended). Update the layer, the helper, the windows
 and `dlssnr-shmctl` together.
 
 ### Added
@@ -25,6 +25,12 @@ and `dlssnr-shmctl` together.
   Windows; not for games presenting through native Wayland. The click also reaches the game, so it is for
   menus, pauses and photo modes; while a game holds the mouse for its camera, use the keys.
   `DLSSNR_COMPARE_MOUSE=0` turns the mouse off.
+- Compare wipe: small **DLSS-5 OFF** (grey) and **DLSS-5 ON** (green) tags at the top of the line, OFF over the
+  untouched side and ON over the edited one. They follow the line, and Swap sides swaps them.
+- While the compare view is on, **Up** and **Down** add or remove one model pass (Passes on the Rendering page,
+  1 up to what the VRAM budget allows), with a PASSES n label. Set on the Inspect tab under Compare ("One pass
+  more key", "One pass fewer key"), `passupkey` / `passdownkey` in `dlssnr-shmctl`, or `DLSSNR_PASS_UP_KEY` /
+  `DLSSNR_PASS_DOWN_KEY`.
 - DX12 / DX11 hook, stage 1a (test only): `dx/dxgi.dll`, a proxy copied next to a game's .exe, the way ReShade
   gets in. It hooks the game's swapchain and Present, draws a small green square in the top-left corner and logs
   to `%LOCALAPPDATA%\dlssnr\dx.log`. No neural rendering yet. Remove the file to undo.

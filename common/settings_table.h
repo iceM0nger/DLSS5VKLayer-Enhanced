@@ -83,6 +83,8 @@ inline const SettingEntry kSettings[] = {
     {"set_fg_key", &ShmHeader::fgKey, false, false},
     {"set_compare_left_key", &ShmHeader::compareLeftKey, false, false},
     {"set_compare_right_key", &ShmHeader::compareRightKey, false, false},
+    {"set_pass_up_key", &ShmHeader::passUpKey, false, false},
+    {"set_pass_down_key", &ShmHeader::passDownKey, false, false},
 };
 
 struct PassSettingEntry {

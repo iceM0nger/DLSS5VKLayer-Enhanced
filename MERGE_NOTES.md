@@ -559,6 +559,22 @@ radius + 8 px of the line takes it, and the split follows the pointer until the 
 Not possible: native Wayland surfaces (the pointer belongs to the game's own seat). Not done: keeping the click from
 the game.
 
+## Compare tags and pass keys (2026-12-15, shm v29)
+
+The tags are two more `BadgeKind`s (`CompareTagOff`, `CompareTagOn`) painted by `PaintLabel` at half the toggle
+labels' font, the OFF one in grey. `BadgeVk::SetPosition` moves a badge (clamped to the image) between records,
+which works because the position is only used for the copy region in `Record`. `RecordCompareTags` runs from
+`RecordBadge`, so real, generated and repainted frames all carry them; wipe only, with the line at
+split * width, a gap of height / 120 and 3% from the top.
+
+`passUpKey` / `passDownKey` are appended after `compareRightKey` (v29, header 2132 bytes), defaulting to KEY_UP /
+KEY_DOWN. They act only while the compare mode is not off, so arrow-key games keep them otherwise. The count is
+clamped to `helperPassCeiling` when the helper has published one. `BadgeKind::Passes` takes its text from the hint,
+and `DrawToggleLabel` rebuilds it when `g_labelText` changes.
+
+Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `badge_vk.cpp`, `composition.cpp`,
+`osd_vk.cpp`, `shmctl.cpp` and `gui_gtk/main.cpp`. Not built or run.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

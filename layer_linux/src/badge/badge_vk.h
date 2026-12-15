@@ -8,6 +8,7 @@
 // into the command buffer the composition already submits, so it costs no extra submit or wait.
 #include "../shader_vk.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -17,8 +18,11 @@ namespace dlssnr {
 // in-game keys' labels (green letters with a silver border, no panel): NrOn / NrOff for the toggle key,
 // Compare* for the compare key. EnvMod is ENV_MOD's small one-line badge in the lower-right corner: a
 // switch, "ENV_MOD" and the hint text (the game's name and how many switches are ON).
-enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide, EnvMod, FgOn, FgOff, Injected, Asleep };
-constexpr uint32_t kBadgeKinds = 11;
+// CompareTagOff / CompareTagOn are the small "DLSS-5 OFF" / "DLSS-5 ON" tags at the top of the compare wipe's
+// line, placed every frame with SetPosition. Passes is the pass keys' label; its text is the hint ("PASSES 3").
+enum class BadgeKind { Active, NrOn, NrOff, CompareOff, CompareWipe, CompareSide, EnvMod, FgOn, FgOff, Injected, Asleep,
+                       CompareTagOff, CompareTagOn, Passes };
+constexpr uint32_t kBadgeKinds = 14;
 
 class BadgeVk : public Shader_Vk {
   public:
@@ -31,6 +35,14 @@ class BadgeVk : public Shader_Vk {
     // What the frame's numbers mean (badge.comp): 0 SDR, 1 HDR10 PQ, 2 scRGB linear.
     void SetHdrMode(uint32_t mode) { _hdrMode = mode; }
     const char* Reason() const { return _reason; }
+    const std::string& Hint() const { return _hint; }
+    uint32_t Width() const { return _w; }
+    uint32_t Height() const { return _h; }
+    // Moves it on the swapchain image; kept inside the image.
+    void SetPosition(int32_t x, int32_t y) {
+        _x = std::max<int32_t>(0, std::min<int32_t>(x, int32_t(_swW) - int32_t(_w)));
+        _y = std::max<int32_t>(0, std::min<int32_t>(y, int32_t(_swH) - int32_t(_h)));
+    }
 
     // Lays the badge over `image` at the given opacity (0..1). The image must be in
     // PRESENT_SRC_KHR, and is left there.
@@ -64,6 +76,9 @@ class BadgeVk : public Shader_Vk {
             case BadgeKind::FgOff: return "FRAME GEN OFF";
             case BadgeKind::Injected: return "DLSS5-NR INJECTED";
             case BadgeKind::Asleep: return "DLSS5-NR ASLEEP";
+            case BadgeKind::CompareTagOff: return "DLSS-5 OFF";
+            case BadgeKind::CompareTagOn: return "DLSS-5 ON";
+            case BadgeKind::Passes: return _hint.empty() ? "PASSES" : _hint.c_str();
             default: return "DLSS5-NR ON";
         }
     }
@@ -79,6 +94,7 @@ class BadgeVk : public Shader_Vk {
 
     uint32_t _scale = 1;           // font pixel size of the second line; the title is one larger
     uint32_t _w = 0, _h = 0;       // badge size in pixels
+    uint32_t _swW = 0, _swH = 0;   // the swapchain's size
     int32_t _x = 0, _y = 0;        // where it sits on the swapchain image
 
     VkImage _badge = VK_NULL_HANDLE;
