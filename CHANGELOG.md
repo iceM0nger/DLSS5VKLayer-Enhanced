@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.6] — 2026-12-15 — In-game keys after Alt+Tab
+
 ### Fixed
 - In-game keys stopped working after Alt+Tab to the settings window (X11 / XWayland games): the game saw Alt go
   down but never come up, so every later key read as Alt+key and matched nothing. The key watcher now checks the
