@@ -343,6 +343,9 @@ struct App {
     Perf perf;
     bool helperRunning = false;
     bool firstPoll = true;
+    // Restarting the helper for another frame generation mode (FgModeCheck).
+    gint64 fgMismatchSinceUs = 0;
+    bool fgRestartPending = false;
     uint64_t lastLayerFrames = 0, lastHelperFrames = 0;
     uint32_t lastGenFrames = 0;
     double genPerSec = 0.0;  // generated frames the layer put on screen, per second
@@ -3100,8 +3103,8 @@ void BuildRendering(GtkWidget* stack) {
         AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x", "3x", "4x", "5x", "6x"},
                   "2x: one generated frame per real frame; 3x-6x: two to five (RTX 50 only).\n"
                   "Every generated frame is shown, evenly spaced between the real ones (4x at 45 fps: 180 on "
-                  "screen). Changing the mode needs a helper restart, and the game a restart for its spare "
-                  "swapchain images.\n"
+                  "screen). The helper builds for one mode: changing it restarts the helper by itself (with this "
+                  "window open); restart the game if frames are skipped afterwards.\n"
                   "Works on the in-sync path (\"Run the model alongside the frame\" off) and 8-bit SDR frames.\n"
                   "Switching it on while a game runs works, but the game gets its spare swapchain image only when "
                   "it starts: restart the game if frames are skipped.");
@@ -5565,9 +5568,43 @@ void UpdateStatus() {
     UpdateProfileState();
 }
 
+// The helper builds frame generation for one mode and keeps it for its run. When another mode is chosen (the
+// window, ENV_MOD, dlssnr-shmctl) and stays chosen for 1.5 s, the helper is restarted so it builds that one; F8
+// switching it off and on keeps the mode and restarts nothing. Only once a helper has built it (fgBuilt).
+void FgModeCheck() {
+    ShmHeader* h = A.hdr;
+    if (!h || h->magic.load() != kShmMagic || h->version.load() != kShmVersion) return;
+    if (A.fgRestartPending) {
+        // Stopped: start it again.
+        if (!A.helperRunning && h->helperState.load() != kHelperRunning) {
+            A.fgRestartPending = false;
+            StartHelper();
+        }
+        return;
+    }
+    const uint32_t built = h->fgBuilt.load();
+    uint32_t want = h->fgMode.load();
+    if (want == 0) want = h->fgLastOn.load();
+    if (!A.helperRunning || built == 0 || want == 0 || want > 5 || want == built) {
+        A.fgMismatchSinceUs = 0;
+        return;
+    }
+    const gint64 now = g_get_monotonic_time();
+    if (!A.fgMismatchSinceUs) {
+        A.fgMismatchSinceUs = now;
+        return;
+    }
+    if (now - A.fgMismatchSinceUs < 1500000) return;
+    A.fgMismatchSinceUs = 0;
+    A.fgRestartPending = true;
+    StopHelper();
+    Toast(Fmt("Frame generation %ux: restarting the helper", want + 1));
+}
+
 gboolean OnTick(gpointer) {
     if (!A.win) return G_SOURCE_REMOVE;
     UpdateStatus();
+    FgModeCheck();
     update::Refresh();
     return G_SOURCE_CONTINUE;
 }

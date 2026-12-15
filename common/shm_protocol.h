@@ -59,7 +59,9 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v31: fgLastOn (the last frame generation mode that was on, so a helper started with it off still builds
 // for it, and the in-game key turns it back on at it) appended after genCount.
 // v32: genLater, genResp, layerGenUsed (frame generation after the answer, so the game does not wait for it).
-static constexpr uint32_t kShmVersion = 32;
+// v33: fgBuilt (the frame generation mode the running helper built, so the window can restart it when
+// another one is chosen).
+static constexpr uint32_t kShmVersion = 33;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -704,6 +706,10 @@ struct ShmHeader {
     std::atomic<uint32_t> genLater;
     std::atomic<uint32_t> genResp;
     std::atomic<uint32_t> layerGenUsed;
+    // The fgMode the running helper built frame generation for (1 = 2x ... 5 = 6x); 0 before it built it,
+    // or when it could not. The count is fixed for the helper's run: the window restarts the helper when
+    // the mode chosen (fgMode, or fgLastOn while it is off) stays different from this.
+    std::atomic<uint32_t> fgBuilt;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -719,7 +725,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2152, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2156, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, fgBuilt) == 2152, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerGenUsed) == 2148, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, genLater) == 2140, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, fgLastOn) == 2136, "layout changed -- bump kShmVersion");

@@ -182,6 +182,7 @@ static bool ShmOpen(ShmMap& s) {
     // concludes nobody is there at exactly the moment the helper is working hardest, which is how a
     // running helper came to be ignored.
     s.hdr->helperState.store(kHelperStarting);
+    s.hdr->fgBuilt.store(0);
     s.hdr->controlSeq.fetch_add(1);
     s.hdr->heartbeat.fetch_add(1);
     Log("[helper] shm attached: %ls", winPath.c_str());
@@ -3057,6 +3058,7 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         Log("[mfg] frame generation %s, built at %ux%u, frame %ux%u, %u generated per real frame (%ux)",
             ns.fgReady ? "ready" : "unavailable", fw, fh, w, h, NgxDlssgFrameCount(ns.fg),
             NgxDlssgFrameCount(ns.fg) + 1);
+        if (g_fgHdr) g_fgHdr->fgBuilt.store(ns.fgReady ? NgxDlssgFrameCount(ns.fg) : 0u);
         if (!ns.fgReady) {
             ns.fgFailed = true;
             return false;
@@ -3998,6 +4000,7 @@ int main() {
     if (shm.hdr->quit.load()) Log("[helper] quit requested");
     else if (ns.ngx.disabled) Log("[helper] neural disabled");
     shm.hdr->helperState.store(kHelperStopped);
+    shm.hdr->fgBuilt.store(0);
     Log("[helper] shutting down");
     if (ns.ngx.snippet) NgxTeardown(ns.ngx, ns.vk.device);
     // Not after an NGX re-initialisation (fgStale): releasing the old frame generation then hangs, and the

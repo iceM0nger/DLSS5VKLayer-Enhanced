@@ -8,6 +8,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Added
+- **Changing the frame generation mode restarts the helper by itself.** The helper builds frame generation
+  for one mode and keeps it; until now a new mode needed a helper restart by hand, or the old one stayed
+  (the OSD said 4x while 2x ran). With the window open, a mode that stays different from the one built for
+  1.5 s restarts the helper, from the window, ENV_MOD or dlssnr-shmctl alike; F8 off and on restarts
+  nothing. Shared memory v33 (`fgBuilt`).
 - **Frame generation runs beside the game, not in its frame.** The helper now hands the real frame back
   as soon as the model is done and makes the generated frames afterwards, while the game already works on
   its next frame; the layer's present thread waits for them and shows them. Before, every frame waited for

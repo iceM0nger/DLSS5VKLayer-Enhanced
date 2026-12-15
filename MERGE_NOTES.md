@@ -1196,3 +1196,14 @@ Test before it (2x, Atomic Heart, shared memory): 30 + 30 = 61, against 42 with 
   came next, now mostly PresentGenerated on the thread, under dc->lock. RecordOsd(repaint=false) for
   generated frames: they only draw; DrawToggleLabel (the real frame) paints.
 
+## Helper restart on a frame generation mode change (2026-12-15)
+
+- The flicker fix confirmed: no flicker with the OSD on (4x: 104-106, 26 + 78).
+- v33: fgBuilt (offset 2152, header 2156). The helper stores NgxDlssgFrameCount when frame generation is
+  built (0 when unavailable), and 0 at start and at exit.
+- Window: FgModeCheck in the 1 s OnTick. want = fgMode, or fgLastOn when it is 0. With a helper running and
+  fgBuilt != 0, a want != fgBuilt that lasts 1.5 s stops the helper (fgRestartPending) and the next ticks
+  start it again once it is down. A toast says so.
+- Not covered: the helper after an NGX re-initialisation (a resize) keeps fgBuilt but has frame generation
+  off until restarted.
+
