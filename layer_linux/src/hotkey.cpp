@@ -45,6 +45,8 @@ const NamedKey kKeys[] = {
     { "Y", KEY_Y }, { "Z", KEY_Z },
     { "0", KEY_0 }, { "1", KEY_1 }, { "2", KEY_2 }, { "3", KEY_3 }, { "4", KEY_4 },
     { "5", KEY_5 }, { "6", KEY_6 }, { "7", KEY_7 }, { "8", KEY_8 }, { "9", KEY_9 },
+    { "LEFT", KEY_LEFT }, { "RIGHT", KEY_RIGHT }, { "UP", KEY_UP }, { "DOWN", KEY_DOWN },
+    { "[", KEY_LEFTBRACE }, { "]", KEY_RIGHTBRACE }, { ",", KEY_COMMA }, { ".", KEY_DOT },
 };
 
 bool TestBit(const unsigned long* bits, int bit) {
@@ -268,12 +270,14 @@ void Hotkeys::NoteKey(uint32_t code, int value) {
         return;
     }
     if (value == 1) _pending.push_back(code | _modsHeld);
+    if (value == 0) _down.erase(code);
+    else _down.insert(code);
 }
 
 // Drains everything the keyboards have to say and remembers which keys went down. Draining rather
 // than looking for one code matters: the queue is per device and a read that leaves events behind
 // makes the next frame's answer stale, and eventually the buffer overruns.
-bool Hotkeys::PressedEvdev(uint32_t keyCode) {
+void Hotkeys::PumpEvdev() {
     // Keyboards appear after the game starts: someone plugs one in, a wireless one wakes, or a
     // controller's keyboard half enumerates late. Scanning once at startup meant those were invisible
     // for the life of the process, which is a very confusing way for a key to not work.
@@ -297,7 +301,10 @@ bool Hotkeys::PressedEvdev(uint32_t keyCode) {
             if (n < ssize_t(sizeof(events))) break;
         }
     }
+}
 
+bool Hotkeys::PressedEvdev(uint32_t keyCode) {
+    PumpEvdev();
     const auto it = std::find(_pending.begin(), _pending.end(), keyCode);
     if (it == _pending.end()) {
         // Nothing this caller wanted; keep the list short rather than growing it forever.
@@ -310,8 +317,8 @@ bool Hotkeys::PressedEvdev(uint32_t keyCode) {
 
 // Raw key presses are already edges; releases are read only to know which modifiers are held. The X keycode for an evdev
 // code is that code plus eight on every X server driven by evdev, which is all of them on Linux.
-bool Hotkeys::PressedX11(uint32_t keyCode) {
-    if (!_display) return false;
+void Hotkeys::PumpX11() {
+    if (!_display) return;
 
     while (_xPending(_display) > 0) {
         XEvent event;
@@ -325,7 +332,11 @@ bool Hotkeys::PressedX11(uint32_t keyCode) {
         }
         _xFreeEventData(_display, cookie);
     }
+}
 
+bool Hotkeys::PressedX11(uint32_t keyCode) {
+    if (!_display) return false;
+    PumpX11();
     const auto it = std::find(_pending.begin(), _pending.end(), keyCode);
     if (it == _pending.end()) {
         if (_pending.size() > 256) _pending.clear();
@@ -341,6 +352,15 @@ bool Hotkeys::Pressed(uint32_t keyCode) {
     if (!_fds.empty()) return PressedEvdev(keyCode);
     if (_display) return PressedX11(keyCode);
     return false;
+}
+
+bool Hotkeys::Held(uint32_t keyCode) {
+    if (keyCode == 0) return false;
+    Open();
+    if (!_fds.empty()) PumpEvdev();
+    else if (_display) PumpX11();
+    else return false;
+    return _down.count(keyCode & kKeyMask) != 0 && _modsHeld == (keyCode & kModMask);
 }
 
 }  // namespace dlssnr

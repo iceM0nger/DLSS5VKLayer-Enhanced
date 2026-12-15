@@ -87,6 +87,8 @@ const Setting kSettings[] = {
     { "osdkey", &ShmHeader::osdKey, false, "Linux KEY_ code that shows / hides the OSD, 0 for none" },
     { "injectkey", &ShmHeader::injectKey, false, "Linux KEY_ code that wakes / puts to sleep an auto-injected game, 0 for none" },
     { "fgkey", &ShmHeader::fgKey, false, "Linux KEY_ code that switches frame generation off / 2x, 0 for none" },
+    { "compareleftkey", &ShmHeader::compareLeftKey, false, "key that moves the compare line left while held (default 26, [)" },
+    { "comparerightkey", &ShmHeader::compareRightKey, false, "key that moves the compare line right while held (default 27, ])" },
 };
 
 void Usage() {

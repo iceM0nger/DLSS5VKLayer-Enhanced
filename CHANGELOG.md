@@ -8,9 +8,18 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 Now on `enhanced` too (2026-12-11): the Windows port branch was brought in whole, so Linux gets every shared fix and
-feature below. Entries marked Windows or native Windows change nothing on Linux. Shared memory stays at **v27**.
+feature below. Entries marked Windows or native Windows change nothing on Linux.
+
+Shared-memory protocol: **v28** (compareLeftKey / compareRightKey appended). Update the layer, the helper, the windows
+and `dlssnr-shmctl` together.
 
 ### Added
+- The compare line can be moved in game: hold **[** to move it left and **]** to move it right (a tap moves it
+  1%, held it glides at half the screen a second). The keys work only while the compare view is on, so the game
+  keeps them otherwise. Both are set on the Inspect tab under Compare ("Move line left key", "Move line right
+  key"), as `compareleftkey` / `comparerightkey` in `dlssnr-shmctl`, or with `DLSSNR_COMPARE_LEFT_KEY` /
+  `DLSSNR_COMPARE_RIGHT_KEY`. The window's Split value follows the line. Key bindings can now also be the arrow
+  keys, `[`, `]`, `,` and `.`.
 - DX12 / DX11 hook, stage 1a (test only): `dx/dxgi.dll`, a proxy copied next to a game's .exe, the way ReShade
   gets in. It hooks the game's swapchain and Present, draws a small green square in the top-left corner and logs
   to `%LOCALAPPDATA%\dlssnr\dx.log`. No neural rendering yet. Remove the file to undo.

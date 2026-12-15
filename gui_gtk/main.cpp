@@ -311,6 +311,8 @@ struct App {
     GtkWidget* osdKeyRow = nullptr;
     GtkWidget* injectKeyRow = nullptr;
     GtkWidget* fgKeyRow = nullptr;
+    GtkWidget* compareLeftKeyRow = nullptr;
+    GtkWidget* compareRightKeyRow = nullptr;
     GtkWidget* autoInjectRow = nullptr;
     GtkWidget* autoInjectSettingsRow = nullptr;  // the same switch in Settings, beside the helper's autostart
     GtkWidget* injectStateRow = nullptr;
@@ -2914,7 +2916,9 @@ void BuildComposition(GtkWidget* page) {
 GtkWidget* g_keyCapture = nullptr;  // the button waiting for a key, or nullptr
 
 Field KeyField(intptr_t which) {
-    return which == 4   ? &ShmHeader::fgKey
+    return which == 6   ? &ShmHeader::compareRightKey
+           : which == 5 ? &ShmHeader::compareLeftKey
+           : which == 4 ? &ShmHeader::fgKey
            : which == 3 ? &ShmHeader::injectKey
            : which == 2 ? &ShmHeader::osdKey
            : which == 1 ? &ShmHeader::compareKey
@@ -2938,6 +2942,8 @@ void ReloadToggleKey() {
     ReloadKeyRow(A.osdKeyRow, A.hdr->osdKey.load());
     ReloadKeyRow(A.injectKeyRow, A.hdr->injectKey.load());
     ReloadKeyRow(A.fgKeyRow, A.hdr->fgKey.load());
+    ReloadKeyRow(A.compareLeftKeyRow, A.hdr->compareLeftKey.load());
+    ReloadKeyRow(A.compareRightKeyRow, A.hdr->compareRightKey.load());
 }
 
 void StoreKey(GtkWidget* btn, uint32_t code) {
@@ -2992,6 +2998,10 @@ uint32_t BindingFromKey(GtkEventControllerKey* c, guint keyval, guint keycode, G
     if (name == "PRIOR") name = "PAGEUP";
     if (name == "NEXT") name = "PAGEDOWN";
     if (name == "DEAD_GRAVE") name = "GRAVE";
+    if (name == "BRACKETLEFT") name = "[";
+    if (name == "BRACKETRIGHT") name = "]";
+    if (name == "COMMA") name = ",";
+    if (name == "PERIOD") name = ".";
     const uint32_t base = dlssnr::BaseKeyCodeFromName(name);
     if (!base) return 0;
     uint32_t mods = 0;
@@ -3362,6 +3372,13 @@ void BuildInspect(GtkWidget* stack) {
         AddFloat(s, "Zoom", &ShmHeader::compareZoomBits, 1.0, 2.0, 0.05,
                  "Side by side only: 1 fits the whole frame, 2 fills the half and crops.");
         AddBool(s, "Swap sides", &ShmHeader::compareSwap, "Which side the edited frame sits on.");
+        A.compareLeftKeyRow = KeyRow(s, "Move line left key",
+                                     "Hold it in game to move the compare line left; a tap moves it a little. Works "
+                                     "only while the compare view is on, so it does not take the key from the game "
+                                     "otherwise. The Split value above follows it.",
+                                     5, A.hdr ? A.hdr->compareLeftKey.load() : 0u);
+        A.compareRightKeyRow = KeyRow(s, "Move line right key", "The same, to the right.",
+                                      6, A.hdr ? A.hdr->compareRightKey.load() : 0u);
     }
     {
         Section s = AddSection(page, "Auto-inject", "red",

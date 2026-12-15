@@ -52,7 +52,8 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // helper's round-trip attribution stamps. Every older offset is unchanged.
 // v22: compareKey appended after the round-trip stamps (the compare view's in-game key).
 // v27: auto-inject (injectKey, fgKey and the inject request / owner fields) appended after osdKey.
-static constexpr uint32_t kShmVersion = 27;
+// v28: compareLeftKey / compareRightKey (move the compare line in game) appended after injectBeatMs.
+static constexpr uint32_t kShmVersion = 28;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -661,6 +662,11 @@ struct ShmHeader {
     std::atomic<uint32_t> injectQuietMs;
     std::atomic<uint32_t> injectOwner;
     std::atomic<uint32_t> injectBeatMs;
+
+    // v28: keys that move the compare line (compareSplitBits) while held, only while the compare view
+    // is on. Bindings as above (KEY_ code plus modifier bits); defaults [ and ].
+    std::atomic<uint32_t> compareLeftKey;
+    std::atomic<uint32_t> compareRightKey;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -676,7 +682,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2116, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2124, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, compareLeftKey) == 2116, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, injectKey) == 2084, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, osdShown) == 2076, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerFrameP99Bits) == 2060, "layout changed -- bump kShmVersion");
@@ -851,6 +858,8 @@ inline void ShmInitDefaults(ShmHeader* h) {
     // KEY_F10; KEY_F9 on native Windows, where F10 is the menu key: a window that hands it to Windows
     // enters menu mode and stops drawing until the next key (vkcube froze on every other press).
     h->osdKey.store(ShmNativeWindows() ? 67 : 68);
+    h->compareLeftKey.store(26);   // KEY_LEFTBRACE  [
+    h->compareRightKey.store(27);  // KEY_RIGHTBRACE ]
     h->autoMask.store(1);
     h->intensityBits.store(FloatToBits(1.0f));
     h->localToneBits.store(FloatToBits(1.0f));

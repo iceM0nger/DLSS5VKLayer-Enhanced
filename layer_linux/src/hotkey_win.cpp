@@ -47,6 +47,8 @@ const NamedKey kKeys[] = {
     { "Y", 21, 'Y' }, { "Z", 44, 'Z' },
     { "0", 11, '0' }, { "1", 2, '1' }, { "2", 3, '2' }, { "3", 4, '3' }, { "4", 5, '4' },
     { "5", 6, '5' }, { "6", 7, '6' }, { "7", 8, '7' }, { "8", 9, '8' }, { "9", 10, '9' },
+    { "LEFT", 105, VK_LEFT }, { "RIGHT", 106, VK_RIGHT }, { "UP", 103, VK_UP }, { "DOWN", 108, VK_DOWN },
+    { "[", 26, VK_OEM_4 }, { "]", 27, VK_OEM_6 }, { ",", 51, VK_OEM_COMMA }, { ".", 52, VK_OEM_PERIOD },
 };
 
 int VirtualKeyFor(uint32_t code) {
@@ -128,6 +130,13 @@ bool Hotkeys::Pressed(uint32_t keyCode) {
     if (held != _pending.end()) return false;
     _pending.push_back(keyCode);
     return ModsHeld() == (keyCode & kModMask) && GameHasFocus();
+}
+
+bool Hotkeys::Held(uint32_t keyCode) {
+    if (keyCode == 0) return false;
+    Open();
+    const int vk = VirtualKeyFor(keyCode & kKeyMask);
+    return vk && Down(vk) && ModsHeld() == (keyCode & kModMask) && GameHasFocus();
 }
 
 }  // namespace dlssnr

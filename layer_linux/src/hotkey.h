@@ -103,6 +103,10 @@ class Hotkeys {
     // drains a non-blocking read, and the X11 one is a single round trip against a cached connection.
     bool Pressed(uint32_t keyCode);
 
+    // True on every frame the key is down with exactly its modifiers held (for keys that act while
+    // held, like moving the compare line). Does not take the key's press away from Pressed.
+    bool Held(uint32_t keyCode);
+
     const char* Backend() const { return _backend; }
 
   private:
@@ -111,6 +115,8 @@ class Hotkeys {
     bool OpenX11();
     bool PressedEvdev(uint32_t keyCode);
     bool PressedX11(uint32_t keyCode);
+    void PumpEvdev();  // read what the keyboards have sent since the last ask
+    void PumpX11();
 
     bool _opened = false;
     const char* _backend = "none";
@@ -118,6 +124,7 @@ class Hotkeys {
     std::vector<int> _fds;              // evdev keyboards
     std::vector<uint32_t> _pending;     // bindings seen down since the last ask: key | modifiers held then
     uint32_t _modsHeld = 0;             // evdev / X11: kMod* bits of the modifier keys held now
+    std::set<uint32_t> _down;           // evdev / X11: the other keys held now (KEY_ codes)
     uint8_t _modKeysDown[8] = {};       // ... per physical modifier key, left and right counted apart
 
     void NoteKey(uint32_t code, int value);  // evdev / X11: one key event (1 down, 0 up, 2 repeat)

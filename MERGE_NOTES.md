@@ -519,6 +519,26 @@ Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `com
 `hotkey.cpp`, `osd_vk.cpp`, `badge_vk.cpp`, `shmctl.cpp` and `gui_gtk/main.cpp`, with no errors. The helper is not
 checked here (mingw), and nothing was run on Linux yet.
 
+## A movable compare line (2026-12-15, shm v28)
+
+`compareLeftKey` / `compareRightKey` are appended after `injectBeatMs` (header 2124 bytes, `compareLeftKey` at 2116),
+defaulting to KEY_LEFTBRACE / KEY_RIGHTBRACE. `PollHotkeys` moves `compareSplitBits` while one is held and the
+compare mode is not off: 1% on the first poll, then after 200 ms at 0.5 of the width a second, scaled by the time
+between polls (capped at 100 ms) so frame rate does not change the speed. The composition reads the split every
+frame already, and the window reloads its rows every tick, so the Split slider follows.
+
+Held keys needed a level query beside the edge one: `Hotkeys::Held`. On evdev and X11 `NoteKey` now keeps the set of
+non-modifier keys down (1 and 2 add, 0 removes), and the event reading moved into `PumpEvdev` / `PumpX11` so
+`Held` can drain events without taking a press from `Pressed`. On Windows it is `GetAsyncKeyState` with the same
+modifier and focus rules. The key tables gained LEFT, RIGHT, UP, DOWN, `[`, `]`, `,` and `.`; the GTK window maps
+GDK's bracketleft / bracketright / comma / period to them.
+
+Not done: dragging the line with the mouse. Linux has no reliable pointer position for the game's window from inside
+the layer (evdev mice are relative, Wayland hides positions), and a click would also reach the game.
+
+Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `hotkey.cpp`, `shmctl.cpp` and
+`gui_gtk/main.cpp`. Not built or run yet; `hotkey_win.cpp` is not checked here.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

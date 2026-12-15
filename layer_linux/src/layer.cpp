@@ -1083,6 +1083,26 @@ static uint32_t OsdKey(const ShmHeader* hdr) {
     return hdr ? hdr->osdKey.load() : 0u;
 }
 
+// The keys that move the compare line while held: DLSSNR_COMPARE_LEFT_KEY / DLSSNR_COMPARE_RIGHT_KEY,
+// else the header ([ and ] unless the window says otherwise).
+static uint32_t CompareLeftKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_COMPARE_LEFT_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->compareLeftKey.load() : 0u;
+}
+
+static uint32_t CompareRightKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_COMPARE_RIGHT_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->compareRightKey.load() : 0u;
+}
+
 // Frame generation's key (off / 2x): DLSSNR_FG_KEY, else the header (unbound unless the window sets it).
 static uint32_t FgKey(const ShmHeader* hdr) {
     static const uint32_t fromEnv = [] {
@@ -1206,6 +1226,39 @@ static void PollHotkeys(DeviceChain* dc) {
             next == 0 ? "off" : next == 1 ? "side by side" : "wipe");
         ShowLabel(next == 0 ? dlssnr::BadgeKind::CompareOff
                             : next == 1 ? dlssnr::BadgeKind::CompareSide : dlssnr::BadgeKind::CompareWipe);
+    }
+
+    // The compare line, moved while its key is held and only while the compare view is on. A tap moves it
+    // one step (1%); held past a fifth of a second it glides at half the screen a second, by the time
+    // between polls rather than per frame, so the speed is the same at 30 and 300 fps. Written to the
+    // header, so the window's Split slider follows it and the composition picks it up next frame.
+    {
+        static double lastMs = 0.0, heldSinceMs = 0.0;
+        static int lastDir = 0;
+        const double now = NowMs();
+        const double dt = lastMs > 0.0 ? std::min(now - lastMs, 100.0) : 0.0;
+        lastMs = now;
+        int dir = 0;
+        if (h->compareMode.load() != 0) {
+            const uint32_t lkey = CompareLeftKey(h), rkey = CompareRightKey(h);
+            const bool left = lkey && lkey != key && lkey != ckey && g_hotkeys.Held(lkey);
+            const bool right = rkey && rkey != key && rkey != ckey && rkey != lkey && g_hotkeys.Held(rkey);
+            dir = (right ? 1 : 0) - (left ? 1 : 0);
+        }
+        if (dir != 0) {
+            float split = BitsToFloat(h->compareSplitBits.load());
+            if (!(split >= 0.0f && split <= 1.0f)) split = 0.5f;
+            float step = 0.0f;
+            if (dir != lastDir) {
+                heldSinceMs = now;
+                step = 0.01f;
+            } else if (now - heldSinceMs > 200.0) {
+                step = float(0.5 * dt / 1000.0);
+            }
+            const float next = std::min(1.0f, std::max(0.0f, split + float(dir) * step));
+            if (next != split) h->compareSplitBits.store(FloatToBits(next));
+        }
+        lastDir = dir;
     }
 
     // The OSD: shown or hidden. Stored in the header, so the window's switch follows it.
