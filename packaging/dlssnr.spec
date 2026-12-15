@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.6}
+%{!?dlssnr_version: %global dlssnr_version 0.5.7}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Tue Dec 15 2026 DLSS5-NR-VKLayer Enhanced - 0.5.7-1
+- Every setting per game through ENV_MOD (apply --settings-file, shmctl save/defaults, settings schema), Info -> ENV_MOD while the game runs; frame generation 3x-6x choices, helper test part.
+
 * Tue Dec 15 2026 DLSS5-NR-VKLayer Enhanced - 0.5.6-1
 - In-game keys keep working after Alt+Tab (X11/XWayland); compare keys moved to In-game key in the window.
 

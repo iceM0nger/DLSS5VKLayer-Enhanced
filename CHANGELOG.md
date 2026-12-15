@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.7] — 2026-12-15 — Every setting per game with ENV_MOD
+
 ### Added
 - Per-game settings from ENV_MOD: ENV_MOD keeps **every** VKLayer setting (in-game keys and per-pass overrides
   included) in each game's own profile, and applies them as the game starts. For that:
