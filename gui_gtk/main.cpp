@@ -5953,9 +5953,23 @@ void TellTaskbar(bool offered) {
     g_object_unref(bus);
 }
 
+// Told on a change, and again every 15 s while a build is offered: one sent at start can come before
+// Plasma has the window's taskbar button, and is then lost.
+void TaskbarTick(bool changed) {
+    static bool told = false;
+    static gint64 toldAt = 0;
+    const gint64 now = g_get_monotonic_time();
+    if (!told || changed || (g_offered && now - toldAt > 15 * G_USEC_PER_SEC)) {
+        told = true;
+        toldAt = now;
+        TellTaskbar(g_offered);
+    }
+}
+
 // Every second from the tick: cheap unless the state file changed.
 void Refresh() {
     if (!g_mark) return;
+    if (g_seen != -2) TaskbarTick(false);  // the repeat (-2: nothing read yet)
     GStatBuf st{};
     const gint64 mtime = g_stat(StatePath().c_str(), &st) == 0 ? gint64(st.st_mtime) : -1;
     if (mtime == g_seen) return;
@@ -5964,11 +5978,7 @@ void Refresh() {
     const std::string line = Headline(kv);
     const bool was = g_offered;
     g_offered = !line.empty();
-    static bool told = false;
-    if (!told || was != g_offered) {
-        told = true;
-        TellTaskbar(g_offered);
-    }
+    TaskbarTick(was != g_offered);
     const std::string checked = Get(kv, "checked");
     if (g_offered) {
         SetMark("NEW BUILD", line);
