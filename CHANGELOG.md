@@ -21,7 +21,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ### Fixed
 - After **Update now** the NEW BUILD mark stayed, and every check after it waited two minutes and gave up:
   the check's lock was passed on to the restarted helper, window and ENV_MOD, which kept it. The lock now
-  ends with each check. (Restart those three once to free a lock held from before.)
+  ends with each check, and no program started during a check (git, or what git leaves running) gets it.
+  (Restart those three once to free a lock held from before.)
 - The taskbar badge never showed: the one signal sent at start came before Plasma had the window's button.
   It is now sent again every 15 s while a build is offered (ENV_MOD too); ENV_MOD's tray glow showed only
   as its normal icon and now goes to the tray as a picture.

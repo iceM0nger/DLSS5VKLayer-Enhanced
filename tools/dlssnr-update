@@ -176,14 +176,15 @@ notes_for() {  # title dir target installed
 
 # The lock is held in a subshell, so it goes when the check ends. (It used to be opened on the script's own
 # fd 9 and never closed: "apply" then passed it on to everything it started, the build and the restarted
-# helper, window and ENV_MOD, which kept it, and every later check waited 120 s and gave up.) Inside, only
-# short-lived programs start (git, notify-send).
+# helper, window and ENV_MOD, which kept it, and every later check waited 120 s and gave up.)
 cmd_check() {
   mkdir -p "$CACHE_DIR"
   (
     exec 9>"$LOCK"
     flock -w 120 9 || { say "$PROG: another check is running"; exit 1; }
-    check_locked "$@"
+    # 9>&-: the body runs with fd 9 closed; bash keeps the lock in a close-on-exec copy, so no program
+    # started in the check (git, and whatever git leaves running in the background) gets the lock.
+    check_locked "$@" 9>&-
   ) 9>&-
 }
 
