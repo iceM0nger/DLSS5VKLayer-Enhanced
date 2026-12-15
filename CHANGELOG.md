@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window
+
 ### Added
 - **Updates.** `dlssnr-update` looks for new builds of this project and of ENV_MOD on a systemd user timer
   (Settings -> Updates: off, every 6 or 12 hours, daily (default), weekly; released versions or every commit).
