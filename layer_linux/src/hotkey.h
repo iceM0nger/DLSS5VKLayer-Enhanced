@@ -162,6 +162,10 @@ class Hotkeys {
     int (*_xGetEventData)(void*, void*) = nullptr;
     void (*_xFreeEventData)(void*, void*) = nullptr;
     int (*_xFlush)(void*) = nullptr;
+    int (*_xQueryKeymap)(void*, char*) = nullptr;  // optional: corrects keys whose release we never saw
+    std::chrono::steady_clock::time_point _lastSync{};
+    bool DrainX11();   // reads the queued events; true if there were any
+    void SyncX11();    // drops keys we think are held that the server says are up
     int (*_xiQueryVersion)(void*, int*, int*) = nullptr;
     int (*_xiSelectEvents)(void*, unsigned long, void*, int) = nullptr;
 };

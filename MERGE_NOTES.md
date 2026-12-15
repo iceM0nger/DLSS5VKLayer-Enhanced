@@ -585,6 +585,17 @@ into `badge/Tag_Images.h`. `BadgeVk` decodes them with stb_image (`core/stb_imag
 them down to height / 12 as premultiplied RGBA, which is what the badge shader already expects. Checked by
 running the same decode and scale outside the layer: 360x120 and 324x120 at 1440p, clean edges.
 
+## Stuck modifiers on X11 (2026-12-15)
+
+Reported as "the pass keys do nothing": the shm held the right codes (`,` = 51, `.` = 52), compare was on, but
+no `[hotkey]` line appeared after the user Alt+Tabbed to the GTK window to rebind them; the mouse drag (not keys)
+still worked. XI2 raw events are delivered only while an X client has focus, so under XWayland the Alt press was
+seen and its release was not; `_modsHeld` stayed Alt and every press was queued as Alt+key. `SyncX11` now, at
+most every 250 ms and only while something is believed held, calls `XQueryKeymap` and clears keys the server
+says are up. It acts only if no event arrived during the round trip (the server sends earlier events before its
+reply), so a real release that is merely in flight is never mistaken for a lost one. evdev is unaffected: it
+sees every key whatever has focus.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

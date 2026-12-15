@@ -7,6 +7,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- In-game keys stopped working after Alt+Tab to the settings window (X11 / XWayland games): the game saw Alt go
+  down but never come up, so every later key read as Alt+key and matched nothing. The key watcher now checks the
+  keyboard's real state every quarter second while it thinks a key is held and drops what was let go elsewhere.
+
 ### Changed
 - The window: the four compare keys (move line left / right, one pass more / fewer) moved from the Compare section
   to **In-game key**, next to the other keys, named "Compare: …". A long key binding no longer pushes its row past

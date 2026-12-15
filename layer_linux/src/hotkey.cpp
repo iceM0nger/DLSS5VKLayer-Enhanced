@@ -219,6 +219,7 @@ bool Hotkeys::OpenX11() {
     _xFlush = (int (*) (void*)) dlsym(_x11, "XFlush");
     _xiQueryVersion = (int (*) (void*, int*, int*)) dlsym(_xi, "XIQueryVersion");
     _xiSelectEvents = (int (*) (void*, unsigned long, void*, int)) dlsym(_xi, "XISelectEvents");
+    _xQueryKeymap = (int (*) (void*, char*)) dlsym(_x11, "XQueryKeymap");
 
     if (!_xOpenDisplay || !_xQueryExtension || !_xPending || !_xNextEvent || !_xGetEventData ||
         !_xFreeEventData || !_xFlush || !_xiQueryVersion || !_xiSelectEvents)
@@ -319,8 +320,14 @@ bool Hotkeys::PressedEvdev(uint32_t keyCode) {
 // code is that code plus eight on every X server driven by evdev, which is all of them on Linux.
 void Hotkeys::PumpX11() {
     if (!_display) return;
+    DrainX11();
+    SyncX11();
+}
 
+bool Hotkeys::DrainX11() {
+    bool any = false;
     while (_xPending(_display) > 0) {
+        any = true;
         XEvent event;
         _xNextEvent(_display, &event);
         XGenericEventCookie* cookie = &event.xcookie;
@@ -331,6 +338,44 @@ void Hotkeys::PumpX11() {
             if (raw->detail >= 8) NoteKey(uint32_t(raw->detail) - 8, cookie->evtype == XI_RawKeyPress ? 1 : 0);
         }
         _xFreeEventData(_display, cookie);
+    }
+    return any;
+}
+
+// Raw key events reach us only while an X program has the keyboard. Under XWayland, Alt+Tab to a native
+// Wayland window (the settings window, say) shows us Alt going down and never coming up, and from then on
+// every key reads as Alt+key and no binding matches. So now and then, while we believe any key is held,
+// ask the server which keys really are down and forget the ones it says are up. Done only when no event
+// arrived during the round trip: the server sends every event it made before its reply, so with none
+// pending a key we think held but the reply calls up lost its release, rather than being let go just now.
+void Hotkeys::SyncX11() {
+    if (!_xQueryKeymap || (_modsHeld == 0 && _down.empty())) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - _lastSync < std::chrono::milliseconds(250)) return;
+    _lastSync = now;
+    char keys[32] = {};
+    if (!_xQueryKeymap(_display, keys)) return;
+    if (DrainX11()) return;  // something happened meanwhile; try again next time
+    auto up = [&](uint32_t code) {
+        const uint32_t x = code + 8;
+        return x > 255 || !(keys[x / 8] & (1 << (x % 8)));
+    };
+    for (auto it = _down.begin(); it != _down.end();) {
+        if (up(*it)) it = _down.erase(it);
+        else ++it;
+    }
+    bool changed = false;
+    for (int i = 0; i < 8; ++i) {
+        if (_modKeysDown[i] && up(kModKeys[i].code)) {
+            _modKeysDown[i] = 0;
+            changed = true;
+        }
+    }
+    if (changed) {
+        _modsHeld = 0;
+        for (int j = 0; j < 8; ++j)
+            if (_modKeysDown[j]) _modsHeld |= kModKeys[j].mod;
+        Log("[hotkey] a modifier's release was missed (focus was elsewhere); cleared");
     }
 }
 
