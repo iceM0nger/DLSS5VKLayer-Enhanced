@@ -1573,6 +1573,28 @@ void SchemaAdd(Field field, const char* kind, const char* title, const char* hel
     g_schema.push_back(std::move(r));
 }
 
+// A small theme icon before each section's coloured dot, by the section's title (only for the look).
+// Symbolic names that Adwaita has, so every icon theme falls back to something.
+const char* SectionIcon(const std::string& title) {
+    static const std::unordered_map<std::string, const char*> kIcons = {
+        {"Appearance", "applications-graphics"}, {"Auto-inject", "media-playback-start"},
+        {"Behaviour", "emblem-system"}, {"Capture", "camera-photo"}, {"Color", "color-select"},
+        {"Compare", "view-dual"}, {"Composition", "insert-image"}, {"Cost", "battery-full-charging"},
+        {"Defaults", "preferences-other"}, {"ENV_MOD", "applications-utilities"},
+        {"Frame generation", "window-new"}, {"Frame rate and pacing", "alarm"}, {"Game", "input-gaming"},
+        {"In-game OSD", "dialog-information"}, {"In-game key", "input-keyboard"},
+        {"Input and precision", "zoom-in"}, {"Inspect", "edit-find"}, {"Maintenance", "applications-system"},
+        {"Motion", "object-flip-horizontal"}, {"NVIDIA NGX binaries", "application-x-executable"},
+        {"Neural rendering", "starred"}, {"Overrides", "document-properties"}, {"Pass", "view-list"},
+        {"Performance", "power-profile-performance"}, {"Runner", "system-run"},
+        {"Save the current settings", "document-save"}, {"Saved profiles", "document-open"},
+        {"Setup", "preferences-system"}, {"Streaming window", "video-display"},
+        {"System tray and startup", "view-more"}, {"Updates", "software-update-available"},
+        {"Window Identity", "view-reveal"}};
+    const auto it = kIcons.find(title);
+    return it == kIcons.end() ? nullptr : it->second;
+}
+
 Section AddSection(GtkWidget* page, const char* title, const char* color, const char* description = nullptr) {
     GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1587,6 +1609,13 @@ Section AddSection(GtkWidget* page, const char* title, const char* color, const 
     GtkWidget* meta = Dim("", true);
     gtk_widget_set_valign(meta, GTK_ALIGN_END);
     gtk_widget_set_hexpand(meta, TRUE);
+    if (const char* icon = SectionIcon(title)) {
+        GtkWidget* img = gtk_image_new_from_icon_name((std::string(icon) + "-symbolic").c_str());
+        gtk_image_set_pixel_size(GTK_IMAGE(img), 16);
+        gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(img, "secicon");
+        gtk_box_append(GTK_BOX(head), img);
+    }
     gtk_box_append(GTK_BOX(head), dot);
     gtk_box_append(GTK_BOX(head), t);
     gtk_box_append(GTK_BOX(head), meta);
@@ -5555,6 +5584,7 @@ std::string BuildCss() {
         ".bigdot.st-idle { background-color: @orange_3; }\n"
         ".bigdot.st-bad { background-color: @red_3; }\n"
         ".info-value { font-family: monospace; }\n"
+        ".secicon { opacity: .75; }\n"
         // The NEW BUILD mark: yellow, glowing softly.
         "@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); } "
         "to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }\n"

@@ -12,6 +12,7 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   with a yellow badge (and asks for attention, so Plasma does not hide it), and the **taskbar** button gets a
   badge and Plasma's attention highlight (`com.canonical.Unity.LauncherEntry`). ENV_MOD does the same with its
   icons. Both stop when the update is installed.
+- A small theme icon before each section's coloured dot (only for the look).
 
 ### Fixed
 - Updates, "Every new commit": a clone that already had the new commits while an older build was installed
