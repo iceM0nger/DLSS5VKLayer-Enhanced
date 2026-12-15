@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.4}
+%{!?dlssnr_version: %global dlssnr_version 0.5.5}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Tue Dec 15 2026 DLSS5-NR-VKLayer Enhanced - 0.5.5-1
+- Compare view: movable line (keys, mouse), DLSS OFF / ON tags, pass keys; the Windows port's shared fixes (key combinations, HDR overlays, FG hang fixes, FG.log, watchdog). Shared memory v29.
+
 * Mon Dec 07 2026 DLSS5-NR-VKLayer Enhanced - 0.5.4-1
 - Auto-inject: the layer in every Vulkan game, asleep until woken by the Inject button or key; frame generation key. Shared memory v27.
 

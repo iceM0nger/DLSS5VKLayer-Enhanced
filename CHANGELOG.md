@@ -7,7 +7,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
-Now on `enhanced` too (2026-12-11): the Windows port branch was brought in whole, so Linux gets every shared fix and
+## [0.5.5] — 2026-12-15 — A movable compare line, and the Windows port's shared fixes
+
+The Windows port branch was brought into `enhanced` whole (2026-12-11), so Linux gets every shared fix and
 feature below. Entries marked Windows or native Windows change nothing on Linux.
 
 Shared-memory protocol: **v29** (compareLeftKey / compareRightKey, then passUpKey / passDownKey appended). Update the layer, the helper, the windows
