@@ -1190,4 +1190,9 @@ Test before it (2x, Atomic Heart, shared memory): 30 + 30 = 61, against 42 with 
   shows them, waits the last copy's fence on the dma-buf route, stores layerGenUsed, then presents the real
   frame. Two jobs may be in flight: jobQueued / jobRunning.
 - Checked: layer, composition, shmctl, window and helper compile with only the old diagnostics. Not run.
+- First run (Atomic Heart): 4x 26 + 79 = 106 (FG off 44), SKIP 0, GPU 93-97 %: the real rate is now GPU
+  time (model ~12 ms + frame generation). Flicker remained and went almost away with the OSD off.
+  RecordOsd repainted the OSD canvas (CPU Paint + memcpy, every 50 ms for the graph) on whatever present
+  came next, now mostly PresentGenerated on the thread, under dc->lock. RecordOsd(repaint=false) for
+  generated frames: they only draw; DrawToggleLabel (the real frame) paints.
 

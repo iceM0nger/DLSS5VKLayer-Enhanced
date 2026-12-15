@@ -2867,7 +2867,10 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
 
 // The OSD over `image` (in PRESENT_SRC, left there), when it is shown. Called for real frames, frames the
 // layer passed through, and generated frames alike, so it never blinks.
-static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image) {
+// repaint false (a generated frame): draw the picture painted last, never paint a new one. Painting is CPU
+// work (the text and the graph into an image) every 50 ms; on the present thread it made every such frame
+// late, a regular 20 Hz judder the user saw as flicker with the OSD on. The real frame's present paints.
+static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, bool repaint = true) {
     if (!OsdShown(dc) || sc.osdOff || HdrOverlaySkipped(sc)) return;
     if (!sc.osd) {
         if (!dc->instance) { sc.osdOff = true; return; }
@@ -2892,7 +2895,9 @@ static void RecordOsd(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, V
             Log("[osd] stats sources open: nvml load %.1f ms, init %.1f ms", double(r.nvmlLoadMs), double(r.nvmlInitMs));
     }
     const double now = NowMs();
-    if (now >= sc.osdNextMs) {
+    if (!repaint) {
+        // Nothing to draw until the real frame has painted once.
+    } else if (now >= sc.osdNextMs) {
         sc.osdNextMs = now + 250.0;
         sc.osdGraphNextMs = now + 50.0;
         sc.osd->SetLines(OsdLines(dc, sc, now));
@@ -3831,7 +3836,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
             label->Record(sc.genCb, sc.images[index], fade);
         }
     }
-    RecordOsd(dc, sc, sc.genCb, sc.images[index]);
+    RecordOsd(dc, sc, sc.genCb, sc.images[index], /*repaint=*/false);
     dc->vkEndCommandBuffer(sc.genCb);
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };

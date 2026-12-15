@@ -41,6 +41,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   glowing green line under it; a warm glow joins behind NEW BUILD while one is offered.
 
 ### Fixed
+- Flicker with frame generation and the OSD on: the OSD's text and graph were painted (on the CPU, every
+  50 ms) inside whichever present came next, mostly a generated frame on the present thread, which then
+  went out a few ms late, a regular judder. Only the real frame's present paints now; generated frames
+  draw the picture painted last.
 - Frame generation started with the helper while it was off (the in-game key) was built for 2x whatever
   mode was chosen, and the key turned it back on at 2x. The last mode that was on is now remembered
   (`set_frame_generation_last`, shared memory v31): the helper builds for it and the key goes back to it.
