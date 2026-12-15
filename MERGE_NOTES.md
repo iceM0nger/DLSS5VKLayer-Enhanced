@@ -1171,3 +1171,23 @@ The first 4x test showed "24 + 24 FG" against 44 fps with FG off, and the helper
   steps are anchored on the first frame (first + k * step), and the staging buffer has a part per slot:
   slot k+1 is copied in right after slot k is presented (genPrepared), before the wait for its turn.
 
+## Frame generation after the answer: the pipelined helper (2026-12-15)
+
+Test before it (2x, Atomic Heart, shared memory): 30 + 30 = 61, against 42 with FG off. The layer's
+"compose+helper" was 19-21 ms a frame: the game's present waited for the model and frame generation both.
+- Protocol v32: genLater (layer -> helper, per request), genResp (helper -> layer), layerGenUsed (layer ->
+  helper). Offsets 2140 / 2144 / 2148, header 2152.
+- Helper: ProcessFrame skips MfgStep when MfgEnabled and genLater == 1 and keeps the frame (ns.lateFrame).
+  The loop stores seq_resp, then FinishLateGen: MfgStep, a wait (40 ms at most) for layerGenUsed ==
+  lastOffered, then the dma-buf export (RecordGenExport, the block that used to sit inside the answer's
+  submit, now a function both use) or the shared-memory readback, genW/H/Count/Where, genReq, a release
+  fence, genResp.
+- Layer: PresentInner decides mayDefer up front (thread on, one swapchain, FG wanted, a copyable pNext
+  chain) and waits for the thread only to take the queued job (all of it when not deferring, and before a
+  deferred-but-not-queued real present). ProcessPresent stores genLater, lets go of the game's lock
+  (dc->gameLock) around ShmProcessFrame, and records genLaterReq instead of picking up. The thread
+  waits (100 ms at most) for genResp, picks the frames up (PickUpGenerated, the old pickup as a function),
+  shows them, waits the last copy's fence on the dma-buf route, stores layerGenUsed, then presents the real
+  frame. Two jobs may be in flight: jobQueued / jobRunning.
+- Checked: layer, composition, shmctl, window and helper compile with only the old diagnostics. Not run.
+

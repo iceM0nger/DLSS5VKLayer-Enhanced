@@ -8,6 +8,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Added
+- **Frame generation runs beside the game, not in its frame.** The helper now hands the real frame back
+  as soon as the model is done and makes the generated frames afterwards, while the game already works on
+  its next frame; the layer's present thread waits for them and shows them. Before, every frame waited for
+  the model and frame generation together (about 20 ms in Atomic Heart, 42 fps off, 30 + 30 at 2x).
+  The game's present also no longer waits for the previous set to finish, only for the thread to take it,
+  and lets go of the layer's lock while it waits for the helper, so the generated frames keep their steps.
+  Shared memory v32 (`genLater`, `genResp`, `layerGenUsed`): rebuild everything together.
 - **Frame generation no longer slows the game down.** The generated frames and the real frame now go
   out from a present thread of the layer's own, each at its step of the game's frame time, and the game's
   present returns at once. Before, the game waited out the spacing on its own thread, which cost it about

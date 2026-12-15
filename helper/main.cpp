@@ -1451,6 +1451,12 @@ struct NeuralState {
     // stacked top to bottom (frame k at row k * h), so all of them cross to the layer (v30).
     GpuImage fgStack{};
     uint32_t fgStacked = 0;  // how many frames this real frame left in fgStack (0: one, in fgInterp)
+    // v32, frame generation after the answer (the layer's genLater): the frame it starts from, kept by
+    // ProcessFrame for FinishLateGen, and the last request whose generated frames went to the layer.
+    bool lateGen = false;
+    GpuImage* lateFrame = nullptr;
+    uint32_t lateW = 0, lateH = 0;
+    uint32_t lastOffered = 0;
     // Full-size inputs: frame generation is built large and never released, and every image it is given
     // has to be that size (a smaller one was refused with InvalidParameter), and so does the subrect
     // ("input color extent size doesn't match the dimensions used to create the feature"). Each frame and
@@ -3260,6 +3266,141 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
     return !resetEval;
 }
 
+// The generated frames (genSrc: w x h*genCount) into the image the layer imported, recorded on cb, when the
+// layer holds the image the helper exported. False: they take the shared-memory route instead.
+static bool RecordGenExport(NeuralState& ns, ShmMap& shm, VkCommandBuffer cb, GpuImage& genSrc, uint32_t w,
+                            uint32_t h, uint32_t genCount) {
+    // Its corner of the frame generation surface is this frame's size.
+    // Windows: in the swapchain's usual channel order (BGRA), so the layer can put it on screen with a
+    // plain copy. A blit on the game's queue, into its swapchain, froze Doom Eternal; the conversion
+    // is done here, on this process's own queue, instead.
+    const VkFormat genFmt = Win32Exchange() ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    // 3x-6x: the whole stack, genCount frames of w x h, top to bottom (published before the image,
+    // whose size depends on it).
+    shm.hdr->genCount.store(genCount);
+    const bool genOutOk = EnsureGenOut(ns.vk, shm.hdr, w, h * genCount, genFmt);
+    {
+        // Once per change: why a generated frame does or does not take the GPU-to-GPU path.
+        static uint32_t lastState = ~0u;
+        const uint32_t layerSeq = shm.hdr->layerGenSeq.load();
+        const uint32_t state = 1u | (genOutOk ? 2u : 0u) |
+                               (layerSeq == ns.vk.genSeq ? 4u : 0u) | (layerSeq ? 8u : 0u);
+        if (state != lastState) {
+            lastState = state;
+            Log("[mfg] generated frame path: image %s, layer holds seq %u, helper seq %u -> %s",
+                genOutOk ? "exported" : "NOT exported", layerSeq, ns.vk.genSeq,
+                genOutOk && layerSeq == ns.vk.genSeq ? "GPU to GPU" : "shared memory");
+        }
+    }
+    if (genOutOk && shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
+        VkAccessFlags gA;
+        VkPipelineStageFlags gS;
+        SrcAccessForLayout(genSrc.layout, &gA, &gS);
+        TransitionImage(ns.vk, cb, genSrc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gA,
+                        VK_ACCESS_TRANSFER_READ_BIT, gS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageMemoryBarrier gacq{};
+        gacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        gacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        gacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        gacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        gacq.srcQueueFamilyIndex = XferQueueFamily();
+        gacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        gacq.image = ns.vk.genOut.image;
+        gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &gacq);
+        if (ns.vk.genOut.format == genSrc.format) {
+            VkImageCopy gcp{};
+            gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gcp.extent = { w, h * genCount, 1 };
+            vkCmdCopyImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
+        } else {
+            // Same size, other channel order: a blit converts it.
+            VkImageBlit gb{};
+            gb.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gb.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            gb.srcOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
+            gb.dstOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
+            vkCmdBlitImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gb, VK_FILTER_NEAREST);
+        }
+        VkImageMemoryBarrier grel{};
+        grel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        grel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        grel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        grel.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        grel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        grel.dstQueueFamilyIndex = XferQueueFamily();
+        grel.image = ns.vk.genOut.image;
+        grel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &grel);
+        ns.vk.genOut.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        return true;
+    }
+    return false;
+}
+
+// v32: frame generation for request `req`, after its answer went back (ProcessFrame left the frame in
+// ns.lateFrame). The same two routes as with the answer -- the image the layer imported, or the shared-memory
+// region -- then genReq and, last, genResp, which the layer's present thread is waiting for.
+static void FinishLateGen(NeuralState& ns, ShmMap& shm, uint32_t req) {
+    GpuImage* frame = ns.lateFrame;
+    ns.lateGen = false;
+    ns.lateFrame = nullptr;
+    const uint32_t w = ns.lateW, h = ns.lateH;
+    bool generated = false;
+    if (frame && MfgEnabled()) {
+        Stage("frame generation (after the answer)");
+        generated = MfgStep(ns, *frame);
+    }
+    const uint32_t genCount = generated && ns.fgStacked > 1 ? std::min<uint32_t>(ns.fgStacked, kMaxGenFrames) : 1u;
+    GpuImage& genSrc = genCount > 1 ? ns.fgStack : ns.fgInterp;
+    // The layer may still be copying the previous ones out of the same image or region.
+    if (generated && ns.lastOffered) {
+        Stage("frame generation: waiting for the layer to take the previous frames");
+        const double until = NowMs() + 40.0;
+        while (shm.hdr->layerGenUsed.load() != ns.lastOffered && NowMs() < until && !shm.hdr->quit.load())
+            Sleep(0);
+        static int late = 0;
+        if (shm.hdr->layerGenUsed.load() != ns.lastOffered && late++ < 5)
+            Log("[mfg] the layer had not taken request %u's generated frames after 40 ms (it says %u); writing "
+                "over them", ns.lastOffered, shm.hdr->layerGenUsed.load());
+    }
+    bool genReady = false;
+    uint32_t genWhere = 0;
+    const bool fdPath = ns.vk.answerSeq != 0 && shm.hdr->layerAnswerSeq.load() == ns.vk.answerSeq;
+    if (generated && fdPath && BeginCmd(ns.vk.cmdScratch)) {
+        Stage("frame generation: generated frames to the layer's image");
+        const bool recorded = RecordGenExport(ns, shm, ns.vk.cmdScratch, genSrc, w, h, genCount);
+        if (SubmitAndWait(ns.vk, ns.vk.cmdScratch) && recorded) {
+            genReady = true;
+            genWhere = 1;
+        }
+    }
+    if (generated && !genReady && shm.hdr->layerGenShm.load() && shm.genPixels &&
+        size_t(w) * h * genCount * 4 <= kGenRegion) {
+        Stage("frame generation: generated frames to shared memory");
+        if (const uint8_t* g = MfgReadback(ns, genSrc, w, h * genCount)) {
+            std::memcpy(shm.genPixels, g, size_t(w) * h * genCount * 4);
+            genReady = true;
+            genWhere = 2;
+        }
+    }
+    shm.hdr->genWhere.store(genWhere);
+    shm.hdr->genW.store(w);
+    shm.hdr->genH.store(h);
+    shm.hdr->genCount.store(genCount);
+    shm.hdr->genReq.store(genReady ? req : 0u);
+    if (genReady) ns.lastOffered = req;
+    // The frames (written by the GPU into the imported image, or by the memcpy) before the number that
+    // announces them; pairs with the layer's acquire on genResp.
+    std::atomic_thread_fence(std::memory_order_release);
+    shm.hdr->genResp.store(req);
+}
+
 static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     uint32_t w = shm.hdr->width.load(), h = shm.hdr->height.load();
     if (!w || !h || w > kMaxW || h > kMaxH) return false;
@@ -3534,8 +3675,20 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     }
 
     // Frame generation, between this answer and the previous one (DLSSNR_MFG=1 or fgMode 1).
+    // v32: when the layer's present thread waits for them (genLater), the generated frames are made after
+    // the answer has gone back (FinishLateGen), so the game is not held for them.
     bool generated = false;
-    if (MfgEnabled()) {
+    ns.lateGen = MfgEnabled() && shm.hdr->genLater.load() == 1;
+    ns.lateFrame = ns.lateGen ? last : nullptr;
+    ns.lateW = w;
+    ns.lateH = h;
+    if (ns.lateGen) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            Log("[mfg] frame generation runs after the answer: the game's present is not held for it");
+        }
+    } else if (MfgEnabled()) {
         Stage("frame generation");
         generated = MfgStep(ns, *last);
     } else if (ns.fgReady) {
@@ -3614,76 +3767,8 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         ns.vk.answerOut.layout = VK_IMAGE_LAYOUT_UNDEFINED;
 
         // The generated frame, in the same submit and handed over the same way, when the layer holds
-        // the image it goes into. Its corner of the frame generation surface is this frame's size.
-        // Windows: in the swapchain's usual channel order (BGRA), so the layer can put it on screen with a
-        // plain copy. A blit on the game's queue, into its swapchain, froze Doom Eternal; the conversion
-        // is done here, on this process's own queue, instead.
-        const VkFormat genFmt = Win32Exchange() ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
-        // 3x-6x: the whole stack, genCount frames of w x h, top to bottom (published before the image,
-        // whose size depends on it).
-        shm.hdr->genCount.store(genCount);
-        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h * genCount, genFmt);
-        {
-            // Once per change: why a generated frame does or does not take the GPU-to-GPU path.
-            static uint32_t lastState = ~0u;
-            const uint32_t layerSeq = shm.hdr->layerGenSeq.load();
-            const uint32_t state = (generated ? 1u : 0u) | (genOutOk ? 2u : 0u) |
-                                   (layerSeq == ns.vk.genSeq ? 4u : 0u) | (layerSeq ? 8u : 0u);
-            if (generated && state != lastState) {
-                lastState = state;
-                Log("[mfg] generated frame path: image %s, layer holds seq %u, helper seq %u -> %s",
-                    genOutOk ? "exported" : "NOT exported", layerSeq, ns.vk.genSeq,
-                    genOutOk && layerSeq == ns.vk.genSeq ? "GPU to GPU" : "shared memory");
-            }
-        }
-        if (genOutOk && shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
-            VkAccessFlags gA;
-            VkPipelineStageFlags gS;
-            SrcAccessForLayout(genSrc.layout, &gA, &gS);
-            TransitionImage(ns.vk, cb, genSrc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gA,
-                            VK_ACCESS_TRANSFER_READ_BIT, gS, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkImageMemoryBarrier gacq{};
-            gacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            gacq.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            gacq.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            gacq.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            gacq.srcQueueFamilyIndex = XferQueueFamily();
-            gacq.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            gacq.image = ns.vk.genOut.image;
-            gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                                 nullptr, 0, nullptr, 1, &gacq);
-            if (ns.vk.genOut.format == genSrc.format) {
-                VkImageCopy gcp{};
-                gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gcp.extent = { w, h * genCount, 1 };
-                vkCmdCopyImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
-            } else {
-                // Same size, other channel order: a blit converts it.
-                VkImageBlit gb{};
-                gb.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gb.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gb.srcOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
-                gb.dstOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
-                vkCmdBlitImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gb, VK_FILTER_NEAREST);
-            }
-            VkImageMemoryBarrier grel{};
-            grel.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            grel.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            grel.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            grel.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            grel.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            grel.dstQueueFamilyIndex = XferQueueFamily();
-            grel.image = ns.vk.genOut.image;
-            grel.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                                 nullptr, 0, nullptr, 1, &grel);
-            ns.vk.genOut.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            genReady = true;
-        }
+        // the image it goes into.
+        if (generated && RecordGenExport(ns, shm, cb, genSrc, w, h, genCount)) genReady = true;
         if (!SubmitAndWait(ns.vk, cb)) return false;
     } else {
         if (!ReadbackPixels(ns.vk, *last, bytes)) return false;
@@ -3897,6 +3982,13 @@ int main() {
         std::atomic_thread_fence(std::memory_order_release);
         shm.hdr->seq_resp.store(req);
         lastReq = req;
+        // v32: the game has its answer; now the generated frames its present thread waits for.
+        if (ns.lateGen) {
+            if (!ok) ns.lateFrame = nullptr;  // none: genResp still says so
+            gStageReq.store(req);
+            FinishLateGen(ns, shm, req);
+            gStageReq.store(0);
+        }
         if (ns.ngx.disabled) {
             shm.hdr->quit.store(1);
             break;

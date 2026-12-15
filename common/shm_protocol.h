@@ -58,7 +58,8 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // the generated frames' region doubled (kGenRegion) so five 4K frames fit.
 // v31: fgLastOn (the last frame generation mode that was on, so a helper started with it off still builds
 // for it, and the in-game key turns it back on at it) appended after genCount.
-static constexpr uint32_t kShmVersion = 31;
+// v32: genLater, genResp, layerGenUsed (frame generation after the answer, so the game does not wait for it).
+static constexpr uint32_t kShmVersion = 32;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -692,6 +693,17 @@ struct ShmHeader {
     // helper builds frame generation for fgMode, or this when fgMode is 0 at its start, so switching it
     // on later (the in-game key, which also goes back to this) gets the multiple that was chosen.
     std::atomic<uint32_t> fgLastOn;
+
+    // Frame generation after the answer (v32). The layer sets genLater to 1 before a request whose
+    // generated frames its present thread will wait for; the helper then answers first (seq_resp) and
+    // generates afterwards, so the game's present is not held for it. When that is done the helper
+    // stores genW/genH/genCount/genWhere and genReq as before (genReq = the request, or 0 when there are
+    // none), then genResp = the request. The layer stores layerGenUsed = the request once it no longer
+    // reads that request's generated frames (all copied out); the helper waits for it, briefly, before
+    // it writes the next ones over them. genLater 0: everything as before v32.
+    std::atomic<uint32_t> genLater;
+    std::atomic<uint32_t> genResp;
+    std::atomic<uint32_t> layerGenUsed;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -707,7 +719,9 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2140, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2152, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, layerGenUsed) == 2148, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, genLater) == 2140, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, fgLastOn) == 2136, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, genCount) == 2132, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, passUpKey) == 2124, "layout changed -- bump kShmVersion");

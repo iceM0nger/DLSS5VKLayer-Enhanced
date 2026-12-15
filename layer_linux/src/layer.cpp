@@ -827,7 +827,11 @@ struct SwapchainState {
     // 3x-6x (v30): how many it came with, and where they are: 1 the imported image (stacked), 2 the
     // shared-memory region (genPx, genW x genH each, stacked). Each present picks one (GenPrepare).
     uint32_t genCount = 0;
-    uint32_t genPrepared = 0;  // slot + 1 whose frame is already in the staging buffer (shared-memory route)
+    uint32_t genPrepared = 0;
+    // v32: this present's generated frames are left to the present thread (the helper makes them after
+    // the answer); genLaterReq is the request they belong to, 0 when none was sent.
+    bool deferGen = false;
+    uint32_t genLaterReq = 0;  // slot + 1 whose frame is already in the staging buffer (shared-memory route)
     uint32_t genWhere = 0;
     const uint8_t* genPx = nullptr;
     uint32_t genW = 0, genH = 0;
@@ -941,6 +945,7 @@ struct DeviceChain {
         uint32_t imageIndex = 0;
         VkImage real = VK_NULL_HANDLE;
         uint32_t total = 0;          // generated frames
+        uint32_t genReq = 0;         // v32: the request whose generated frames the thread waits for
         // What the game's present carried, copied (see CopyPresentChain).
         VkStructureType idType{};
         uint64_t presentId = 0;
@@ -954,13 +959,17 @@ struct DeviceChain {
     std::thread presentThread;
     std::mutex jobMutex;
     std::condition_variable jobCv;
-    bool jobPending = false;     // a job is queued or running (under jobMutex)
+    // The game's present holds `lock` from start to end; this is that lock, so ProcessPresent can let go of
+    // it while it only waits for the helper's answer, and the present thread can show frames meanwhile.
+    std::unique_lock<std::mutex>* gameLock = nullptr;
+    bool jobQueued = false;      // a job waits for the thread (under jobMutex)
+    bool jobRunning = false;     // the thread is showing one (under jobMutex)
     bool presentRun = true;      // under jobMutex
     PresentJob job;
     VkResult asyncResult = VK_SUCCESS;  // the last deferred real present's result, handed to the game next
 };
 static bool AsyncPresentEnabled();
-static double WaitPresentJob(DeviceChain* dc);
+static double WaitPresentJob(DeviceChain* dc, bool all);
 static void StopPresentThread(DeviceChain* dc);
 
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
@@ -2360,7 +2369,7 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         if (it != g_devices.end()) dc = it->second;
     }
     if (!dc) return;
-    WaitPresentJob(dc);  // the present thread may be showing frames on it
+    WaitPresentJob(dc, true);  // the present thread may be showing frames on it
     ReleasePrimary(device, swapchain);
     LifecycleGuard lifecycle(dc);
     std::unique_lock<std::mutex> lk(dc->lock);
@@ -3374,10 +3383,21 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     const double tCapture = time ? NowMs() : 0.0;
 
     // ---- the round trip ----
+    // v32: whether the helper answers first and makes the generated frames afterwards.
+    if (dc->shm.hdr) dc->shm.hdr->genLater.store(!repaint && sc.deferGen ? 1u : 0u);
     Stage(g_stPresent, "waiting for the helper's answer");
-    if (!ShmProcessFrame(dc->shm, sc.comp->ModelWidth(), sc.comp->ModelHeight(), sc.comp->ModelBytes(),
-                         sc.comp->ProxyPixels(), sc.comp->ModelPixels(), sc.comp->ProxyActive(),
-                         answerViaFd, sc.comp->HdrProxyActive())) {
+    // The game's present lets go of the layer lock for the wait (only touched here: shared memory, and
+    // the proxy and model buffers the present thread never reads), so the thread's frames keep their steps.
+    std::unique_lock<std::mutex>* gl = !repaint && dc->presentThread.joinable() ? dc->gameLock : nullptr;
+    const bool released = gl && gl->owns_lock();
+    if (released) gl->unlock();
+    const bool answered = ShmProcessFrame(dc->shm, sc.comp->ModelWidth(), sc.comp->ModelHeight(),
+                                          sc.comp->ModelBytes(), sc.comp->ProxyPixels(), sc.comp->ModelPixels(),
+                                          sc.comp->ProxyActive(), answerViaFd, sc.comp->HdrProxyActive());
+    if (released) gl->lock();
+    if (!answered && !repaint && sc.deferGen && dc->shm.hdr)
+        dc->shm.hdr->layerGenUsed.store(dc->shm.hdr->seq_req.load());  // nothing of this request is read
+    if (!answered) {
         // Fail-open. Leg 1 already put the image back in PRESENT_SRC_KHR, so the original frame is
         // what gets presented and nothing else is owed.
         return false;
@@ -3385,7 +3405,10 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
     sc.comp->MarkModelFrame();
     const double tHelper = time ? NowMs() : 0.0;
     // Did the answer bring a frame to show before this one? genReq names the request it belongs to.
-    if (!repaint && dc->shm.hdr) {
+    // v32: with deferGen the helper makes them after the answer, and the present thread picks them up.
+    if (!repaint && dc->shm.hdr && sc.deferGen) {
+        sc.genLaterReq = dc->shm.hdr->seq_req.load();
+    } else if (!repaint && dc->shm.hdr) {
         ShmHeader* hdr = dc->shm.hdr;
         const uint32_t gr = hdr->genReq.load();
         if (gr != 0 && gr == hdr->seq_req.load()) {
@@ -3970,14 +3993,50 @@ static bool CopyPresentChain(const VkPresentInfoKHR* pi, DeviceChain::PresentJob
     return true;
 }
 
-// Waits for the previous job (generated frames and the real frame on screen). Returns how long it waited.
-static double WaitPresentJob(DeviceChain* dc) {
+// Waits until the present thread has taken the queued job (all = false: the game's present, which may
+// queue the next one while the thread still shows this one), or has finished everything (all = true: a
+// present on the old path, whose real frame must come after the thread's, and the swapchain and device
+// going away). Returns how long it waited.
+static double WaitPresentJob(DeviceChain* dc, bool all) {
     std::unique_lock<std::mutex> jl(dc->jobMutex);
-    if (!dc->jobPending) return 0.0;
+    if (!dc->jobQueued && (!all || !dc->jobRunning)) return 0.0;
     const double t0 = NowMs();
-    Stage(g_stPresent, "waiting for the previous frame's generated frames");
-    dc->jobCv.wait(jl, [dc] { return !dc->jobPending; });
+    Stage(g_stPresent, all ? "waiting for the present thread to finish" : "waiting for the present thread");
+    dc->jobCv.wait(jl, [dc, all] { return !dc->jobQueued && (!all || !dc->jobRunning); });
     return NowMs() - t0;
+}
+
+// Where the helper put request `req`'s generated frames (the imported image or the shared-memory region),
+// into sc for PresentGenerated. Under dc->lock. False: none for that request.
+static bool PickUpGenerated(DeviceChain* dc, SwapchainState& sc, uint32_t req) {
+    ShmHeader* hdr = dc->shm.hdr;
+    sc.genReady = false;
+    sc.genCount = 0;
+    sc.genWhere = 0;
+    if (!hdr || !sc.comp) return false;
+    const uint32_t gr = hdr->genReq.load();
+    if (gr == 0 || gr != req) return false;
+    const uint32_t where = hdr->genWhere.load();
+    const uint32_t count = std::max(1u, std::min(hdr->genCount.load(), kMaxGenFrames));
+    if (where == 1 && hdr->layerGenSeq.load() != 0) {
+        // The stack in the imported image; a stale one (other row count) shows nothing.
+        if (sc.comp->GeneratedRows() == count && sc.comp->UseImportedGenerated(0)) {
+            sc.genReady = true;
+            sc.genCount = count;
+        }
+    } else if (where == 2 && hdr->layerGenShm.load()) {
+        const uint32_t gw = hdr->genW.load(), gh = hdr->genH.load();
+        const size_t bytes = size_t(gw) * gh * 4 * count;
+        if (gw && gh && ShmMapGen(dc->shm, bytes)) {
+            sc.genReady = true;
+            sc.genCount = count;
+            sc.genPx = dc->shm.genPixels;
+            sc.genW = gw;
+            sc.genH = gh;
+        }
+    }
+    sc.genWhere = sc.genReady ? where : 0;
+    return sc.genReady;
 }
 
 static void PresentThreadMain(DeviceChain* dc) {
@@ -3985,14 +4044,35 @@ static void PresentThreadMain(DeviceChain* dc) {
         DeviceChain::PresentJob job;
         {
             std::unique_lock<std::mutex> jl(dc->jobMutex);
-            dc->jobCv.wait(jl, [dc] { return dc->jobPending || !dc->presentRun; });
-            if (!dc->jobPending) return;  // stopped, nothing queued
+            dc->jobCv.wait(jl, [dc] { return dc->jobQueued || !dc->presentRun; });
+            if (!dc->jobQueued) return;  // stopped, nothing queued
             job = dc->job;
+            dc->jobQueued = false;
+            dc->jobRunning = true;
         }
+        dc->jobCv.notify_all();  // the game's present may queue the next job now
         SwapchainState& sc = *job.sc;
+        ShmHeader* hdr = dc->shm.hdr;
+        // v32: the helper makes the generated frames after the answer. Wait for them here, on this thread:
+        // the game is already on its next frame.
+        bool have = false;
+        if (job.genReq && hdr) {
+            Stage(g_stPresent, "present thread: waiting for the generated frames");
+            const double until = NowMs() + 100.0;
+            while (int32_t(hdr->genResp.load(std::memory_order_acquire) - job.genReq) < 0 && NowMs() < until)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            std::lock_guard<std::mutex> lk(dc->lock);
+            have = hdr->genResp.load() == job.genReq && PickUpGenerated(dc, sc, job.genReq);
+            job.total = have ? sc.genCount : 0;
+            static int missed = 0;
+            if (hdr->genResp.load() != job.genReq && missed++ < 5)
+                Log("[mfg] the generated frames for request %u did not come in 100 ms; the real frame goes out "
+                    "alone", job.genReq);
+        }
         // The generated frames, each at its step; then the real one. The steps are counted from the first
         // frame, not from when the one before went out, so a late frame does not push the rest (and the
-        // real one, and the game waiting on it) back.
+        // real one) back.
         double next = 0.0, first = 0.0, step = 0.0;
         {
             std::lock_guard<std::mutex> lk(dc->lock);
@@ -4020,6 +4100,18 @@ static void PresentThreadMain(DeviceChain* dc) {
                 step = std::max(0.0, after - NowMs());
             }
             next = after > 0.0 ? first + double(k) * step : 0.0;
+        }
+        // Done with this request's generated frames once the last copy out of them has run (the
+        // shared-memory route copied them all into the staging buffer already): the helper may write the
+        // next ones.
+        if (job.genReq && hdr) {
+            VkFence fence = VK_NULL_HANDLE;
+            {
+                std::lock_guard<std::mutex> lk(dc->lock);
+                if (sc.genPending && sc.genWhere == 1) fence = sc.genFence;
+            }
+            if (fence) dc->vkWaitForFences(dc->self, 1, &fence, VK_TRUE, 50ull * 1000ull * 1000ull);
+            hdr->layerGenUsed.store(job.genReq);
         }
         const double holdFrom = NowMs();
         if (next > 0.0) SleepUntilMs(next);
@@ -4050,7 +4142,7 @@ static void PresentThreadMain(DeviceChain* dc) {
         {
             std::lock_guard<std::mutex> jl(dc->jobMutex);
             if (r != VK_SUCCESS) dc->asyncResult = r;
-            dc->jobPending = false;
+            dc->jobRunning = false;
         }
         dc->presentsInFlight.fetch_sub(1, std::memory_order_relaxed);
         dc->jobCv.notify_all();
@@ -4154,18 +4246,21 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
         }
     } slowPresent{enterMs, dc};
 
-    // Frame generation's present thread: the previous frame's generated frames and real frame first (they
-    // use the shared state this present is about to refill). Usually long done; a wait here means the game
-    // outran the screen. Left out of the measured frame interval, like the old hold.
+    // Frame generation's present thread. This present may leave its generated frames and its real frame
+    // to it (mayDefer): then it only waits for the thread to have taken the job before -- the thread may
+    // still be showing that one while the game goes on. Otherwise its real frame comes after everything
+    // the thread has, so it waits for all of it. Left out of the measured frame interval, like the old hold.
+    DeviceChain::PresentJob asyncJob;
+    bool asyncQueued = false;
+    const bool mayDefer = AsyncPresentEnabled() && pPresentInfo->swapchainCount == 1 && LayerEnabled() &&
+                          !dc->inert && FrameGenWanted(dc) && CopyPresentChain(pPresentInfo, asyncJob);
     VkResult asyncPrev = VK_SUCCESS;
     if (dc->presentThread.joinable()) {
-        dc->lastExtraMs += WaitPresentJob(dc);
+        dc->lastExtraMs += WaitPresentJob(dc, !mayDefer);
         std::lock_guard<std::mutex> jl(dc->jobMutex);
         asyncPrev = dc->asyncResult;
         dc->asyncResult = VK_SUCCESS;
     }
-    DeviceChain::PresentJob asyncJob;
-    bool asyncQueued = false;
 
     // Whether this call's wait semaphores have already been consumed by a submit of ours. They are
     // handed to the first swapchain we actually process; every path after that presents with none,
@@ -4259,26 +4354,33 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             bool submittedWaits = false;
             CountPresent(dc, sc);
             const double tCompose = NowMs();
+            sc.deferGen = mayDefer;
+            sc.genLaterReq = 0;
+            dc->gameLock = &lk;
             const bool composed = ProcessPresent(dc, sc, queue, sc.images[pPresentInfo->pImageIndices[i]],
                                                  waitCount, pPresentInfo->pWaitSemaphores,
                                                  /*repaint=*/false, &submittedWaits);
+            dc->gameLock = nullptr;
             if (FrameGenWanted(dc)) g_frameT[kTCompose] += NowMs() - tCompose;
             waitsConsumed = waitsConsumed || submittedWaits;
-            if (composed && sc.genReady && pPresentInfo->swapchainCount == 1 && AsyncPresentEnabled() &&
-                waitsConsumed && CopyPresentChain(pPresentInfo, asyncJob)) {
+            if (composed && sc.deferGen && sc.genLaterReq && waitsConsumed) {
                 // Handed to the present thread, with the real frame (see PresentThreadMain).
                 asyncJob.queue = queue;
                 asyncJob.swapchain = pPresentInfo->pSwapchains[i];
                 asyncJob.sc = &sc;
                 asyncJob.imageIndex = pPresentInfo->pImageIndices[i];
                 asyncJob.real = sc.images[pPresentInfo->pImageIndices[i]];
-                asyncJob.total = sc.genCount;
+                asyncJob.total = 0;  // the thread learns it with the frames
+                asyncJob.genReq = sc.genLaterReq;
                 asyncQueued = true;
                 static std::once_flag said;
                 std::call_once(said, [&] {
-                    Log("[mfg] generated frames and the real frame go out from the present thread (%u per real "
-                        "frame); the game's present returns at once", sc.genCount);
+                    Log("[mfg] generated frames and the real frame go out from the present thread, which waits "
+                        "for the helper's frames; the game's present returns at once");
                 });
+            } else if (sc.genLaterReq && dc->shm.hdr) {
+                // Asked for later, then not queued: nobody reads them, the helper may write over them.
+                dc->shm.hdr->layerGenUsed.store(sc.genLaterReq);
             } else if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
                 extraFromMs = NowMs();
                 bool shown = false;
@@ -4332,7 +4434,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
         {
             std::lock_guard<std::mutex> jl(dc->jobMutex);
             dc->job = asyncJob;
-            dc->jobPending = true;
+            dc->jobQueued = true;
         }
         dc->presentsInFlight.fetch_add(1, std::memory_order_relaxed);  // the repaint keeps away until it is done
         dc->jobCv.notify_all();
@@ -4383,6 +4485,13 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
     if (extraFromMs > 0.0) {
         g_frameT[kTHold] += NowMs() - tHold;
         dc->lastExtraMs = NowMs() - extraFromMs;
+    }
+    // A present that was to go to the thread and did not: after everything the thread still has.
+    if (mayDefer && dc->presentThread.joinable()) {
+        const bool had = lk.owns_lock();
+        if (had) lk.unlock();
+        dc->lastExtraMs += WaitPresentJob(dc, true);
+        if (had) lk.lock();
     }
     Stage(g_stPresent, "driver present of the real frame");
     // pNext is carried through untouched: present ids, present timing and the rest belong to the
