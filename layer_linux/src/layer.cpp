@@ -1649,7 +1649,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_EnumeratePhysicalDevices(
 // Device hooks
 // ---------------------------------------------------------------------------
 // The in-game keys' labels (and the OSD), declared here for the idle repaint too.
-static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed);
+static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed,
+                            int only = 0);
 
 // Both declared here for the idle repaint, which draws a frame the application did not ask for.
 static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
@@ -2933,10 +2934,15 @@ static float ToggleFade(double now) {
 // the layer itself submitted for this frame. It takes the application's wait semaphores when nothing
 // before it did (neural rendering off), so the present then goes out with none, as on the composed
 // path.
-static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed) {
-    const float fade = ToggleFade(NowMs());
+// only: 0 the label and the OSD, 1 the label alone, 2 the OSD alone. A frame the present thread shows gets
+// its OSD there (2), right before it goes out after its generated frames: drawn here, on the game's thread,
+// it came out newer than on the generated frames shown before it, and the OSD swapped between the two
+// every frame.
+static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed,
+                            int only) {
+    const float fade = only == 2 ? 0.0f : ToggleFade(NowMs());
     // The OSD rides this submit too: it goes on every presented frame, composed or not.
-    const bool osd = OsdShown(dc);
+    const bool osd = only != 1 && OsdShown(dc);
     if (fade <= 0.0f && !osd) return;
     VkDevice d = dc->self;
     for (uint32_t i = 0; i < pi->swapchainCount; ++i) {
@@ -4118,6 +4124,16 @@ static void PresentThreadMain(DeviceChain* dc) {
             if (fence) dc->vkWaitForFences(dc->self, 1, &fence, VK_TRUE, 50ull * 1000ull * 1000ull);
             hdr->layerGenUsed.store(job.genReq);
         }
+        {
+            // The OSD on the real frame, now, after the generated frames that came before it.
+            std::lock_guard<std::mutex> lk(dc->lock);
+            VkPresentInfoKHR opi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+            opi.swapchainCount = 1;
+            opi.pSwapchains = &job.swapchain;
+            opi.pImageIndices = &job.imageIndex;
+            bool noWaits = true;
+            DrawToggleLabel(dc, job.queue, &opi, &noWaits, 2);
+        }
         const double holdFrom = NowMs();
         if (next > 0.0) SleepUntilMs(next);
         VkResult r;
@@ -4431,7 +4447,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                     (unsigned long long)dc->framesPassedThrough);
             }
         }
-        DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
+        DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, asyncQueued ? 1 : 0);
     }
 
     if (asyncQueued) {

@@ -50,6 +50,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   50 ms) inside whichever present came next, mostly a generated frame on the present thread, which then
   went out a few ms late, a regular judder. Only the real frame's present paints now; generated frames
   draw the picture painted last.
+  With the helper pipelined the real frame's OSD was still drawn on the game's thread, while the present
+  thread was showing the frames before it, so the real frame got an older OSD than the generated frames
+  before it and the OSD swapped between two states every frame (worst at 2x). The present thread now
+  draws the real frame's OSD itself, right before it goes out.
 - Frame generation started with the helper while it was off (the in-game key) was built for 2x whatever
   mode was chosen, and the key turned it back on at 2x. The last mode that was on is now remembered
   (`set_frame_generation_last`, shared memory v31): the helper builds for it and the key goes back to it.

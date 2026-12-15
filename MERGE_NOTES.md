@@ -1206,4 +1206,11 @@ Test before it (2x, Atomic Heart, shared memory): 30 + 30 = 61, against 42 with 
   start it again once it is down. A toast says so.
 - Not covered: the helper after an NGX re-initialisation (a resize) keeps fgBuilt but has frame generation
   off until restarted.
+- Auto-restart confirmed (4x -> 2x: 36 + 36). Flicker with the OSD came back at 2x: DrawToggleLabel drew
+  (and painted) the OSD on the real frame from the game's present, which with the pipelined helper runs
+  while the thread still shows the previous set; the generated frames of set n used the panel painted for
+  real frame n+1, newer than real frame n's. DrawToggleLabel(only): the game's present draws only the label
+  for a deferred frame (1), and the thread draws the OSD on job.real (2) after the last generated frame,
+  before the hold. The skips in that run (42 and 33 at once) came with the helper restart and three sets
+  that missed the 100 ms wait.
 
