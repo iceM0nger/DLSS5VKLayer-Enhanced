@@ -7,6 +7,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- After **Update now** the NEW BUILD mark stayed, and every check after it waited two minutes and gave up:
+  the check's lock was passed on to the restarted helper, window and ENV_MOD, which kept it. The lock now
+  ends with each check. (Restart those three once to free a lock held from before.)
+
 ### Added
 - A new build shows outside the window too: the **tray icon blinks** between its normal look and a glowing one
   with a yellow badge (and asks for attention, so Plasma does not hide it), and the **taskbar** button gets a
