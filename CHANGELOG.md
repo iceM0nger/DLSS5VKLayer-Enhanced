@@ -17,8 +17,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   - the window writes `~/.config/dlssnr/settings-schema.json` as it starts: every setting it shows, with its
     page and section, title, help, kind, range or choices, the per-pass overrides, the defaults and the key names.
     ENV_MOD builds its editor from it, so a new setting shows up there without changing ENV_MOD.
-- Info page: an **ENV_MOD** section (read only) with the game ENV_MOD last started, its game profile, DLSS5
-  profile, how many of its own settings were applied, and when.
+- Info page: an **ENV_MOD** section (read only) with the game ENV_MOD started, its game profile, DLSS5
+  profile, how many of its own settings were applied, and when; shown only while that game runs
+  (`dlssnr-helper apply --pid PID`, which ENV_MOD passes), otherwise "no game running (last: ...)".
 
 ### Changed (frame generation 3x-6x, first part: a test)
 - Frame generation offers **3x, 4x, 5x and 6x** (RTX 50; NVIDIA's own ceiling is 6x). The helper builds NVIDIA's

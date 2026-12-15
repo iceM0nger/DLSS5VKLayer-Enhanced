@@ -2729,7 +2729,7 @@ void BuildInfo(GtkWidget* stack) {
     }
     {
         // Read only: ENV_MOD keeps the game profiles; this says which one set up the game.
-        Section s = AddSection(page, "ENV_MOD", "green", "The game profile ENV_MOD used for the last game it started.");
+        Section s = AddSection(page, "ENV_MOD", "green", "The game ENV_MOD started and the game profile it used, while that game runs.");
         LinuxOnly(s);
         I.envGame = InfoRow(s, "Game");
         I.envProfile = InfoRow(s, "Game profile");
@@ -2837,7 +2837,7 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
     if (I.envGame && !kNativeWindows) {
         // dlssnr-helper apply writes launcher-game.ini beside the shared memory each time ENV_MOD starts a game.
         bool ok = false;
-        std::string game, time, envProfile, dlss5, settings, fg;
+        std::string game, time, envProfile, dlss5, settings, fg, pid;
         for (const auto& kv : ReadIni(Dirname(A.shmPath) + "/launcher-game.ini", &ok)) {
             if (kv.first == "game") game = kv.second;
             else if (kv.first == "time") time = kv.second;
@@ -2845,9 +2845,14 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
             else if (kv.first == "dlss5_profile") dlss5 = kv.second;
             else if (kv.first == "settings") settings = kv.second;
             else if (kv.first == "fg") fg = kv.second;
+            else if (kv.first == "pid") pid = kv.second;
         }
-        if (!ok || game.empty()) {
-            SetText(I.envGame, "no game started through ENV_MOD since the last reboot");
+        // Running: the process env_mod-run handed over (it becomes the game) is still there. Files from
+        // before the pid was written cannot tell, so they count as ended.
+        const bool running = ok && !game.empty() && atoi(pid.c_str()) > 0 && Exists("/proc/" + pid);
+        if (!running) {
+            SetText(I.envGame, ok && !game.empty() ? "no game running through ENV_MOD (last: " + game + ")"
+                                                   : std::string("no game started through ENV_MOD since the last reboot"));
             for (GtkWidget* w : {I.envProfile, I.envDlss5, I.envSettings, I.envTime}) SetText(w, dash);
         } else {
             SetText(I.envGame, game);

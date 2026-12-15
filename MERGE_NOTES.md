@@ -1070,3 +1070,12 @@ The streaming limit comes with part 3.
   headers, shows the same 8 errors before and after the change, all inside GCC 16's libstdc++ (this shell's clang
   is older); none in the project's code.
 
+## Info -> ENV_MOD only while the game runs (2026-12-15)
+
+User: the section still showed Crimson Desert with no game running. launcher-game.ini only said which game
+was set up last. `dlssnr-helper apply --pid PID` now writes `pid=` (digits only); env_mod-run passes its own pid,
+which becomes the game's (it execs the game), and only when the installed helper's script knows `--pid)`, so a
+new ENV_MOD with an old helper still applies. The window shows the game while `/proc/PID` exists, else "no game
+running through ENV_MOD (last: NAME)"; a file without a pid counts as ended. If a launcher chain forks and
+exits, the pid ends early: ENV_MOD's exit watcher now logs that ("ended after N s").
+
