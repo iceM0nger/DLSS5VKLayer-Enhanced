@@ -10,6 +10,7 @@
 #include "shm_protocol.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <locale>
@@ -180,6 +181,32 @@ inline int RestoreSettingsFile(ShmHeader* hdr, const std::string& path) {
         hdr->tuningSeq.fetch_add(1);
     }
     return applied;
+}
+
+// The other way: the header's settings as the set_* lines of a config.ini or profile, in the same
+// form the window writes (a '.' decimal point whatever the locale, up to nine significant digits).
+// dlssnr-shmctl save uses it, so a launcher (ENV_MOD) can keep a game's settings without the window.
+inline std::string CfgFloatText(float f) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out.precision(9);
+    out << double(f);
+    return out.str();
+}
+
+inline std::string CfgSettingText(const SettingEntry& e, uint32_t raw) {
+    if (e.invert) return raw ? "0" : "1";
+    return e.isFloat ? CfgFloatText(BitsToFloat(raw)) : std::to_string(raw);
+}
+
+inline void WriteSettingsText(const ShmHeader* hdr, std::ostream& out) {
+    for (const SettingEntry& e : kSettings) out << e.key << "=" << CfgSettingText(e, (hdr->*e.field).load()) << "\n";
+    for (uint32_t p = 0; p < kMaxPasses; ++p)
+        for (const PassSettingEntry& e : kPassSettings) {
+            const uint32_t raw = (hdr->pass[p].*e.field).load();
+            out << "set_pass_" << p << "_" << e.suffix << "="
+                << (e.isFloat ? CfgFloatText(BitsToFloat(raw)) : std::to_string(raw)) << "\n";
+        }
 }
 
 }  // namespace dlssnr_cfg

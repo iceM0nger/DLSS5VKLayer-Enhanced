@@ -56,6 +56,7 @@
 #include <iterator>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 #include <string>
 #include <utility>
@@ -244,6 +245,7 @@ struct InfoLabels {
         *layerSays;
     GtkWidget *nr, *compare, *frameGen, *model, *mode, *passes, *evalMs, *uploadMs, *answers, *vram, *whitePoint;
     GtkWidget *runner, *binaries, *shm, *log, *version;
+    GtkWidget *envGame = nullptr, *envProfile = nullptr, *envDlss5 = nullptr, *envSettings = nullptr, *envTime = nullptr;
 };
 
 // The FPS counter: the layer's presented-frame counters sampled 4 times a second, averaged over the last
@@ -1524,6 +1526,46 @@ GtkWidget* Dim(const char* text, bool caption = false) {
     return l;
 }
 
+// ── the settings list, for ENV_MOD ──────────────────────────────────────────────────────────────
+// Every saved setting the window shows, recorded as its row is built: the config.ini key, where it sits
+// (page/section), its title and help, what kind of value it takes and the range or choices. Written to
+// settings-schema.json in the config folder each time the window starts, so ENV_MOD can give each game
+// profile an editor for all of it -- in-game keys included -- that follows this window without a second
+// list to keep in step. ENV_MOD only reads it.
+struct SchemaRow {
+    std::string key, section, title, help, kind;
+    double lo = 0, hi = 0, step = 0;
+    bool flip = false;   // the saved value is the inverse of the switch
+    uint32_t bit = 0;    // per-pass rows: the override bit
+    std::vector<std::string> options;
+};
+std::vector<SchemaRow> g_schema, g_passSchema;
+std::string g_schemaSection;  // "page/section" of the section being built
+
+void SchemaAdd(Field field, const char* kind, const char* title, const char* help, double lo = 0, double hi = 0,
+               double step = 0, const std::vector<const char*>* options = nullptr, bool guiInvert = false) {
+    const SettingEntry* e = nullptr;
+    for (const SettingEntry& x : kSettings)
+        if (x.field == field) e = &x;
+    if (!e) return;  // shown, but not a saved setting
+    for (const SchemaRow& r : g_schema)
+        if (r.key == e->key) return;  // the first place a setting appears is where it is described
+    SchemaRow r;
+    r.key = e->key;
+    r.section = g_schemaSection;
+    r.title = title ? title : "";
+    r.help = help ? help : "";
+    r.kind = kind;
+    r.lo = lo;
+    r.hi = hi;
+    r.step = step;
+    r.flip = guiInvert != e->invert;
+    if (options)
+        for (const char* o : *options)
+            if (o) r.options.push_back(o);
+    g_schema.push_back(std::move(r));
+}
+
 Section AddSection(GtkWidget* page, const char* title, const char* color, const char* description = nullptr) {
     GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     GtkWidget* head = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1554,6 +1596,7 @@ Section AddSection(GtkWidget* page, const char* title, const char* color, const 
     gtk_box_append(GTK_BOX(page), box);
     const char* pageName = static_cast<const char*>(g_object_get_data(G_OBJECT(page), "dlssnr-page"));
     const std::string key = std::string(pageName ? pageName : "?") + "/" + title;
+    g_schemaSection = key;
     // In Rearrange mode the title (and the description under it) take a row for the end of the section.
     layout::RegisterSectionHead(head, key);
     if (GtkWidget* d = gtk_widget_get_next_sibling(head); d && d != list) layout::RegisterSectionHead(d, key);
@@ -1635,6 +1678,7 @@ Bound* Push(Bound::Kind kind, Field field, Latch latch, bool invert, GtkWidget* 
 Bound* AddBool(Section& s, const char* title, Field field, const char* help, Latch latch = Live,
                bool invert = false) {
     GtkWidget* row = Append(s, Titled(adw_switch_row_new(), title, help));
+    SchemaAdd(field, "bool", title, help, 0, 1, 1, nullptr, invert);
     Bound* b = Push(Bound::Bool, field, latch, invert, row);
     g_signal_connect(row, "notify::active", G_CALLBACK(OnSwitch), b);
     return b;
@@ -1645,6 +1689,7 @@ Bound* AddSpin(Bound::Kind kind, Section& s, const char* title, Field field, dou
     GtkWidget* row = adw_spin_row_new_with_range(lo, hi, step);
     adw_spin_row_set_digits(ADW_SPIN_ROW(row), kind == Bound::Float ? (step < 0.01 ? 3u : 2u) : 0u);
     Append(s, Titled(row, title, help));
+    SchemaAdd(field, kind == Bound::Int ? "int" : kind == Bound::Float ? "float" : "percent", title, help, lo, hi, step);
     Bound* b = Push(kind, field, latch, false, row);
     g_signal_connect(row, "notify::value", G_CALLBACK(OnSpin), b);
     return b;
@@ -1680,6 +1725,7 @@ GtkWidget* ComboRow(const std::vector<const char*>& options) {
 Bound* AddChoice(Section& s, const char* title, Field field, const std::vector<const char*>& options,
                  const char* help, Latch latch = Live) {
     GtkWidget* row = Append(s, Titled(ComboRow(options), title, help));
+    SchemaAdd(field, "choice", title, help, 0, double(options.size()) - 1, 1, &options);
     Bound* b = Push(Bound::Choice, field, latch, false, row);
     g_signal_connect(row, "notify::selected", G_CALLBACK(OnCombo), b);
     return b;
@@ -2515,6 +2561,89 @@ void UpdateLogo() {
 
 void OnStyleDark(GObject*, GParamSpec*, gpointer) { UpdateLogo(); }
 
+std::string JsonStr(const std::string& v) {
+    std::string o = "\"";
+    for (unsigned char c : v) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\t') o += "\\t";
+        else if (c < 0x20) o += Fmt("\\u%04x", unsigned(c));
+        else o += char(c);
+    }
+    return o + "\"";
+}
+
+std::string JsonRow(const SchemaRow& r, bool pass) {
+    std::string o = "{\"" + std::string(pass ? "suffix" : "key") + "\":" + JsonStr(r.key) +
+                    ",\"section\":" + JsonStr(r.section) + ",\"title\":" + JsonStr(r.title) +
+                    ",\"help\":" + JsonStr(r.help) + ",\"kind\":" + JsonStr(r.kind) + ",\"min\":" +
+                    FloatText(float(r.lo)) + ",\"max\":" + FloatText(float(r.hi)) + ",\"step\":" +
+                    FloatText(float(r.step));
+    if (r.flip) o += ",\"flip\":true";
+    if (pass) o += ",\"bit\":" + std::to_string(r.bit);
+    if (!r.options.empty()) {
+        o += ",\"options\":[";
+        for (size_t i = 0; i < r.options.size(); ++i) o += (i ? "," : "") + JsonStr(r.options[i]);
+        o += "]";
+    }
+    return o + "}";
+}
+
+// settings-schema.json: see SchemaRow. Rewritten only when it changes.
+void WriteSchema() {
+    std::string o = "{\n\"version\":" + JsonStr(DLSSNR_VERSION) + ",\n\"shm_version\":" +
+                    std::to_string(kShmVersion) + ",\n\"max_passes\":" + std::to_string(kMaxPasses) +
+                    ",\n\"pass_key\":\"set_pass_{pass}_{suffix}\",\n\"settings\":[\n";
+    for (size_t i = 0; i < g_schema.size(); ++i) o += (i ? ",\n" : "") + JsonRow(g_schema[i], false);
+    o += "\n],\n\"pass_settings\":[\n";
+    for (size_t i = 0; i < g_passSchema.size(); ++i) o += (i ? ",\n" : "") + JsonRow(g_passSchema[i], true);
+    o += "\n],\n\"defaults\":{";
+    {
+        // The values a fresh header holds: what "Reset to default" in ENV_MOD goes back to.
+        void* mem = calloc(1, kHeaderBytes);
+        if (mem) {
+            ShmHeader* d = static_cast<ShmHeader*>(mem);
+            ShmInitDefaults(d);
+            std::ostringstream text;
+            dlssnr_cfg::WriteSettingsText(d, text);
+            free(mem);
+            std::istringstream in(text.str());
+            std::string line;
+            bool first = true;
+            while (std::getline(in, line)) {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                o += (first ? "" : ",") + JsonStr(line.substr(0, eq)) + ":" + JsonStr(line.substr(eq + 1));
+                first = false;
+            }
+        }
+    }
+    // A key binding is a Linux KEY_ code plus these bits; the names are the ones this window shows.
+    o += "},\n\"modifiers\":{\"Ctrl\":" + std::to_string(dlssnr::kModCtrl) + ",\"Alt\":" +
+         std::to_string(dlssnr::kModAlt) + ",\"Shift\":" + std::to_string(dlssnr::kModShift) + ",\"Super\":" +
+         std::to_string(dlssnr::kModSuper) + "},\n\"key_names\":{";
+    bool first = true;
+    for (uint32_t code = 1; code < 768; ++code) {
+        const char* n = dlssnr::BaseKeyNameFromCode(code);
+        if (!n || !strcmp(n, "?")) continue;
+        o += (first ? "" : ",") + JsonStr(std::to_string(code)) + ":" + JsonStr(n);
+        first = false;
+    }
+    o += "},\n\"gdk_aliases\":{\"PRINT\":\"SYSRQ\",\"PRIOR\":\"PAGEUP\",\"NEXT\":\"PAGEDOWN\",\"DEADGRAVE\":\"GRAVE\","
+         "\"BRACKETLEFT\":\"[\",\"BRACKETRIGHT\":\"]\",\"COMMA\":\",\",\"PERIOD\":\".\"}\n}\n";
+    const std::string path = ConfigDir() + "/settings-schema.json";
+    {
+        std::ifstream in(path);
+        std::stringstream old;
+        old << in.rdbuf();
+        if (in && old.str() == o) return;
+    }
+    MakeDirs(ConfigDir());
+    std::ofstream out(path, std::ios::trunc);
+    out << o;
+}
+
 void BuildInfo(GtkWidget* stack) {
     GtkWidget* page = AddPage(stack, "info", "Info", "dialog-information-symbolic");
     InfoLabels& I = A.info;
@@ -2597,6 +2726,16 @@ void BuildInfo(GtkWidget* stack) {
         // The build time, so a test build can be told from the one before it at a glance.
         SetText(InfoRow(s, "Version"), DLSSNR_PRODUCT " " DLSSNR_VERSION "  -  NEW BUILD " __DATE__ " " __TIME__ " UTC");
         I.version = InfoRow(s, "Protocol");
+    }
+    {
+        // Read only: ENV_MOD keeps the game profiles; this says which one set up the game.
+        Section s = AddSection(page, "ENV_MOD", "green", "The game profile ENV_MOD used for the last game it started.");
+        LinuxOnly(s);
+        I.envGame = InfoRow(s, "Game");
+        I.envProfile = InfoRow(s, "Game profile");
+        I.envDlss5 = InfoRow(s, "DLSS5 profile");
+        I.envSettings = InfoRow(s, "Game's own settings");
+        I.envTime = InfoRow(s, "Started");
     }
 }
 
@@ -2695,6 +2834,36 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
     SetText(I.shm, A.shmPath);
     SetText(I.log, A.logPath);
     SetText(I.version, h ? Fmt("shared memory v%u, this build v%u", h->version.load(), kShmVersion) : dash);
+    if (I.envGame && !kNativeWindows) {
+        // dlssnr-helper apply writes launcher-game.ini beside the shared memory each time ENV_MOD starts a game.
+        bool ok = false;
+        std::string game, time, envProfile, dlss5, settings, fg;
+        for (const auto& kv : ReadIni(Dirname(A.shmPath) + "/launcher-game.ini", &ok)) {
+            if (kv.first == "game") game = kv.second;
+            else if (kv.first == "time") time = kv.second;
+            else if (kv.first == "envmod_profile") envProfile = kv.second;
+            else if (kv.first == "dlss5_profile") dlss5 = kv.second;
+            else if (kv.first == "settings") settings = kv.second;
+            else if (kv.first == "fg") fg = kv.second;
+        }
+        if (!ok || game.empty()) {
+            SetText(I.envGame, "no game started through ENV_MOD since the last reboot");
+            for (GtkWidget* w : {I.envProfile, I.envDlss5, I.envSettings, I.envTime}) SetText(w, dash);
+        } else {
+            SetText(I.envGame, game);
+            if (envProfile.empty()) SetText(I.envProfile, dash);
+            else {
+                gchar* base = g_path_get_basename(envProfile.c_str());
+                SetText(I.envProfile, std::string(base) + (Exists(envProfile) ? "" : "  (file is gone)"));
+                g_free(base);
+            }
+            SetText(I.envDlss5, dlss5.empty() ? std::string("none (current settings kept)") : dlss5);
+            const int n = atoi(settings.c_str());
+            SetText(I.envSettings, (n > 0 ? Fmt("%d settings applied", n) : std::string("none")) +
+                                       (fg.empty() || fg == "keep" ? std::string() : ", frame generation " + fg));
+            SetText(I.envTime, time);
+        }
+    }
     const DxStatus dx = ReadDxStatus();
     if (!h || mismatch) {
         if (dx.live) SetText(I.hook, DxHookText(dx));
@@ -3043,6 +3212,7 @@ gboolean OnCaptureKey(GtkEventControllerKey* c, guint keyval, guint keycode, Gdk
 // A key row: title and help, the binding button, and a button that clears it.
 GtkWidget* KeyRow(Section& s, const char* title, const char* help, intptr_t which, uint32_t current) {
     GtkWidget* row = Append(s, Titled(adw_action_row_new(), title, help));
+    SchemaAdd(KeyField(which), "key", title, help);
     GtkWidget* b = gtk_button_new_with_label(KeyLabel(current).c_str());
     gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
     // A long binding ("Ctrl+Alt+Shift+I") may shorten with an ellipsis rather than push the row past a
@@ -3558,6 +3728,30 @@ void BuildPasses(GtkWidget* page) {
         adw_action_row_add_prefix(ADW_ACTION_ROW(row), on);
         adw_action_row_add_suffix(ADW_ACTION_ROW(row), value);
         A.passRows.push_back(PassRow{kind, bit, field, on, value});
+        for (const PassSettingEntry& e : kPassSettings) {
+            if (e.field != field) continue;
+            SchemaRow r;
+            r.key = e.suffix;
+            r.section = g_schemaSection;
+            r.title = title;
+            r.bit = bit;
+            r.kind = kind == PassRow::Float ? "float" : kind == PassRow::Int ? "int" : kind == PassRow::Choice ? "choice" : "bool";
+            if (GTK_IS_SPIN_BUTTON(value)) {
+                gtk_spin_button_get_range(GTK_SPIN_BUTTON(value), &r.lo, &r.hi);
+                double page = 0;
+                gtk_spin_button_get_increments(GTK_SPIN_BUTTON(value), &r.step, &page);
+            } else if (GTK_IS_DROP_DOWN(value)) {
+                if (GtkStringList* sl = GTK_STRING_LIST(gtk_drop_down_get_model(GTK_DROP_DOWN(value))))
+                    for (guint i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(sl)); ++i)
+                        r.options.push_back(gtk_string_list_get_string(sl, i));
+                r.hi = double(r.options.size()) - 1;
+                r.step = 1;
+            } else {
+                r.hi = 1;
+                r.step = 1;
+            }
+            g_passSchema.push_back(std::move(r));
+        }
         g_signal_connect(on, "toggled", G_CALLBACK(OnPassToggled), nullptr);
         if (kind == PassRow::Float || kind == PassRow::Int)
             g_signal_connect(value, "value-changed", G_CALLBACK(OnPassSpin), nullptr);
@@ -5533,6 +5727,7 @@ void Activate(GtkApplication* app, gpointer) {
     }
     BuildInspect(stack);
     BuildSettings(stack);
+    WriteSchema();
 
     GtkWidget* header = adw_header_bar_new();
     GtkWidget* switcher = adw_view_switcher_new();

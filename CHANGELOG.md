@@ -7,6 +7,19 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- Per-game settings from ENV_MOD: ENV_MOD keeps **every** VKLayer setting (in-game keys and per-pass overrides
+  included) in each game's own profile, and applies them as the game starts. For that:
+  - `dlssnr-helper apply --settings-file FILE` applies every `set_*` key in FILE after `--profile`, and
+    `--envmod-profile PATH` names the game profile they came from;
+  - `dlssnr-shmctl <shm> save FILE` writes the settings in effect now, and `dlssnr-shmctl - defaults FILE` the
+    defaults (no shared memory needed);
+  - the window writes `~/.config/dlssnr/settings-schema.json` as it starts: every setting it shows, with its
+    page and section, title, help, kind, range or choices, the per-pass overrides, the defaults and the key names.
+    ENV_MOD builds its editor from it, so a new setting shows up there without changing ENV_MOD.
+- Info page: an **ENV_MOD** section (read only) with the game ENV_MOD last started, its game profile, DLSS5
+  profile, how many of its own settings were applied, and when.
+
 ## [0.5.6] — 2026-12-15 — In-game keys after Alt+Tab
 
 ### Fixed

@@ -15,7 +15,9 @@
 #include "../common/settings_table.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -108,7 +110,9 @@ void Usage() {
                  "                  with no argument, whichever it is not\n"
                  "  set <key> <v>   change one setting\n"
                  "  settings        list the settings and their current values\n"
-                 "  restore <ini>   put a saved config.ini or profile back into the header\n");
+                 "  restore <ini>   put a saved config.ini or profile back into the header\n"
+                 "  save <ini>      write the header's settings (every set_* key) to a file\n"
+                 "  defaults <ini>  write the default settings to a file (needs no shared memory)\n");
     std::fprintf(stderr, "\nsettings:\n");
     for (const auto& s : kSettings) std::fprintf(stderr, "  %-16s %s\n", s.name, s.help);
 }
@@ -214,6 +218,23 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     const char* cmd = argv[2];
 
+    // The defaults are the same whatever is running, so they come from a header of our own.
+    if (std::strcmp(cmd, "defaults") == 0) {
+        if (argc != 4) { Usage(); return 2; }
+        void* mem = std::calloc(1, kHeaderBytes);
+        if (!mem) return 1;
+        ShmHeader* d = static_cast<ShmHeader*>(mem);
+        ShmInitDefaults(d);
+        std::ofstream out(argv[3], std::ios::trunc);
+        if (out) {
+            out << "# DLSS5VKLayer default settings\n";
+            dlssnr_cfg::WriteSettingsText(d, out);
+        }
+        std::free(mem);
+        if (!out) { std::fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
+        return 0;
+    }
+
     const bool create = std::strcmp(cmd, "resume") == 0 || std::strcmp(cmd, "reset") == 0 ||
                         std::strcmp(cmd, "set") == 0 || std::strcmp(cmd, "capture") == 0 ||
                         std::strcmp(cmd, "toggle") == 0 || std::strcmp(cmd, "restore") == 0;
@@ -252,6 +273,18 @@ int main(int argc, char** argv) {
             const int n = dlssnr_cfg::RestoreSettingsFile(h, argv[3]);
             if (n < 0) { std::fprintf(stderr, "cannot read %s\n", argv[3]); rc = 1; }
             else std::printf("restored %d settings from %s\n", n, argv[3]);
+        }
+    } else if (std::strcmp(cmd, "save") == 0) {
+        // What is in effect now, every set_* key, for a launcher to keep as one game's settings.
+        if (argc != 4) { Usage(); rc = 2; }
+        else if (!Initialised(h)) { std::fprintf(stderr, "the shared memory holds no settings yet\n"); rc = 1; }
+        else {
+            std::ofstream out(argv[3], std::ios::trunc);
+            if (out) {
+                out << "# DLSS5VKLayer settings\n";
+                dlssnr_cfg::WriteSettingsText(h, out);
+            }
+            if (!out) { std::fprintf(stderr, "cannot write %s\n", argv[3]); rc = 1; }
         }
     } else if (std::strcmp(cmd, "settings") == 0) {
         if (!Initialised(h)) ShmInitDefaults(h);

@@ -596,6 +596,23 @@ says are up. It acts only if no event arrived during the round trip (the server 
 reply), so a real release that is merely in flight is never mistaken for a lost one. evdev is unaffected: it
 sees every key whatever has focus.
 
+## ENV_MOD keeps every setting per game (2026-12-15)
+
+The user's split: ENV_MOD catches the game and owns its profile (`~/.config/ENV_MOD/profiles/*.json`); the
+VKLayer never writes those profiles and only shows, on Info, which one set up the game. The profile's `dlss5`
+part gains `settings`, a map of every `set_*` key to its saved text, exactly as in a config.ini.
+
+- **Description of the settings:** the window records each saved setting as its row is built (`SchemaAdd` in
+  `AddBool` / `AddSpin` / `AddChoice` / `KeyRow`, keyed through `kSettings` by field pointer, the first place a
+  setting appears wins; per-pass rows in `BuildPasses`) and writes `settings-schema.json` after building the
+  pages. `flip` marks a switch whose saved value is its inverse (none today: the composition switch is inverted
+  in both the table and the row). One description, built from the rows themselves, so it cannot drift from them.
+- **Taking the settings:** `dlssnr-shmctl save` (`WriteSettingsText` in settings_table.h, the same text the window
+  writes). **Defaults:** `dlssnr-shmctl - defaults`, from a header of its own after `ShmInitDefaults`.
+- **Applying:** env_mod-run writes the game's map to a temporary ini and runs `dlssnr-helper apply --profile …
+  --settings-file … --envmod-profile …`; apply restores the file through `dlssnr-shmctl restore` and writes
+  `launcher-game.ini` beside the shared memory, which the Info page reads.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).

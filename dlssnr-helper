@@ -57,6 +57,8 @@ commands:
   apply [options]      for a launcher (ENV_MOD): start the helper if it is not running, then
                        apply one program's settings
       --profile NAME     load the saved profile NAME (~/.config/dlssnr/profiles/NAME.ini)
+      --settings-file F  apply every set_* key in F (a game's own settings, from ENV_MOD), after --profile
+      --envmod-profile P the ENV_MOD game profile these came from; shown on the window's Info page
       --fg off|2x        frame generation for this program
       --no-start         do not start the helper, only apply
       --game NAME        the program's name, for the log
@@ -1181,18 +1183,22 @@ cmd_profiles() {
 # applied, so they win over the saved settings. Never fails the launch: every problem is a warning and
 # the exit status says only whether everything asked for was done.
 cmd_apply() {
-  local profile="" fg="" start=1 game="" rc=0 fgval=""
+  local profile="" fg="" start=1 game="" rc=0 fgval="" settings="" envprofile="" applied=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --profile|--fg|--game)
+      --profile|--fg|--game|--settings-file|--envmod-profile)
         if [ $# -lt 2 ]; then echo "error: apply: $1 needs a value" >&2; return 2; fi
         case "$1" in
           --profile) profile="$2" ;;
           --fg) fg="$2" ;;
           --game) game="$2" ;;
+          --settings-file) settings="$2" ;;
+          --envmod-profile) envprofile="$2" ;;
         esac
         shift 2 ;;
       --profile=*) profile="${1#*=}"; shift ;;
+      --settings-file=*) settings="${1#*=}"; shift ;;
+      --envmod-profile=*) envprofile="${1#*=}"; shift ;;
       --fg=*) fg="${1#*=}"; shift ;;
       --game=*) game="${1#*=}"; shift ;;
       --no-start) start=0; shift ;;
@@ -1231,12 +1237,31 @@ cmd_apply() {
       rc=1
     fi
   fi
+  if [ -n "$settings" ]; then
+    if [ -f "$settings" ]; then
+      applied="$("$tool" "$shm" restore "$settings" 2>/dev/null | grep -o '^restored [0-9]*' | cut -d' ' -f2)"
+      [ -n "$applied" ] || { echo "warning: apply: could not load $settings" >&2; rc=1; }
+    else
+      echo "warning: apply: no settings file $settings" >&2
+      rc=1
+    fi
+  fi
   if [ -n "$fgval" ]; then
     "$tool" "$shm" set fgmode "$fgval" >/dev/null || { echo "warning: apply: could not set frame generation" >&2; rc=1; }
   fi
+  # What the window's Info page shows: the last program a launcher set up, and from which game profile.
+  {
+    printf 'game=%s\n' "${game:-a program}"
+    printf 'time=%s\n' "$(date '+%F %T')"
+    printf 'envmod_profile=%s\n' "$envprofile"
+    printf 'dlss5_profile=%s\n' "$profile"
+    printf 'settings=%s\n' "${applied:-0}"
+    printf 'fg=%s\n' "${fg:-keep}"
+  } > "$(dirname "$shm")/launcher-game.ini" 2>/dev/null || true
   mkdir -p "$(dirname "$log")"
-  printf '[apply] %s %s: profile=%s frame-generation=%s helper=%s\n' "$(date '+%F %T')" \
-    "${game:-a program}" "${profile:-kept}" "${fg:-kept}" "$([ "$start" = 1 ] && echo started-if-needed || echo not-started)" \
+  printf '[apply] %s %s: profile=%s settings=%s frame-generation=%s helper=%s\n' "$(date '+%F %T')" \
+    "${game:-a program}" "${profile:-kept}" "${applied:-none}" "${fg:-kept}" \
+    "$([ "$start" = 1 ] && echo started-if-needed || echo not-started)" \
     >> "$log" 2>/dev/null || true
   return "$rc"
 }
