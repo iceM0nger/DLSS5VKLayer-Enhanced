@@ -13,6 +13,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   badge and Plasma's attention highlight (`com.canonical.Unity.LauncherEntry`). ENV_MOD does the same with its
   icons. Both stop when the update is installed.
 - A small theme icon before each section's coloured dot (only for the look).
+- Info: the logo banner sits on a rounded card: a green glow behind the 5 tile, a faint circuit grid and a
+  thin glowing green edge (dark and light versions follow the theme).
 
 ### Fixed
 - Updates, "Every new commit": a clone that already had the new commits while an older build was installed

@@ -2592,6 +2592,9 @@ void UpdateLogo() {
     }
     gtk_picture_set_paintable(GTK_PICTURE(g_logo), GDK_PAINTABLE(tex));
     gtk_widget_set_visible(g_logo, TRUE);
+    // The banner's background (CSS .logo-banner) follows the theme: dark behind the light lettering.
+    gtk_widget_remove_css_class(g_logo, dark ? "on-light" : "on-dark");
+    gtk_widget_add_css_class(g_logo, dark ? "on-dark" : "on-light");
     g_object_unref(tex);
 }
 
@@ -2688,7 +2691,7 @@ void BuildInfo(GtkWidget* stack) {
     g_logo = gtk_picture_new();
     gtk_picture_set_content_fit(GTK_PICTURE(g_logo), GTK_CONTENT_FIT_CONTAIN);
     gtk_picture_set_can_shrink(GTK_PICTURE(g_logo), TRUE);
-    gtk_widget_set_size_request(g_logo, -1, 150);
+    gtk_widget_set_size_request(g_logo, -1, 170);  // 150 for the logo, the rest the banner's padding
     gtk_widget_set_hexpand(g_logo, TRUE);
     gtk_widget_set_margin_top(g_logo, 4);
     gtk_widget_add_css_class(g_logo, "logo-banner");
@@ -5585,6 +5588,32 @@ std::string BuildCss() {
         ".bigdot.st-bad { background-color: @red_3; }\n"
         ".info-value { font-family: monospace; }\n"
         ".secicon { opacity: .75; }\n"
+        // The logo banner on Info: a rounded card behind the logo. The logo sits centred, its tile about
+        // 206 px left of the middle: a green glow behind the tile, a softer one under the words, a faint
+        // circuit grid, a dark-green base and a thin glowing green edge. The light theme gets the same in
+        // pale tones, so its dark lettering stays readable.
+        ".logo-banner { border-radius: 18px; padding: 10px 12px; }\n"
+        ".logo-banner.on-dark { background-color: #0c110e; background-image: "
+        "radial-gradient(ellipse 190px 110px at calc(50% - 206px) 50%, alpha(#76b900, .42), transparent), "
+        "radial-gradient(ellipse 420px 90px at calc(50% + 60px) 62%, alpha(#76b900, .14), transparent), "
+        "radial-gradient(ellipse 700px 160px at 50% 130%, alpha(#a6e22e, .10), transparent), "
+        "repeating-linear-gradient(90deg, alpha(#76b900, .05) 0px, alpha(#76b900, .05) 1px, transparent 1px, "
+        "transparent 26px), "
+        "repeating-linear-gradient(0deg, alpha(#76b900, .05) 0px, alpha(#76b900, .05) 1px, transparent 1px, "
+        "transparent 26px), "
+        "linear-gradient(135deg, #1a241d, #0a0f0b 55%, #111a13); "
+        "box-shadow: inset 0 0 0 1px alpha(#76b900, .40), inset 0 -2px alpha(#76b900, .55), "
+        "0 0 22px alpha(#76b900, .22), 0 6px 18px alpha(black, .35); }\n"
+        ".logo-banner.on-light { background-color: #f3f8ec; background-image: "
+        "radial-gradient(ellipse 190px 110px at calc(50% - 206px) 50%, alpha(#76b900, .30), transparent), "
+        "radial-gradient(ellipse 420px 90px at calc(50% + 60px) 62%, alpha(#76b900, .10), transparent), "
+        "repeating-linear-gradient(90deg, alpha(#3f7a00, .06) 0px, alpha(#3f7a00, .06) 1px, transparent 1px, "
+        "transparent 26px), "
+        "repeating-linear-gradient(0deg, alpha(#3f7a00, .06) 0px, alpha(#3f7a00, .06) 1px, transparent 1px, "
+        "transparent 26px), "
+        "linear-gradient(135deg, #ffffff, #eef5e4 60%, #f7fbf1); "
+        "box-shadow: inset 0 0 0 1px alpha(#5a9a00, .35), inset 0 -2px alpha(#76b900, .50), "
+        "0 0 16px alpha(#76b900, .15); }\n"
         // The NEW BUILD mark: yellow, glowing softly.
         "@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); } "
         "to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }\n"
