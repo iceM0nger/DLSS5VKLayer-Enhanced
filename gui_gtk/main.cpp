@@ -3097,8 +3097,9 @@ void BuildRendering(GtkWidget* stack) {
                                "it half a frame before the real one: 60 fps becomes 120.");
         AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x", "3x", "4x", "5x", "6x"},
                   "2x: one generated frame per real frame; 3x-6x: two to five (RTX 50 only).\n"
-                  "3x-6x are being built: the helper already makes every frame (watch its log), but the screen "
-                  "still shows one of them, so it looks like 2x for now. Changing the mode needs a helper restart.\n"
+                  "Every generated frame is shown, evenly spaced between the real ones (4x at 45 fps: 180 on "
+                  "screen). Changing the mode needs a helper restart, and the game a restart for its spare "
+                  "swapchain images.\n"
                   "Works on the in-sync path (\"Run the model alongside the frame\" off) and 8-bit SDR frames.\n"
                   "Switching it on while a game runs works, but the game gets its spare swapchain image only when "
                   "it starts: restart the game if frames are skipped.");

@@ -284,7 +284,7 @@ static bool ShmMapFrames(ShmMap& s, size_t bytes) {
 // The generated frame's region, read-only in practice, mapped at the size this frame needs.
 static bool ShmMapGen(ShmMap& s, size_t bytes) {
     if (s.genPixels && s.genMappedBytes >= bytes) return true;
-    if (!s.file.Open() || bytes > kGenFrame) return false;
+    if (!s.file.Open() || bytes > kGenRegion) return false;
     const size_t want = ((bytes + 65535) / 65536) * 65536;
     if (s.genPixels) dlssnr::plat::ShmUnmapView(s.genPixels, s.genMappedBytes);
     s.genPixels = nullptr;
@@ -823,6 +823,12 @@ struct SwapchainState {
     VkSemaphore genAcquire = VK_NULL_HANDLE;
     bool genOff = false;       // gave up on this swapchain
     bool genReady = false;     // this frame's answer came with a generated frame
+    // 3x-6x (v30): how many it came with, and where they are: 1 the imported image (stacked), 2 the
+    // shared-memory region (genPx, genW x genH each, stacked). Each present picks one (GenPrepare).
+    uint32_t genCount = 0;
+    uint32_t genWhere = 0;
+    const uint8_t* genPx = nullptr;
+    uint32_t genW = 0, genH = 0;
     bool extraImage = false;   // asked for one more image at creation
     bool translator = false;   // made by vkd3d-proton / DXVK (InstanceChain::translator)
     bool madeAsleep = false;   // such a swapchain made while the layer slept: left as the game asked
@@ -2212,6 +2218,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
     // image the application's own count did not budget for. Asked for only while it is on; a surface
     // that refuses the larger count gets the application's request unchanged.
     bool extraImage = false;
+    uint32_t spareImages = 1;
     if (!dc->inert && LayerEnabled() && SupportedFormat(pCreateInfo->imageFormat)) {
 #ifdef _WIN32
         // Windows: always, so frame generation can be switched on later without restarting the game
@@ -2236,10 +2243,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
 #else
         std::lock_guard<std::mutex> lk(dc->lock);
         extraImage = FrameGenWantedAtCreate(dc);
+        // 3x-6x: several generated frames are in the presentation queue at once, so two spare images.
+        if (extraImage && dc->shm.hdr && dc->shm.hdr->fgMode.load() >= 2) spareImages = 2;
 #endif
     }
     char spareNote[160] = {};
-    if (extraImage) m.minImageCount += 1;
+    if (extraImage) m.minImageCount += spareImages;
     else if (dc->instance && dc->instance->translator)
         snprintf(spareNote, sizeof(spareNote),
                  "not asked for: a vkd3d-proton/DXVK game gets it only while awake with frame generation on");
@@ -2253,7 +2262,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
         Log("[mfg] the swapchain refused %u images (%d); creating it as asked", m.minImageCount, (int)res);
         snprintf(spareNote, sizeof(spareNote), "the driver refused %u images (error %d)", m.minImageCount,
                  (int)res);
-        m.minImageCount -= 1;
+        m.minImageCount -= spareImages;
         extraImage = false;
         res = dc->vkCreateSwapchainKHR(device, &m, pAllocator, pSwapchain);
     }
@@ -2284,7 +2293,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
         snprintf(spareNote, sizeof(spareNote), "asked for %u images, got %zu", m.minImageCount, sc.images.size());
     std::memcpy(sc.spareNote, spareNote, sizeof(spareNote));
     if (extraImage)
-        Log("[mfg] swapchain asked for %u images (one more for frame generation), got %u", m.minImageCount,
+        Log("[mfg] swapchain asked for %u images (%u more for frame generation), got %u", m.minImageCount, spareImages,
             uint32_t(sc.images.size()));
 
     LifecycleGuard lifecycle(dc);
@@ -3125,7 +3134,8 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         if (gs && gs != dc->genSeqSeen && FrameGenWanted(dc) && sc.comp->CanShowGenerated()) {
             DrainRing(dc, sc);
             const int fd = AdoptPeerFd(hdr->genPid.load(), hdr->genFd.load());
-            if (fd >= 0 && sc.comp->ImportGeneratedFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight()))
+            const uint32_t rows = std::max(1u, std::min(hdr->genCount.load(), kMaxGenFrames));
+            if (fd >= 0 && sc.comp->ImportGeneratedFd(fd, sc.comp->ModelWidth(), sc.comp->ModelHeight() * rows, rows))
                 dc->genSeqSeen = gs;
             else if (static std::atomic<int> said{0}; said.fetch_add(1) < 5)
                 Log("[mfg] could not import the helper's generated-frame image (seq %u, handle %s)", gs,
@@ -3341,14 +3351,26 @@ static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
         const uint32_t gr = hdr->genReq.load();
         if (gr != 0 && gr == hdr->seq_req.load()) {
             const uint32_t where = hdr->genWhere.load();
+            const uint32_t count = std::max(1u, std::min(hdr->genCount.load(), kMaxGenFrames));
+            sc.genCount = 0;
             if (where == 1 && hdr->layerGenSeq.load() != 0) {
-                sc.genReady = sc.comp->UseImportedGenerated();
+                // The stack in the imported image; a stale one (other row count) shows nothing.
+                if (sc.comp->GeneratedRows() == count && sc.comp->UseImportedGenerated(0)) {
+                    sc.genReady = true;
+                    sc.genCount = count;
+                }
             } else if (where == 2 && hdr->layerGenShm.load()) {
                 const uint32_t gw = hdr->genW.load(), gh = hdr->genH.load();
-                const size_t bytes = size_t(gw) * gh * 4;
-                sc.genReady = gw && gh && ShmMapGen(dc->shm, bytes) &&
-                              sc.comp->UploadGenerated(dc->shm.genPixels, gw, gh);
+                const size_t bytes = size_t(gw) * gh * 4 * count;
+                if (gw && gh && ShmMapGen(dc->shm, bytes)) {
+                    sc.genReady = true;
+                    sc.genCount = count;
+                    sc.genPx = dc->shm.genPixels;
+                    sc.genW = gw;
+                    sc.genH = gh;
+                }
             }
+            sc.genWhere = sc.genReady ? where : 0;
         }
     }
 
@@ -3579,8 +3601,13 @@ static int GenTestMode() {
     return mode;
 }
 
+// One generated frame on screen: `slot` of the sc.genCount this real frame brought (0 = nearest the
+// previous real frame). Returns when the next frame -- the next generated one, or the real one after the
+// last -- should go out: `parts` (genCount + 1) even steps of the application's own gap. *shown says
+// whether this one was presented.
 static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queue, VkSwapchainKHR swapchain,
-                               VkImage realImage) {
+                               VkImage realImage, uint32_t slot, uint32_t parts, bool* shown) {
+    *shown = false;
     sc.genReady = false;
     const int test = GenTestMode();
     {
@@ -3593,7 +3620,8 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     }
     if (test == 2) return 0.0;
     sc.comp->SetGenNoOwnership(test == 3);
-    if (sc.genOff || !sc.comp || !sc.comp->HasGenerated() || !sc.comp->CanShowGenerated()) return 0.0;
+    if (sc.genOff || !sc.comp || sc.genCount == 0 || slot >= sc.genCount || !sc.comp->CanShowGenerated())
+        return 0.0;
     VkDevice d = dc->self;
     if (!sc.genCb) {
         VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -3645,6 +3673,14 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
         sc.genPending = false;
     }
     lap(kTGenWait);
+    // This slot's frame, now that the previous copy (which read the same staging buffer) is done.
+    {
+        bool prepared = false;
+        if (sc.genWhere == 1) prepared = sc.comp->UseImportedGenerated(slot);
+        else if (sc.genWhere == 2 && sc.genPx)
+            prepared = sc.comp->UploadGenerated(sc.genPx + size_t(slot) * sc.genW * sc.genH * 4, sc.genW, sc.genH);
+        if (!prepared) return 0.0;
+    }
     // Never waits: with the extra image there is one free, and without one the frame is skipped.
     uint32_t index = 0;
     // The application's own acquire may be waiting right now (on another thread) for the image this
@@ -3761,6 +3797,7 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     ++g_frameTN;
     const double shownAt = NowMs();
     if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) return 0.0;
+    *shown = true;
     ++sc.genShown;
     if (dc->shm.hdr) dc->shm.hdr->layerGenFrames.fetch_add(1);
     if (sc.genShown == 1) {
@@ -3816,7 +3853,8 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
                                       pace <= 0.0 ? " (off: generated and real frames go out back to back)" : "");
     }
     if (sc.intervalMs < 4.0 || sc.intervalMs > 50.0 || pace <= 0.0) return 0.0;
-    return shownAt + 0.5 * sc.intervalMs * pace;
+    // 2x: half the gap, as before; 4x: a quarter, and so on.
+    return shownAt + sc.intervalMs * pace / double(parts < 2 ? 2 : parts);
 }
 
 static void StartWatchdog() {
@@ -3914,6 +3952,13 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
     bool waitsConsumed = false;
     // When the real frame goes out, after a generated one; 0 for now.
     double holdUntilMs = 0.0;
+    // 3x-6x: the generated frames still to show after the first, between it and the real frame.
+    struct {
+        SwapchainState* sc = nullptr;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkImage real = VK_NULL_HANDLE;
+        uint32_t next = 0, total = 0;
+    } more;
     double extraFromMs = 0.0;  // when this present's generated frame started, for lastExtraMs
 
     // Held from here to the present at the end, alongside Hook_QueueSubmit{,2}. Vulkan requires
@@ -3998,8 +4043,18 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             waitsConsumed = waitsConsumed || submittedWaits;
             if (composed && sc.genReady && pPresentInfo->swapchainCount == 1) {
                 extraFromMs = NowMs();
+                bool shown = false;
+                const uint32_t total = sc.genCount;
                 holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i],
-                                               sc.images[pPresentInfo->pImageIndices[i]]);
+                                               sc.images[pPresentInfo->pImageIndices[i]], 0, total + 1, &shown);
+                // 3x-6x: the rest go out from the pacing wait below, each after its step.
+                if (shown && total > 1) {
+                    more.sc = &sc;
+                    more.swapchain = pPresentInfo->pSwapchains[i];
+                    more.real = sc.images[pPresentInfo->pImageIndices[i]];
+                    more.next = 1;
+                    more.total = total;
+                }
                 if (sc.genShown == 1 && !sc.pNextLogged) {
                     // What rides on the game's own present (present ids, Reflex/latency markers): a generated
                     // present carries none of it.
@@ -4042,6 +4097,25 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
         const double held = holdUntilMs > 0.0 ? std::max(0.0, holdUntilMs - NowMs()) : 0.0;
         dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
         if (dc->shm.hdr && LayerEnabled() && Awake()) dc->shm.hdr->layerHoldMsBits.store(FloatToBits(float(dc->holdEmaMs)));
+    }
+    // 3x-6x: each further generated frame at its step, waited for outside the lock (the application's
+    // other threads submit meanwhile), presented under it. Without pacing they go out back to back.
+    while (more.sc && more.next < more.total) {
+        if (holdUntilMs > 0.0) {
+            Stage(g_stPresent, "waiting for the next generated frame's turn");
+            const bool had = lk.owns_lock();
+            if (had) lk.unlock();
+            double left = holdUntilMs - NowMs();
+            if (left > 25.0) left = 25.0;
+            if (left > 1.5) std::this_thread::sleep_for(std::chrono::microseconds(int64_t((left - 1.0) * 1000.0)));
+            while (NowMs() < holdUntilMs && NowMs() - holdUntilMs > -25.0) CpuYield();
+            if (had) lk.lock();
+        }
+        bool shown = false;
+        holdUntilMs = PresentGenerated(dc, *more.sc, queue, more.swapchain, more.real, more.next, more.total + 1,
+                                       &shown);
+        ++more.next;
+        if (!shown) break;  // no free image, or off: the real frame goes out now
     }
     const double tHold = NowMs();
     if (holdUntilMs > 0.0) {

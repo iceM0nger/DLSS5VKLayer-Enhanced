@@ -13,8 +13,8 @@
 //   [0, kHeaderBytes)                       ShmHeader
 //   [kHeaderBytes, +kMaxFrame)              the proxy the layer encoded, for the model
 //   [kHeaderBytes + kMaxFrame, +kMaxFrame)  the model's answer, for the composition
-//   [kHeaderBytes + 2*kMaxFrame, +kGenFrame) frame generation's in-between frame (v24), when the
-//                                           layer cannot adopt the helper's dma-buf
+//   [kHeaderBytes + 2*kMaxFrame, +kGenRegion) frame generation's in-between frames (v24; v30: all of
+//                                           them, stacked), when the layer cannot adopt the helper's dma-buf
 //
 // The proxy is R8G8B8A8_UNORM, display-referred, unless the HDR path is on: then it is
 // R16G16B16A16_SFLOAT carrying linear light normalised by the white point, and the model is shown the
@@ -54,7 +54,9 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v27: auto-inject (injectKey, fgKey and the inject request / owner fields) appended after osdKey.
 // v28: compareLeftKey / compareRightKey (move the compare line in game) appended after injectBeatMs.
 // v29: passUpKey / passDownKey (one pass more / fewer in game, while comparing) appended after them.
-static constexpr uint32_t kShmVersion = 29;
+// v30: genCount (3x-6x: every generated frame crosses, stacked in one image) appended after them, and
+// the generated frames' region doubled (kGenRegion) so five 4K frames fit.
+static constexpr uint32_t kShmVersion = 30;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -70,6 +72,10 @@ static constexpr size_t kHeaderBytes = 65536;
 // The generated frame is always 8-bit, so its region is half the size of the others. Its offset is a
 // 64 KiB multiple like theirs.
 static constexpr size_t kGenFrame = size_t(kMaxW) * kMaxH * 4;
+// The region holds all of one real frame's generated frames, stacked top to bottom (genCount of them,
+// genW x genH each): room for two at 8K, five at 4K. The helper sends fewer when they would not fit.
+static constexpr size_t kGenRegion = kGenFrame * 2;
+static constexpr uint32_t kMaxGenFrames = 5;
 static constexpr size_t kGenOffset = kHeaderBytes + kMaxFrame * 2;
 
 // The ceiling on how many times the model runs over one frame. It is OptiScaler's
@@ -232,7 +238,7 @@ inline std::string ShmDefaultPath() { return ShmRuntimeDir() + "\\shm.bin"; }
 inline std::string ShmDefaultPath() { return ShmRuntimeDir() + "/shm.bin"; }
 #endif
 
-inline size_t ShmTotalBytes() { return kHeaderBytes + kMaxFrame * 2 + kGenFrame; }
+inline size_t ShmTotalBytes() { return kHeaderBytes + kMaxFrame * 2 + kGenRegion; }
 
 // One pass's overrides. Every field is present; `overrideMask` says which of them mean anything.
 struct PassControl {
@@ -673,6 +679,13 @@ struct ShmHeader {
     // label. Defaults Up and Down.
     std::atomic<uint32_t> passUpKey;
     std::atomic<uint32_t> passDownKey;
+
+    // v30: how many generated frames one real frame brings (3x: 2 ... 6x: 5), in order of time, the one
+    // nearest the previous real frame first. They are stacked top to bottom in one image: the helper's
+    // exported image is genW x (genH * genCount), and so is the region at kGenOffset. Set before
+    // genExportSeq (the image's size depends on it) and stored with genWhere for each answer. 0 or 1:
+    // one frame, as before v30.
+    std::atomic<uint32_t> genCount;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -688,7 +701,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2132, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2136, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, genCount) == 2132, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, passUpKey) == 2124, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, compareLeftKey) == 2116, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, injectKey) == 2084, "layout changed -- bump kShmVersion");
@@ -766,7 +780,7 @@ inline void ShmResetSettings(ShmHeader* h) {
         uint32_t layerProxySeq, layerAnswerSeq;
         uint32_t hdrDetected, hdrActive, proxyFormat, hdrEncode;
         uint32_t genExportSeq, genPid, genFd, genGen, layerGenSeq, genReq, layerGenFrames;
-        uint32_t layerGenShm, genWhere, genW, genH;
+        uint32_t layerGenShm, genWhere, genW, genH, genCount;
         uint32_t layerFrameP99Bits, layerHoldMsBits, layerGenSkipped, layerPassedThrough;
         uint32_t injectSeq, injectWant, injectBid, injectQuietMs, injectOwner, injectBeatMs;
     } v;
@@ -790,6 +804,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_SAVE(genExportSeq); DLSSNR_SAVE(genPid); DLSSNR_SAVE(genFd); DLSSNR_SAVE(genGen);
     DLSSNR_SAVE(layerGenSeq); DLSSNR_SAVE(genReq); DLSSNR_SAVE(layerGenFrames);
     DLSSNR_SAVE(layerGenShm); DLSSNR_SAVE(genWhere); DLSSNR_SAVE(genW); DLSSNR_SAVE(genH);
+    DLSSNR_SAVE(genCount);
     DLSSNR_SAVE(layerFrameP99Bits); DLSSNR_SAVE(layerHoldMsBits); DLSSNR_SAVE(layerGenSkipped);
     DLSSNR_SAVE(layerPassedThrough);
     DLSSNR_SAVE(injectSeq); DLSSNR_SAVE(injectWant); DLSSNR_SAVE(injectBid); DLSSNR_SAVE(injectQuietMs);
@@ -821,6 +836,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_LOAD(genExportSeq); DLSSNR_LOAD(genPid); DLSSNR_LOAD(genFd); DLSSNR_LOAD(genGen);
     DLSSNR_LOAD(layerGenSeq); DLSSNR_LOAD(genReq); DLSSNR_LOAD(layerGenFrames);
     DLSSNR_LOAD(layerGenShm); DLSSNR_LOAD(genWhere); DLSSNR_LOAD(genW); DLSSNR_LOAD(genH);
+    DLSSNR_LOAD(genCount);
     DLSSNR_LOAD(layerFrameP99Bits); DLSSNR_LOAD(layerHoldMsBits); DLSSNR_LOAD(layerGenSkipped);
     DLSSNR_LOAD(layerPassedThrough);
     DLSSNR_LOAD(injectSeq); DLSSNR_LOAD(injectWant); DLSSNR_LOAD(injectBid); DLSSNR_LOAD(injectQuietMs);

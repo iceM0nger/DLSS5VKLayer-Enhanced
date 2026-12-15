@@ -1122,3 +1122,26 @@ User: a glowing, blinking icon in the taskbar and the tray when a new build appe
 - Checked: the window syntax-checks; ENV_MOD's tray logic off-screen (icon names, status, blink, stop) and
   its icon copy. Not seen on a real Plasma panel yet.
 
+## Frame generation 3x-6x, part 2: all generated frames on screen (2026-12-15)
+
+The 4x test (Atomic Heart, 3440x1440, 44 fps) showed the helper side works: built for 3 per real frame,
+all 3 pictures, about 10.6 ms for the set, the 2 extra about 2 ms. Only the middle one reached the screen.
+- Helper: `fgStack` (fw x fh*count, RGBA8, transfer src/dst), made with the feature when count > 1. Each
+  evaluate (index 1..count, in order now) is followed on the same command buffer by a copy of fgInterp's
+  w x h corner into row (index-1)*h. `fgStacked` = count when all went in. Without the stack the old
+  middle-last order is kept and one frame crosses.
+- Protocol v30: `genCount` appended (offset 2132, size 2136); `kGenRegion` = 2 * kGenFrame (five 4K frames);
+  `kMaxGenFrames` 5. The helper stores genCount before EnsureGenOut (the exported image is w x h*genCount,
+  so a change re-exports) and again with genWhere per answer. Shared memory: the stack read back in one go
+  when w*h*genCount*4 fits the region.
+- Layer: ImportGeneratedFd(fd, w, h*rows, rows); GeneratedImported checks the row count; RecordGenerated
+  copies/blits row `_genSlot`. ProcessPresent only records where the frames are (sc.genCount, genWhere,
+  genPx/genW/genH); PresentGenerated(slot, parts) picks its frame after waiting for the previous copy (the
+  staging buffer is reused) and returns shownAt + interval * pace / parts (2x: unchanged, half the gap).
+  Slot 0 goes out in the swapchain loop; the rest from the pacing wait, each waited for outside the device
+  lock and presented under it; a frame that finds no image ends the run and the real frame goes out.
+  Linux swapchains ask for 2 spare images when fgMode >= 2 (3x+).
+- Checked: the layer and the window compile (only old warnings), the helper's MinGW check shows the same
+  libstdc++ diagnostics before and after and none in project code. Not run yet.
+- Next: part 3, the limit for streaming apps (chiaki-ng: what the monitor fits).
+

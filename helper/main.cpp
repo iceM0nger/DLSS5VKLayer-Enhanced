@@ -1447,6 +1447,10 @@ struct NeuralState {
     // answers, its output checked and sampled to disk. Nothing it produces is shown yet.
     NgxSnippet fg{};
     GpuImage fgInterp{}, fgReal{};
+    // 3x-6x: every generated frame of one real frame, copied out of fgInterp after its evaluate and
+    // stacked top to bottom (frame k at row k * h), so all of them cross to the layer (v30).
+    GpuImage fgStack{};
+    uint32_t fgStacked = 0;  // how many frames this real frame left in fgStack (0: one, in fgInterp)
     // Full-size inputs: frame generation is built large and never released, and every image it is given
     // has to be that size (a smaller one was refused with InvalidParameter), and so does the subrect
     // ("input color extent size doesn't match the dimensions used to create the feature"). Each frame and
@@ -3023,6 +3027,11 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         ns.fgInW = w;
         ns.fgInH = h;
         bool ok = false;
+        if (ns.fg.fgFrameCount > 1 &&
+            !CreateImage2DUsage(ns.vk, VK_FORMAT_R8G8B8A8_UNORM, fw, fh * ns.fg.fgFrameCount,
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, ns.fgStack)) {
+            Log("[mfg] could not make the image for %u generated frames; only one is shown", ns.fg.fgFrameCount);
+        }
         Stage("frame generation: create feature");
         if (!ns.fg.snippet) {
             NgxTuning t{};
@@ -3112,11 +3121,12 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
     }();
 
     // 3x and up: the feature makes several frames between the same two real ones, one evaluate each,
-    // told which by DLSSG.MultiFrameIndex (1 = nearest the previous real frame). Only one crosses to
-    // the layer so far, so the middle one is made last and stays in fgInterp; the others are made
-    // and measured (the 3x/4x test) until the layer can show them all.
+    // told which by DLSSG.MultiFrameIndex (1 = nearest the previous real frame). Each is copied out of
+    // fgInterp into its row of fgStack right after its evaluate (frame k at row (k - 1) * h), and the
+    // stack crosses to the layer, which shows them in order between the real frames. 2x stays as it was:
+    // one evaluate, fgInterp crosses.
     const uint32_t count = NgxDlssgFrameCount(ns.fg);
-    const uint32_t shown = (count + 1) / 2;
+    const bool stacked = count > 1 && ns.fgStack.image != VK_NULL_HANDLE && h * count <= ns.fgStack.height;
     if (MfgWantedFrames() != count && !getenv("DLSSNR_MFG_FRAMES")) {
         static uint32_t saidFor = 0;
         if (saidFor != MfgWantedFrames()) {
@@ -3128,12 +3138,15 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
     const bool sampling = ((ns.fgFrames + 1) % 120) == 0;
     unsigned int must = 0;
     bool ok = true;
-    double extraMs = 0.0;
+    // Without the stack (it could not be made) only the middle one can be shown: it goes last and stays
+    // in fgInterp, as in the 3x/4x test.
+    const uint32_t middle = (count + 1) / 2;
     for (uint32_t step = 0; step < count && ok; ++step) {
-        // Every index but the shown one first, then the shown one.
         uint32_t index = step + 1;
-        if (index >= shown) index = index + 1;
-        if (step == count - 1) index = shown;
+        if (!stacked) {
+            if (index >= middle) index = index + 1;
+            if (step == count - 1) index = middle;
+        }
         if (step > 0) {
             if (!BeginCmd(ns.vk.cmdEval)) return false;
             for (GpuImage* img : {&ns.fgInterp, &ns.fgReal})
@@ -3147,37 +3160,50 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         Stage("frame generation: settings callback");
         must = NgxDlssgQuerySettings(ns.fg);
         Stage("frame generation: evaluate");
-        const double te = NowMs();
         ok = NgxEvaluatePass(ns.fg, 0, ns.vk.cmdEval);
+        if (ok && stacked) {
+            // This frame into its row of the stack, on the same command buffer behind the evaluate.
+            VkAccessFlags sA;
+            VkPipelineStageFlags sS;
+            SrcAccessForLayout(ns.fgStack.layout, &sA, &sS);
+            TransitionImage(ns.vk, ns.vk.cmdEval, ns.fgStack, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, sA,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, sS, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            TransitionImage(ns.vk, ns.vk.cmdEval, ns.fgInterp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy c{};
+            c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            c.dstOffset = { 0, int32_t((index - 1) * h), 0 };
+            c.extent = { w, h, 1 };
+            vkCmdCopyImage(ns.vk.cmdEval, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.fgStack.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        }
         Stage("frame generation: waiting for the GPU");
         SubmitAndWait(ns.vk, ns.vk.cmdEval);
         if (!ok) {
             Log("[mfg] evaluate failed on frame %u, generated frame %u of %u", ns.fgFrames + 1, index, count);
             break;
         }
-        if (index != shown) {
-            extraMs += NowMs() - te;
-            // The test: is each extra frame a picture, and does it differ from the shown one?
-            if (sampling || ns.fgFrames < 3)
-                if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
-                    double nz = 0, mean = 0;
-                    MfgStats(g, w, h, &nz, &mean);
-                    Log("[mfg] frame %u: generated frame %u of %u: %.1f%% non-black, mean %.1f, MustCallEval=%u",
-                        ns.fgFrames + 1, index, count, nz, mean, must);
-                    if (ns.fgFrames + 1 == 900) {
-                        char nm[64];
-                        snprintf(nm, sizeof(nm), "mfg-b-2-generated-%u-of-%u.ppm", index, count);
-                        MfgWritePpm(nm, g, w, h);
-                    }
+        if (count > 1 && index != count && (sampling || ns.fgFrames < 3))
+            if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
+                double nz = 0, mean = 0;
+                MfgStats(g, w, h, &nz, &mean);
+                Log("[mfg] frame %u: generated frame %u of %u: %.1f%% non-black, mean %.1f, MustCallEval=%u",
+                    ns.fgFrames + 1, index, count, nz, mean, must);
+                if (ns.fgFrames + 1 == 900) {
+                    char nm[64];
+                    snprintf(nm, sizeof(nm), "mfg-b-2-generated-%u-of-%u.ppm", index, count);
+                    MfgWritePpm(nm, g, w, h);
                 }
-        }
+            }
     }
+    ns.fgStacked = ok && stacked ? count : 0;
     Stage("frame generation: samples");
     ++ns.fgFrames;
     const double ms = NowMs() - t0;
     if (count > 1 && (ns.fgFrames % 600) == 0)
-        Log("[mfg] %ux: %u frames per real pair, %.2f ms in all (%.2f ms for the %u not shown yet)", count + 1,
-            count, ms, extraMs, count - 1);
+        Log("[mfg] %ux: %u frames per real pair, %.2f ms in all, %s", count + 1, count, ms,
+            stacked ? "all of them to the layer" : "only the middle one to the layer (no stack image)");
     if (!ok) {
         if (ns.fgFrames > 30) ns.fgFailed = true;  // not a one-off: stop trying for this run
         return false;
@@ -3511,6 +3537,10 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     } else if (ns.fgReady) {
         ns.fgFrames = 0;  // switched off: when it comes back, it starts from a fresh history
     }
+    // What crosses to the layer: 2x one frame (fgInterp); 3x-6x all of them, stacked in fgStack. Not more
+    // than the protocol carries.
+    const uint32_t genCount = generated && ns.fgStacked > 1 ? std::min<uint32_t>(ns.fgStacked, kMaxGenFrames) : 1u;
+    GpuImage& genSrc = genCount > 1 ? ns.fgStack : ns.fgInterp;
 
     // Phase 5: the answer goes back the way the proxy came -- a copy into exportable memory,
     // released to FOREIGN. The shared-memory write stops exactly when the layer's flag says it is
@@ -3585,7 +3615,10 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         // plain copy. A blit on the game's queue, into its swapchain, froze Doom Eternal; the conversion
         // is done here, on this process's own queue, instead.
         const VkFormat genFmt = Win32Exchange() ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
-        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h, genFmt);
+        // 3x-6x: the whole stack, genCount frames of w x h, top to bottom (published before the image,
+        // whose size depends on it).
+        shm.hdr->genCount.store(genCount);
+        const bool genOutOk = generated && EnsureGenOut(ns.vk, shm.hdr, w, h * genCount, genFmt);
         {
             // Once per change: why a generated frame does or does not take the GPU-to-GPU path.
             static uint32_t lastState = ~0u;
@@ -3602,8 +3635,8 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         if (genOutOk && shm.hdr->layerGenSeq.load() == ns.vk.genSeq) {
             VkAccessFlags gA;
             VkPipelineStageFlags gS;
-            SrcAccessForLayout(ns.fgInterp.layout, &gA, &gS);
-            TransitionImage(ns.vk, cb, ns.fgInterp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gA,
+            SrcAccessForLayout(genSrc.layout, &gA, &gS);
+            TransitionImage(ns.vk, cb, genSrc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, gA,
                             VK_ACCESS_TRANSFER_READ_BIT, gS, VK_PIPELINE_STAGE_TRANSFER_BIT);
             VkImageMemoryBarrier gacq{};
             gacq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -3616,21 +3649,21 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
             gacq.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
                                  nullptr, 0, nullptr, 1, &gacq);
-            if (ns.vk.genOut.format == ns.fgInterp.format) {
+            if (ns.vk.genOut.format == genSrc.format) {
                 VkImageCopy gcp{};
                 gcp.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
                 gcp.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gcp.extent = { w, h, 1 };
-                vkCmdCopyImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                gcp.extent = { w, h * genCount, 1 };
+                vkCmdCopyImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gcp);
             } else {
                 // Same size, other channel order: a blit converts it.
                 VkImageBlit gb{};
                 gb.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
                 gb.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                gb.srcOffsets[1] = { int32_t(w), int32_t(h), 1 };
-                gb.dstOffsets[1] = { int32_t(w), int32_t(h), 1 };
-                vkCmdBlitImage(cb, ns.fgInterp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
+                gb.srcOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
+                gb.dstOffsets[1] = { int32_t(w), int32_t(h * genCount), 1 };
+                vkCmdBlitImage(cb, genSrc.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ns.vk.genOut.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &gb, VK_FILTER_NEAREST);
             }
             VkImageMemoryBarrier grel{};
@@ -3659,10 +3692,10 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     // and copied into its region. A millisecond or two for a 1080p frame.
     uint32_t genWhere = genReady ? 1u : 0u;
     if (generated && !genReady && shm.hdr->layerGenShm.load() && shm.genPixels &&
-        size_t(w) * h * 4 <= kGenFrame) {
+        size_t(w) * h * genCount * 4 <= kGenRegion) {
         Stage("frame generation: generated frame to shared memory");
-        if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
-            std::memcpy(shm.genPixels, g, size_t(w) * h * 4);
+        if (const uint8_t* g = MfgReadback(ns, genSrc, w, h * genCount)) {
+            std::memcpy(shm.genPixels, g, size_t(w) * h * genCount * 4);
             genReady = true;
             genWhere = 2;
             static bool said = false;
@@ -3675,6 +3708,7 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     shm.hdr->genWhere.store(genWhere);
     shm.hdr->genW.store(w);
     shm.hdr->genH.store(h);
+    shm.hdr->genCount.store(genCount);
     // Which answer the generated frame belongs to; stored before seq_resp, which announces both.
     shm.hdr->genReq.store(genReady ? gStageReq.load() : 0u);
     if (genReady) {
@@ -3875,6 +3909,7 @@ int main() {
     if (ns.fg.snippet && !ns.fgStale) NgxTeardown(ns.fg, ns.vk.device);
     vkDeviceWaitIdle(ns.vk.device);
     DestroyImage2D(ns.vk, ns.fgInterp);
+    DestroyImage2D(ns.vk, ns.fgStack);
     DestroyImage2D(ns.vk, ns.fgReal);
     DestroyImage2D(ns.vk, ns.fgBack);
     DestroyImage2D(ns.vk, ns.fgMv);

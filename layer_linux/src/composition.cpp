@@ -1195,7 +1195,7 @@ bool Composition::CanShowGenerated() const {
     return !_linearHdr && !_hdrProxy && !IsFloatFormat(_swapchainFormat);
 }
 
-bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
+bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h, uint32_t rows) {
     if (fd < 0 || !_vk->vkAllocateMemory || !w || !h) {
         if (fd >= 0) CloseXferFd(fd);
         return false;
@@ -1247,6 +1247,8 @@ bool Composition::ImportGeneratedFd(int fd, uint32_t w, uint32_t h) {
     }
     CloseXferFd(fd);
     _genXfer.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    _genRows = rows ? rows : 1;
+    if (_genRows > 1) Log("[comp] generated frames imported: %u stacked, %ux%u each", _genRows, w, h / _genRows);
     Log("[comp] generated frame imported at %ux%u (%s, %s)", w, h, kXferHandleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ? "dma-buf" : "Win32 handle",
         ci.format == VK_FORMAT_R8G8B8A8_SRGB ? "RGBA sRGB" : ci.format == VK_FORMAT_B8G8R8A8_UNORM ? "BGRA UNORM, copied" : "RGBA UNORM");
     return true;
@@ -1362,7 +1364,10 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
 
     // A plain copy when the bytes are already in the swapchain's order and size: a blit on the game's own
     // queue into its swapchain froze Doom Eternal on Windows (as the overlays' blits once crashed it).
-    const bool sameSize = _genXfer.width == _width && _genXfer.height == _height;
+    // One frame of the stack: rows (slot) * frameH to (slot + 1) * frameH.
+    const uint32_t frameH = _genXfer.height / (_genRows ? _genRows : 1);
+    const int32_t top = int32_t(_genSlot * frameH);
+    const bool sameSize = _genXfer.width == _width && frameH == _height;
     const bool bgraChain = _swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM || _swapchainFormat == VK_FORMAT_B8G8R8A8_SRGB;
     const bool rgbaChain = _swapchainFormat == VK_FORMAT_R8G8B8A8_UNORM || _swapchainFormat == VK_FORMAT_R8G8B8A8_SRGB;
     const bool bgraGen = _genXfer.format == VK_FORMAT_B8G8R8A8_UNORM;
@@ -1370,6 +1375,7 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
         VkImageCopy c{};
         c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        c.srcOffset = { 0, top, 0 };
         c.extent = { _width, _height, 1 };
         _vk->vkCmdCopyImage(cb, _genXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
@@ -1379,9 +1385,10 @@ bool Composition::RecordGenerated(VkCommandBuffer cb, VkImage swapchainImage) {
     VkImageBlit b{};
     b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
     b.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    b.srcOffsets[1] = { (int32_t) _genXfer.width, (int32_t) _genXfer.height, 1 };
+    b.srcOffsets[0] = { 0, top, 0 };
+    b.srcOffsets[1] = { (int32_t) _genXfer.width, top + (int32_t) frameH, 1 };
     b.dstOffsets[1] = { (int32_t) _width, (int32_t) _height, 1 };
-    const bool same = _genXfer.width == _width && _genXfer.height == _height;
+    const bool same = sameSize;
     _vk->vkCmdBlitImage(cb, _genXfer.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     }

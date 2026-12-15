@@ -259,15 +259,20 @@ class Composition {
 
     // Frame generation, stage 2: the helper's generated frame, adopted like the answer. It is the
     // frame between this answer and the previous one, at the model's raster.
-    bool ImportGeneratedFd(int fd, uint32_t w, uint32_t h);
+    // 3x-6x (v30): the image holds `rows` frames of w x h stacked top to bottom, in order of time.
+    bool ImportGeneratedFd(int fd, uint32_t w, uint32_t h, uint32_t rows = 1);
     bool GeneratedImported() const {
-        return _genXfer.image != VK_NULL_HANDLE && _genXfer.width == _modelW && _genXfer.height == _modelH;
+        return _genXfer.image != VK_NULL_HANDLE && _genXfer.width == _modelW && _genRows >= 1 &&
+               _genXfer.height == _modelH * _genRows;
     }
+    uint32_t GeneratedRows() const { return _genRows; }
     // Whether a generated frame can be shown on this swapchain: an 8-bit frame on an SDR swapchain.
     bool CanShowGenerated() const;
     // This frame's generated frame is in the imported image (the dma-buf route).
-    bool UseImportedGenerated() {
-        _genSource = GeneratedImported() ? 1 : 0;
+    // `slot` picks the frame in the stack (0 = nearest the previous real frame).
+    bool UseImportedGenerated(uint32_t slot = 0) {
+        _genSource = GeneratedImported() && slot < _genRows ? 1 : 0;
+        _genSlot = _genSource ? slot : 0;
         return _genSource != 0;
     }
     // Or it came through the shared-memory file: copied into a staging buffer here, uploaded by
@@ -446,6 +451,8 @@ class Composition {
     HostBuffer _genStaging{};
     bool _genNoOwnership = false;
     int _genSource = 0;      // where this frame's generated frame is: 0 none, 1 _genXfer, 2 _genLocal
+    uint32_t _genRows = 1;   // frames stacked in _genXfer (v30)
+    uint32_t _genSlot = 0;   // which of them the next RecordGenerated copies
     bool _dmaBuf = false;
     bool _answerViaFd = false;
 

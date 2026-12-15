@@ -8,6 +8,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Added
+- **Frame generation 3x-6x, part 2: every generated frame is shown.** The helper copies each one into a
+  stack (one image, frame k at row k) and the stack crosses to the layer the same way the single frame did
+  (GPU to GPU, or shared memory for a game in the Steam Runtime container). The layer shows the first at
+  once and the others at even steps between it and the real frame: at 4x a quarter of the game's frame
+  time apart. 3x and up ask the swapchain for two spare images. Shared memory protocol v30 (`genCount`,
+  a larger region for the frames): rebuild everything together, and restart the helper and the game.
 - A new build shows outside the window too: the **tray icon blinks** between its normal look and a glowing one
   with a yellow badge (and asks for attention, so Plasma does not hide it), and the **taskbar** button gets a
   badge and Plasma's attention highlight (`com.canonical.Unity.LauncherEntry`). ENV_MOD does the same with its
