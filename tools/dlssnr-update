@@ -87,8 +87,8 @@ is_clone() { [ -n "$1" ] && git -C "$1" rev-parse --is-inside-work-tree >/dev/nu
 # Sets: R_STATE (update, current, blocked, error, absent), R_NOTE (why, for blocked / error), R_FROM, R_TO
 # (what is installed and what is offered, for the notice), R_TARGET (the commit to fast-forward to),
 # R_COUNT (commits behind).
-check_repo() {  # dir follow installed-version
-  local dir="$1" follow="$2" installed="$3" up remote tag latest target ahead changed touched
+check_repo() {  # dir follow installed-version [installed-commit]
+  local dir="$1" follow="$2" installed="$3" base="${4:-}" up remote tag latest target ahead changed touched
   R_STATE=error; R_NOTE=""; R_FROM="$installed"; R_TO=""; R_TARGET=""; R_COUNT=0
   if ! is_clone "$dir"; then
     R_STATE=absent; R_NOTE="not a git install"
@@ -121,24 +121,34 @@ check_repo() {  # dir follow installed-version
     fi
   else
     target="$(git -C "$dir" rev-parse "$up")"
-    R_COUNT="$(git -C "$dir" rev-list --count "HEAD..$target")"
+    # From what is installed, when that is known (a build is installed from a commit; the clone may be
+    # ahead of it), else from what is checked out (ENV_MOD runs from its clone).
+    git -C "$dir" cat-file -e "${base:-none}^{commit}" 2>/dev/null || base=HEAD
+    R_COUNT="$(git -C "$dir" rev-list --count "$base..$target")"
     R_TO="$R_COUNT new commit$([ "$R_COUNT" = 1 ] || echo s)"
     if [ "$R_COUNT" = 0 ]; then
       R_STATE=current
       return
     fi
   fi
-  R_TARGET="$target"
-  R_COUNT="$(git -C "$dir" rev-list --count "HEAD..$target")"
-
   # Never over the user's own work: commits that are not on the remote, or local changes in files the
   # update would change. Local changes elsewhere are fine (a fast-forward leaves them as they are).
-  if ! git -C "$dir" merge-base --is-ancestor HEAD "$target" 2>/dev/null; then
-    ahead="$(git -C "$dir" rev-list --count "$target..HEAD")"
+  ahead="$(git -C "$dir" rev-list --count "$up..HEAD" 2>/dev/null || echo 0)"
+  if [ "$ahead" != 0 ]; then
     R_STATE=blocked
     R_NOTE="$ahead local commit$([ "$ahead" = 1 ] || echo s) not on the remote; update by hand"
     return
   fi
+  # The clone already has the offered commit (it is newer than the release, or the build just was not
+  # installed yet): nothing to fetch in, only build what is checked out.
+  if git -C "$dir" merge-base --is-ancestor "$target" HEAD 2>/dev/null; then
+    target="$(git -C "$dir" rev-parse HEAD)"
+  elif ! git -C "$dir" merge-base --is-ancestor HEAD "$target" 2>/dev/null; then
+    R_STATE=blocked
+    R_NOTE="the clone and the remote went different ways; update by hand"
+    return
+  fi
+  R_TARGET="$target"
   changed="$(git -C "$dir" diff --name-only HEAD "$target" 2>/dev/null | sort -u)"
   touched="$(git -C "$dir" status --porcelain=v1 2>/dev/null | cut -c4- | sed 's/.* -> //' | sort -u)"
   touched="$(comm -12 <(printf '%s\n' "$changed") <(printf '%s\n' "$touched") | grep -v '^$' | head -3 | paste -sd, -)"
@@ -185,7 +195,7 @@ cmd_check() {
       vinst="$(sed -n 's/^#define DLSSNR_VERSION "\(.*\)"/\1/p' "$vdir/common/version.h" 2>/dev/null)"
     fi
     if [ -n "$vdir" ]; then
-      check_repo "$vdir" "$follow" "$vinst"
+      check_repo "$vdir" "$follow" "$vinst" "$(ini_get "$INSTALLED" commit)"
     else
       R_STATE=absent; R_NOTE="install location unknown (run local_install.sh once)"; R_FROM="$vinst"; R_TO=""; R_TARGET=""; R_COUNT=0
     fi

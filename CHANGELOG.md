@@ -7,6 +7,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- Updates, "Every new commit": a clone that already had the new commits while an older build was installed
+  said "nothing to install" (it compared the clone with GitHub, not with what is installed). A clone ahead of
+  the last release (pushed commits) no longer counts as local work.
+
 ## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window
 
 ### Added
