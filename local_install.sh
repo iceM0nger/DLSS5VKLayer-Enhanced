@@ -32,6 +32,7 @@ install_file build/native/tools/runner_probe "$LIBDIR/bin/runner_probe"
 install_file build/native/tools/dlssnr-shmctl "$LIBDIR/bin/dlssnr-shmctl"
 
 install_file dlssnr-helper "$BINDIR/dlssnr-helper"
+install_file tools/dlssnr-update "$BINDIR/dlssnr-update"
 install_file build/native/gui/dlssnr_gui "$BINDIR/dlssnr-gui"
 install_file packaging/dlssnr.desktop "$APP_DIR/dlssnr.desktop"
 
@@ -64,7 +65,7 @@ sed -e "s#./libVkLayer_NV_dlssnr.so#$LIBDIR/layer32/libVkLayer_NV_dlssnr.so#" \
     -e 's#"implementation_version"#"library_arch": "32",\n    "implementation_version"#' \
     layer_linux/manifest/VK_LAYER_NV_dlssnr.json > "$MANIFEST_DIR/VK_LAYER_NV_dlssnr.i686.json"
 
-chmod 755 "$BINDIR/dlssnr-helper" "$BINDIR/dlssnr-gui" "$LIBDIR/bin/runner_probe" "$LIBDIR/bin/dlssnr-shmctl"
+chmod 755 "$BINDIR/dlssnr-helper" "$BINDIR/dlssnr-update" "$BINDIR/dlssnr-gui" "$LIBDIR/bin/runner_probe" "$LIBDIR/bin/dlssnr-shmctl"
 chmod 755 "$LIBDIR/layer/libVkLayer_NV_dlssnr.so" "$LIBDIR/layer32/libVkLayer_NV_dlssnr.so"
 chmod 755 "$LIBDIR/helper/dlssnr_helper.exe"
 
@@ -82,5 +83,23 @@ if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-datab
 if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f "$DATADIR/icons/hicolor/index.theme" ]; then
   gtk-update-icon-cache -q -t "$DATADIR/icons/hicolor" >/dev/null 2>&1 || true
 fi
+
+# What is installed and where it was built from, for dlssnr-update (the "NEW BUILD" notice). The first
+# install also turns on a daily check; the window's Settings page changes it.
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dlssnr"
+mkdir -p "$CONFIG_DIR"
+VERSION="$(sed -n 's/^#define DLSSNR_VERSION "\(.*\)"/\1/p' common/version.h)"
+{
+  printf 'version=%s\n' "$VERSION"
+  printf 'commit=%s\n' "$(git rev-parse HEAD 2>/dev/null)"
+  printf 'dir=%s\n' "$(pwd)"
+  printf 'source=%s\n' "$(git rev-parse --is-inside-work-tree >/dev/null 2>&1 && echo git || echo files)"
+  printf 'installed=%s\n' "$(date '+%F %T')"
+} > "$CONFIG_DIR/installed.ini"
+if ! grep -q '^interval=' "$CONFIG_DIR/update.ini" 2>/dev/null; then
+  "$BINDIR/dlssnr-update" set interval daily >/dev/null 2>&1 || true
+fi
+# A new build is installed: the notice goes once the next check sees it (now, in the background).
+(setsid -f "$BINDIR/dlssnr-update" check >/dev/null 2>&1 < /dev/null) || true
 
 echo "DLSS5-NR-VKLayer Enhanced installed to $HOME/.local/"

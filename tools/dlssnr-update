@@ -1,0 +1,426 @@
+#!/bin/bash
+# dlssnr-update: checks for, and installs, new builds of DLSS5-NR-VKLayer Enhanced and ENV_MOD.
+#
+# One checker for both programs. It writes what it found to ~/.cache/dlssnr/update.ini, and both windows
+# (the DLSS5 window and ENV_MOD) read that file and show the same "NEW BUILD" notice. A systemd user timer
+# runs the check on the interval chosen in the window (off / 6h / 12h / daily / weekly).
+#
+# Git installs (a clone built with tools/meson-build.sh && ./local_install.sh, ENV_MOD run from its clone):
+# the check fetches (the working tree is never touched) and compares. "apply" fast-forwards, builds,
+# installs and restarts the helper and both windows. A clone with local commits, or local changes in the
+# files an update touches, is left alone and the notice says why.
+set -uo pipefail
+
+PROG=dlssnr-update
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dlssnr"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/dlssnr"
+CONFIG="$CONFIG_DIR/update.ini"
+INSTALLED="$CONFIG_DIR/installed.ini"
+STATE="$CACHE_DIR/update.ini"
+NOTES="$CACHE_DIR/update-notes.md"
+LOCK="$CACHE_DIR/update.lock"
+BINDIR="$HOME/.local/bin"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+# Never wait for a password prompt (a timer has nobody to answer it).
+export GIT_TERMINAL_PROMPT=0
+export GIT_ASKPASS=/bin/true
+export LC_ALL=C
+
+usage() {
+  cat <<EOF
+usage: $PROG <command>
+
+  check [--notify]     look for new builds of both programs; writes $STATE
+                       --notify: a desktop notification the first time a build is seen
+  apply                fast-forward, build, install and restart (run it in a terminal)
+  terminal             open a terminal that runs "apply" (what the Update button does)
+  set interval V       off, 6h, 12h, daily or weekly; sets up the timer
+  set follow V         releases (tagged versions, default) or commits (every pushed commit)
+  timer                (re)write the systemd user timer from the interval
+  status               print the last check
+EOF
+}
+
+ini_get() {  # file key
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -1
+}
+
+ini_set() {  # file key value -- replaces or appends, atomically
+  local file="$1" key="$2" value="$3" tmp
+  mkdir -p "$(dirname "$file")"
+  tmp="$file.new.$$"
+  { [ -f "$file" ] && grep -v "^$key=" "$file"; printf '%s=%s\n' "$key" "$value"; } > "$tmp" && mv -f "$tmp" "$file"
+}
+
+say() { printf '%s\n' "$*"; }
+
+# ── where the programs are ───────────────────────────────────────────────────
+
+vklayer_dir() {
+  local d
+  d="$(ini_get "$CONFIG" vklayer_dir)"
+  [ -n "$d" ] || d="$(ini_get "$INSTALLED" dir)"
+  printf '%s' "$d"
+}
+
+envmod_dir() {
+  local d f
+  d="$(ini_get "$CONFIG" envmod_dir)"
+  if [ -z "$d" ]; then
+    # Where env_mod-run really lives (it runs from its clone), else the window's menu entry.
+    f="$(command -v env_mod-run 2>/dev/null || true)"
+    [ -n "$f" ] && d="$(dirname "$(readlink -f "$f")")"
+  fi
+  if [ -z "$d" ] || [ ! -f "$d/envmod-gui-gtk.py" ]; then
+    f="${XDG_DATA_HOME:-$HOME/.local/share}/applications/org.envmod.gui.desktop"
+    [ -f "$f" ] && d="$(sed -n 's/^Exec=.*"\(.*\)\/envmod-gui-gtk\.py".*/\1/p' "$f" | head -1)"
+  fi
+  [ -n "$d" ] && [ -f "$d/envmod-gui-gtk.py" ] && printf '%s' "$d"
+}
+
+is_clone() { [ -n "$1" ] && git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+# ── one program's check ──────────────────────────────────────────────────────
+#
+# Sets: R_STATE (update, current, blocked, error, absent), R_NOTE (why, for blocked / error), R_FROM, R_TO
+# (what is installed and what is offered, for the notice), R_TARGET (the commit to fast-forward to),
+# R_COUNT (commits behind).
+check_repo() {  # dir follow installed-version
+  local dir="$1" follow="$2" installed="$3" up remote tag latest target ahead changed touched
+  R_STATE=error; R_NOTE=""; R_FROM="$installed"; R_TO=""; R_TARGET=""; R_COUNT=0
+  if ! is_clone "$dir"; then
+    R_STATE=absent; R_NOTE="not a git install"
+    return
+  fi
+  up="$(git -C "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"
+  if [ -z "$up" ]; then
+    R_NOTE="the branch $(git -C "$dir" branch --show-current) follows no remote branch"
+    return
+  fi
+  remote="${up%%/*}"
+  if ! timeout 90 git -C "$dir" fetch --quiet --tags "$remote" >/dev/null 2>&1; then
+    R_NOTE="could not reach $(git -C "$dir" remote get-url "$remote" 2>/dev/null || echo "$remote")"
+    return
+  fi
+
+  if [ "$follow" = releases ]; then
+    # The newest version tag on the branch being followed: 0.5.8-1, or 1.2.0.
+    tag="$(git -C "$dir" tag --merged "$up" 2>/dev/null | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$' |
+           sort -V | tail -1)"
+    if [ -z "$tag" ]; then follow=commits; fi
+  fi
+  if [ "$follow" = releases ]; then
+    latest="${tag#v}"; latest="${latest%-*}"
+    target="$(git -C "$dir" rev-list -n1 "$tag")"
+    R_TO="$latest"
+    if [ -n "$installed" ] && [ "$(printf '%s\n%s\n' "$installed" "$latest" | sort -V | tail -1)" = "$installed" ]; then
+      R_STATE=current
+      return
+    fi
+  else
+    target="$(git -C "$dir" rev-parse "$up")"
+    R_COUNT="$(git -C "$dir" rev-list --count "HEAD..$target")"
+    R_TO="$R_COUNT new commit$([ "$R_COUNT" = 1 ] || echo s)"
+    if [ "$R_COUNT" = 0 ]; then
+      R_STATE=current
+      return
+    fi
+  fi
+  R_TARGET="$target"
+  R_COUNT="$(git -C "$dir" rev-list --count "HEAD..$target")"
+
+  # Never over the user's own work: commits that are not on the remote, or local changes in files the
+  # update would change. Local changes elsewhere are fine (a fast-forward leaves them as they are).
+  if ! git -C "$dir" merge-base --is-ancestor HEAD "$target" 2>/dev/null; then
+    ahead="$(git -C "$dir" rev-list --count "$target..HEAD")"
+    R_STATE=blocked
+    R_NOTE="$ahead local commit$([ "$ahead" = 1 ] || echo s) not on the remote; update by hand"
+    return
+  fi
+  changed="$(git -C "$dir" diff --name-only HEAD "$target" 2>/dev/null | sort -u)"
+  touched="$(git -C "$dir" status --porcelain=v1 2>/dev/null | cut -c4- | sed 's/.* -> //' | sort -u)"
+  touched="$(comm -12 <(printf '%s\n' "$changed") <(printf '%s\n' "$touched") | grep -v '^$' | head -3 | paste -sd, -)"
+  if [ -n "$touched" ]; then
+    R_STATE=blocked
+    R_NOTE="local changes in files the update changes ($touched); update by hand"
+    return
+  fi
+  R_STATE=update
+}
+
+# What changed: the CHANGELOG sections newer than the installed version, else the commit titles.
+notes_for() {  # title dir target installed
+  local title="$1" dir="$2" target="$3" installed="$4"
+  printf '# %s\n\n' "$title"
+  if git -C "$dir" cat-file -e "$target:CHANGELOG.md" 2>/dev/null && [ -n "$installed" ]; then
+    git -C "$dir" show "$target:CHANGELOG.md" | awk -v inst="$installed" '
+      /^## \[/ { if (index($0, "## [" inst "]") == 1) exit; started = 1 }
+      started' | sed '/^## \[Unreleased\]$/d'
+  else
+    git -C "$dir" log --format='- %s' "HEAD..$target" | head -40
+  fi
+  printf '\n'
+}
+
+cmd_check() {
+  local notify=0 follow vdir edir vinst einst any=0 shown
+  [ "${1:-}" = --notify ] && notify=1
+  mkdir -p "$CACHE_DIR"
+  exec 9>"$LOCK"
+  flock -w 120 9 || { say "$PROG: another check is running"; return 1; }
+  follow="$(ini_get "$CONFIG" follow)"; [ "$follow" = commits ] || follow=releases
+
+  local tmp="$STATE.new.$$" ntmp="$NOTES.new.$$"
+  : > "$ntmp"
+  {
+    printf 'checked=%s\n' "$(date '+%F %T')"
+    printf 'checked_epoch=%s\n' "$(date +%s)"
+    printf 'follow=%s\n' "$follow"
+
+    vdir="$(vklayer_dir)"
+    vinst="$(ini_get "$INSTALLED" version)"
+    if [ -z "$vinst" ] && is_clone "$vdir"; then
+      vinst="$(sed -n 's/^#define DLSSNR_VERSION "\(.*\)"/\1/p' "$vdir/common/version.h" 2>/dev/null)"
+    fi
+    if [ -n "$vdir" ]; then
+      check_repo "$vdir" "$follow" "$vinst"
+    else
+      R_STATE=absent; R_NOTE="install location unknown (run local_install.sh once)"; R_FROM="$vinst"; R_TO=""; R_TARGET=""; R_COUNT=0
+    fi
+    printf 'vklayer_dir=%s\nvklayer_state=%s\nvklayer_note=%s\nvklayer_installed=%s\nvklayer_latest=%s\nvklayer_target=%s\nvklayer_commits=%s\n' \
+      "$vdir" "$R_STATE" "$R_NOTE" "$R_FROM" "$R_TO" "$R_TARGET" "$R_COUNT"
+    if [ "$R_STATE" = update ]; then any=1; notes_for "DLSS5-NR-VKLayer Enhanced $R_TO" "$vdir" "$R_TARGET" "$vinst" >> "$ntmp"; fi
+
+    # ENV_MOD runs from its clone: what is checked out is what runs.
+    edir="$(envmod_dir)"
+    einst=""
+    is_clone "$edir" && einst="$(git -C "$edir" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//; s/-[0-9]*$//')"
+    if [ -n "$edir" ]; then
+      check_repo "$edir" "$follow" "$einst"
+    else
+      R_STATE=absent; R_NOTE="ENV_MOD not found"; R_FROM=""; R_TO=""; R_TARGET=""; R_COUNT=0
+    fi
+    printf 'envmod_dir=%s\nenvmod_state=%s\nenvmod_note=%s\nenvmod_installed=%s\nenvmod_latest=%s\nenvmod_target=%s\nenvmod_commits=%s\n' \
+      "$edir" "$R_STATE" "$R_NOTE" "$R_FROM" "$R_TO" "$R_TARGET" "$R_COUNT"
+    if [ "$R_STATE" = update ]; then any=1; notes_for "ENV_MOD ($R_TO)" "$edir" "$R_TARGET" "" >> "$ntmp"; fi
+
+    printf 'available=%s\n' "$any"
+  } > "$tmp"
+  mv -f "$tmp" "$STATE"
+  mv -f "$ntmp" "$NOTES"
+
+  # The notice's second line, for the notification and "status".
+  shown="$(headline)"
+  if [ "$notify" = 1 ] && [ -n "$shown" ] && [ "$(ini_get "$CONFIG" notified)" != "$shown" ]; then
+    command -v notify-send >/dev/null 2>&1 &&
+      notify-send -a "DLSS5-NR-VKLayer Enhanced" -i io.github.dlss5vklayer.gui "NEW BUILD" "$shown" 2>/dev/null
+    ini_set "$CONFIG" notified "$shown"
+  fi
+  [ -n "$shown" ] && say "NEW BUILD: $shown" || say "No new build ($(ini_get "$STATE" checked))."
+  local s
+  for p in vklayer envmod; do
+    s="$(ini_get "$STATE" ${p}_state)"
+    [ "$s" = blocked ] || [ "$s" = error ] && say "  $p: $(ini_get "$STATE" ${p}_note)"
+  done
+  return 0
+}
+
+# "0.5.8 available" / "ENV_MOD: 3 new commits" / both, from the last check.
+headline() {
+  local out="" v e
+  if [ "$(ini_get "$STATE" vklayer_state)" = update ]; then
+    v="$(ini_get "$STATE" vklayer_latest)"
+    case "$v" in *commit*) out="DLSS5-NR-VKLayer: $v" ;; *) out="$v available" ;; esac
+  fi
+  if [ "$(ini_get "$STATE" envmod_state)" = update ]; then
+    e="ENV_MOD: $(ini_get "$STATE" envmod_latest)"
+    case "$(ini_get "$STATE" envmod_latest)" in *commit*) ;; *) e="ENV_MOD $(ini_get "$STATE" envmod_latest) available" ;; esac
+    out="${out:+$out · }$e"
+  fi
+  printf '%s' "$out"
+}
+
+# ── install ──────────────────────────────────────────────────────────────────
+
+games_using_layer() {
+  local p name
+  for p in /proc/[0-9]*; do
+    [ "${p#/proc/}" = "$$" ] && continue
+    grep -q 'libVkLayer_NV_dlssnr' "$p/maps" 2>/dev/null || continue
+    name="$(tr -d '\0' < "$p/comm" 2>/dev/null)"
+    case "$name" in dlssnr-gui*|kwin*|plasmashell|Xwayland) continue ;; esac
+    printf '%s\n' "$name"
+  done | sort -u | paste -sd, -
+}
+
+restart_apps() {
+  local edir="$1" restarted=""
+  if pgrep -f 'dlssnr_helper\.exe' >/dev/null 2>&1; then
+    say "Restarting the helper..."
+    "$BINDIR/dlssnr-helper" restart >/dev/null 2>&1 && restarted="helper"
+  fi
+  if pgrep -x dlssnr-gui-gtk >/dev/null 2>&1; then
+    say "Restarting the DLSS5 window..."
+    pkill -x dlssnr-gui-gtk; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x dlssnr-gui-gtk >/dev/null || break; sleep 0.3; done
+    setsid -f "$BINDIR/dlssnr-gui-gtk" >/dev/null 2>&1 < /dev/null
+    restarted="${restarted:+$restarted, }DLSS5 window"
+  fi
+  if [ -n "$edir" ] && pgrep -f 'envmod-gui-gtk\.py' >/dev/null 2>&1; then
+    say "Restarting ENV_MOD..."
+    pkill -f 'envmod-gui-gtk\.py'; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f 'envmod-gui-gtk\.py' >/dev/null || break; sleep 0.3; done
+    setsid -f /usr/bin/python3 "$edir/envmod-gui-gtk.py" >/dev/null 2>&1 < /dev/null
+    restarted="${restarted:+$restarted, }ENV_MOD"
+  fi
+  say "Restarted: ${restarted:-nothing was running}."
+}
+
+cmd_apply() {
+  say "== Looking for new builds =="
+  cmd_check || return 1
+  local vs es vdir edir games ans ok=1 did=0
+  vs="$(ini_get "$STATE" vklayer_state)"; es="$(ini_get "$STATE" envmod_state)"
+  vdir="$(ini_get "$STATE" vklayer_dir)"; edir="$(ini_get "$STATE" envmod_dir)"
+  if [ "$vs" != update ] && [ "$es" != update ]; then
+    say "Nothing to install."
+    return 0
+  fi
+
+  games="$(games_using_layer)"
+  if [ -n "$games" ]; then
+    say ""
+    say "These programs have the layer loaded and keep the old one until they are restarted: $games"
+    printf 'Install anyway? [Y/n] '
+    read -r ans || ans=n
+    case "$ans" in n|N|no) say "Nothing installed."; return 0 ;; esac
+  fi
+
+  if [ "$es" = update ]; then
+    say ""
+    say "== ENV_MOD =="
+    if git -C "$edir" merge --ff-only "$(ini_get "$STATE" envmod_target)"; then did=1; else ok=0; say "ENV_MOD: the fast-forward failed; left as it was."; fi
+  fi
+  if [ "$vs" = update ]; then
+    say ""
+    say "== DLSS5-NR-VKLayer Enhanced =="
+    if git -C "$vdir" merge --ff-only "$(ini_get "$STATE" vklayer_target)"; then
+      if (cd "$vdir" && tools/meson-build.sh && ./local_install.sh); then
+        did=1
+      else
+        ok=0
+        say ""
+        say "The build failed: the installed build was not changed and nothing is restarted."
+        say "The source is updated; fix the error and run: cd \"$vdir\" && tools/meson-build.sh && ./local_install.sh"
+      fi
+    else
+      ok=0; say "DLSS5-NR-VKLayer: the fast-forward failed; left as it was."
+    fi
+  fi
+
+  if [ "$ok" = 1 ] && [ "$did" = 1 ]; then
+    say ""
+    restart_apps "$edir"
+    [ -n "$games" ] && say "Restart these to use the new layer: $games"
+  fi
+  say ""
+  cmd_check >/dev/null 2>&1
+  [ "$ok" = 1 ] && say "Done." || say "Finished with errors (see above)."
+  [ "$ok" = 1 ]
+}
+
+cmd_terminal() {
+  local self run
+  self="$(readlink -f "$0")"
+  run="\"$self\" apply; echo; read -r -p 'Press Enter to close.' _"
+  for t in konsole kgx gnome-terminal xfce4-terminal alacritty kitty xterm; do
+    command -v "$t" >/dev/null 2>&1 || continue
+    case "$t" in
+      konsole) setsid -f konsole --hide-menubar -p tabtitle="DLSS5 update" -e bash -c "$run" ;;
+      gnome-terminal|kgx) setsid -f "$t" -- bash -c "$run" ;;
+      xfce4-terminal) setsid -f xfce4-terminal -x bash -c "$run" ;;
+      *) setsid -f "$t" -e bash -c "$run" ;;
+    esac >/dev/null 2>&1 < /dev/null
+    return 0
+  done
+  say "$PROG: no terminal found; run \"$self apply\" in one"
+  return 1
+}
+
+# ── the timer ────────────────────────────────────────────────────────────────
+
+cmd_timer() {
+  local interval every self
+  interval="$(ini_get "$CONFIG" interval)"; [ -n "$interval" ] || interval=daily
+  case "$interval" in
+    6h) every=6h ;; 12h) every=12h ;; daily) every=1d ;; weekly) every=7d ;; off) every="" ;;
+    *) say "$PROG: unknown interval '$interval'"; return 2 ;;
+  esac
+  command -v systemctl >/dev/null 2>&1 || { say "$PROG: no systemctl; no timer"; return 1; }
+  if [ -z "$every" ]; then
+    systemctl --user disable --now dlssnr-update.timer >/dev/null 2>&1
+    rm -f "$UNIT_DIR/dlssnr-update.timer" "$UNIT_DIR/dlssnr-update.service"
+    systemctl --user daemon-reload >/dev/null 2>&1
+    say "Update checks are off."
+    return 0
+  fi
+  self="$(readlink -f "$0")"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/dlssnr-update.service" <<EOF
+[Unit]
+Description=Check for new builds of DLSS5-NR-VKLayer Enhanced and ENV_MOD
+
+[Service]
+Type=oneshot
+ExecStart="$self" check --notify
+EOF
+  cat > "$UNIT_DIR/dlssnr-update.timer" <<EOF
+[Unit]
+Description=Check for new builds of DLSS5-NR-VKLayer Enhanced and ENV_MOD ($interval)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=$every
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload >/dev/null 2>&1
+  systemctl --user enable --now dlssnr-update.timer >/dev/null 2>&1 || { say "$PROG: could not start the timer"; return 1; }
+  say "Checking for updates: $interval."
+}
+
+cmd_set() {
+  case "${1:-}" in
+    interval)
+      case "${2:-}" in off|6h|12h|daily|weekly) ;; *) usage; return 2 ;; esac
+      ini_set "$CONFIG" interval "$2"; cmd_timer ;;
+    follow)
+      case "${2:-}" in releases|commits) ;; *) usage; return 2 ;; esac
+      ini_set "$CONFIG" follow "$2"; say "Following $2." ;;
+    *) usage; return 2 ;;
+  esac
+}
+
+cmd_status() {
+  [ -f "$STATE" ] || { say "Not checked yet."; return 0; }
+  local h; h="$(headline)"
+  say "Last check: $(ini_get "$STATE" checked) (interval $(ini_get "$CONFIG" interval || true), following $(ini_get "$STATE" follow))"
+  say "${h:+NEW BUILD: $h}"
+  for p in vklayer envmod; do
+    say "  $p: $(ini_get "$STATE" ${p}_state) $(ini_get "$STATE" ${p}_installed) -> $(ini_get "$STATE" ${p}_latest) $(ini_get "$STATE" ${p}_note)"
+  done
+}
+
+case "${1:-}" in
+  check) shift; cmd_check "$@" ;;
+  apply) cmd_apply ;;
+  terminal) cmd_terminal ;;
+  set) shift; cmd_set "$@" ;;
+  timer) cmd_timer ;;
+  status) cmd_status ;;
+  headline) headline; echo ;;
+  ""|-h|--help|help) usage ;;
+  *) usage; exit 2 ;;
+esac

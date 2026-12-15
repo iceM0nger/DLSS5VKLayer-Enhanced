@@ -7,6 +7,17 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Updates.** `dlssnr-update` looks for new builds of this project and of ENV_MOD on a systemd user timer
+  (Settings -> Updates: off, every 6 or 12 hours, daily (default), weekly; released versions or every commit).
+  While one is out, the **NEW BUILD** mark at the top of the window, and the same one in ENV_MOD's header,
+  says "0.5.8 available"; click it to see what changed and **Update now**: a terminal fast-forwards both clones,
+  builds, installs and restarts the helper and both windows. A clone with local commits, or local changes in
+  files the update touches, is never updated (the Updates section says why). A game that is running keeps the
+  old layer until it is restarted; the update asks first. After the update the mark goes.
+- `local_install.sh` installs `dlssnr-update`, records what it installed (`~/.config/dlssnr/installed.ini`) and
+  turns the daily check on the first time.
+
 ## [0.5.7] — 2026-12-15 — Every setting per game with ENV_MOD
 
 ### Added

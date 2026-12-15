@@ -660,6 +660,12 @@ constexpr const char* kBuildStamp = __DATE__ " " __TIME__ " UTC";
 constexpr int kNewBuildRuns = 3;
 bool NewBuildShown() { return A.buildRuns <= kNewBuildRuns; }
 
+// The update check's mark and settings (defined further down, after the helpers they use).
+namespace update {
+void Refresh();
+void BuildSection(GtkWidget* page);
+}  // namespace update
+
 void LoadGtkIni() {
     for (const auto& kv : ReadIni(GtkIniPath())) {
         if (kv.first == "width") A.gtkW = std::max(560, atoi(kv.second.c_str()));
@@ -5207,6 +5213,9 @@ void BuildSettings(GtkWidget* stack) {
         BuildStreamSection(page);
     }
     {
+        update::BuildSection(page);
+    }
+    {
         Section s = AddSection(page, "Maintenance", "red");
         GtkWidget* log = ActionRow(s, "Helper log", A.logPath.c_str());
         GtkWidget* open = Button("Open");
@@ -5416,6 +5425,7 @@ void UpdateStatus() {
 gboolean OnTick(gpointer) {
     if (!A.win) return G_SOURCE_REMOVE;
     UpdateStatus();
+    update::Refresh();
     return G_SOURCE_CONTINUE;
 }
 
@@ -5669,6 +5679,244 @@ GtkWidget* MakeBanner() {
 
 }  // namespace crashlog
 
+// ── updates: the NEW BUILD mark and Settings -> Updates ──
+//
+// dlssnr-update (tools/) does the work: it checks both programs (this one and ENV_MOD) on a systemd user
+// timer and writes ~/.cache/dlssnr/update.ini; ENV_MOD's window reads the same file. Here the header's
+// NEW BUILD mark says "0.5.8 available" while a build is offered, and its popover shows what changed and
+// runs the update in a terminal (fast-forward, build, install, restart). When nothing is offered the mark
+// is the build stamp of a freshly installed build, as before, or hidden.
+namespace update {
+
+GtkWidget* g_mark = nullptr;     // the header's menu button
+GtkWidget* g_label = nullptr;    // its two lines
+GtkWidget* g_head = nullptr;     // the popover's first line
+GtkWidget* g_notes = nullptr;    // the popover's text
+GtkWidget* g_updateBtn = nullptr;
+GtkWidget* g_checkedRow = nullptr;
+bool g_stamp = false;            // the build stamp is still due (the first starts of a build)
+gint64 g_seen = -2;              // the state file's mtime last read
+bool g_offered = false;
+
+const char* const kIntervals[] = {"off", "6h", "12h", "daily", "weekly"};
+const gint64 kIntervalSec[] = {0, 6 * 3600, 12 * 3600, 24 * 3600, 7 * 24 * 3600};
+
+std::string CacheDir() { return Env("XDG_CACHE_HOME", Home() + "/.cache") + "/dlssnr"; }
+std::string StatePath() { return CacheDir() + "/update.ini"; }
+std::string NotesPath() { return CacheDir() + "/update-notes.md"; }
+std::string ConfigPath() { return ConfigDir() + "/update.ini"; }
+
+std::string Get(const std::vector<std::pair<std::string, std::string>>& kv, const char* key) {
+    std::string v;
+    for (const auto& p : kv)
+        if (p.first == key) v = p.second;
+    return v;
+}
+
+std::string Tool() {
+    const std::string own = Home() + "/.local/bin/dlssnr-update";
+    if (Exists(own)) return own;
+    gchar* found = g_find_program_in_path("dlssnr-update");
+    std::string out = found ? found : "";
+    g_free(found);
+    return out;
+}
+
+bool Run(std::initializer_list<const char*> args) {
+    const std::string tool = Tool();
+    if (tool.empty()) {
+        Toast("dlssnr-update is not installed: run local_install.sh once");
+        return false;
+    }
+    std::vector<gchar*> argv;
+    argv.push_back(const_cast<gchar*>(tool.c_str()));
+    for (const char* a : args) argv.push_back(const_cast<gchar*>(a));
+    argv.push_back(nullptr);
+    GError* err = nullptr;
+    const bool ok = g_spawn_async(nullptr, argv.data(), nullptr,
+                                  GSpawnFlags(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL), nullptr,
+                                  nullptr, nullptr, &err);
+    if (err) g_error_free(err);
+    return ok;
+}
+
+// The notice's second line, the same words as dlssnr-update's and ENV_MOD's.
+std::string Headline(const std::vector<std::pair<std::string, std::string>>& st) {
+    std::string out;
+    if (Get(st, "vklayer_state") == "update") {
+        const std::string v = Get(st, "vklayer_latest");
+        out = v.find("commit") != std::string::npos ? "DLSS5-NR-VKLayer: " + v : v + " available";
+    }
+    if (Get(st, "envmod_state") == "update") {
+        const std::string v = Get(st, "envmod_latest");
+        const std::string e = v.find("commit") != std::string::npos ? "ENV_MOD: " + v : "ENV_MOD " + v + " available";
+        out += (out.empty() ? "" : " · ") + e;
+    }
+    return out;
+}
+
+int IntervalIndex() {
+    const std::string v = Get(ReadIni(ConfigPath()), "interval");
+    for (int i = 0; i < 5; ++i)
+        if (v == kIntervals[i]) return i;
+    return 3;  // daily
+}
+
+void SetMark(const std::string& line1, const std::string& line2) {
+    gchar* a = g_markup_escape_text(line2.c_str(), -1);
+    gtk_label_set_markup(GTK_LABEL(g_label), (std::string("<b>") + line1 + "</b>\n" + a).c_str());
+    g_free(a);
+}
+
+// Every second from the tick: cheap unless the state file changed.
+void Refresh() {
+    if (!g_mark) return;
+    GStatBuf st{};
+    const gint64 mtime = g_stat(StatePath().c_str(), &st) == 0 ? gint64(st.st_mtime) : -1;
+    if (mtime == g_seen) return;
+    g_seen = mtime;
+    const auto kv = ReadIni(StatePath());
+    const std::string line = Headline(kv);
+    g_offered = !line.empty();
+    const std::string checked = Get(kv, "checked");
+    if (g_offered) {
+        SetMark("NEW BUILD", line);
+        gtk_widget_set_tooltip_text(g_mark, "A new build is out: click for what changed and to update");
+        SetText(g_head, "NEW BUILD: " + line);
+        gchar* text = nullptr;
+        gsize len = 0;
+        std::string notes;
+        if (g_file_get_contents(NotesPath().c_str(), &text, &len, nullptr)) {
+            notes.assign(text, len);
+            g_free(text);
+        }
+        if (notes.size() > 8000) notes = notes.substr(0, 8000) + "\n…";
+        SetText(g_notes, notes.empty() ? std::string("No notes came with it.") : notes);
+    } else {
+        SetMark("NEW BUILD", kBuildStamp);
+        gtk_widget_set_tooltip_text(g_mark, "This build is new on this computer");
+        SetText(g_head, std::string("This build: ") + DLSSNR_VERSION + ", built " + kBuildStamp);
+        SetText(g_notes, checked.empty() ? std::string("No check for a newer build yet.")
+                                         : "No newer build found (checked " + checked + ").");
+    }
+    gtk_widget_set_visible(g_updateBtn, g_offered);
+    gtk_widget_set_visible(g_mark, g_offered || g_stamp);
+
+    if (g_checkedRow) {
+        std::string sub = checked.empty() ? std::string("not yet") : checked;
+        if (g_offered) sub += "  ·  NEW BUILD: " + line;
+        for (const char* p : {"vklayer", "envmod"}) {
+            const std::string state = Get(kv, (std::string(p) + "_state").c_str());
+            if (state == "blocked" || state == "error")
+                sub += std::string("\n") + (p[0] == 'v' ? "DLSS5-NR-VKLayer: " : "ENV_MOD: ") +
+                       Get(kv, (std::string(p) + "_note").c_str());
+        }
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(g_checkedRow), sub.c_str());
+    }
+}
+
+// At start: check now when the last check is older than the interval (the timer may not have run yet).
+void CheckIfDue() {
+    const int i = IntervalIndex();
+    if (kIntervalSec[i] == 0 || Tool().empty()) return;
+    const gint64 last = g_ascii_strtoll(Get(ReadIni(StatePath()), "checked_epoch").c_str(), nullptr, 10);
+    if (g_get_real_time() / G_USEC_PER_SEC - last >= kIntervalSec[i]) Run({"check"});
+}
+
+void MakeMark(GtkWidget* header, bool stampDue) {
+    if (kNativeWindows) {
+        if (!stampDue) return;
+    }
+    g_stamp = stampDue;
+    g_label = gtk_label_new(nullptr);
+    gtk_label_set_justify(GTK_LABEL(g_label), GTK_JUSTIFY_CENTER);
+    gtk_widget_add_css_class(g_label, "caption");
+    gtk_widget_add_css_class(g_label, "new-build");
+    g_mark = gtk_menu_button_new();
+    gtk_menu_button_set_child(GTK_MENU_BUTTON(g_mark), g_label);
+    gtk_widget_add_css_class(g_mark, "flat");
+    gtk_widget_set_valign(g_mark, GTK_ALIGN_CENTER);
+
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_set_margin_start(box, 8);
+    gtk_widget_set_margin_end(box, 8);
+    gtk_widget_set_margin_top(box, 8);
+    gtk_widget_set_margin_bottom(box, 8);
+    g_head = gtk_label_new("");
+    gtk_widget_add_css_class(g_head, "heading");
+    gtk_label_set_xalign(GTK_LABEL(g_head), 0.0f);
+    gtk_box_append(GTK_BOX(box), g_head);
+    g_notes = gtk_label_new("");
+    gtk_label_set_wrap(GTK_LABEL(g_notes), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(g_notes), 0.0f);
+    gtk_label_set_yalign(GTK_LABEL(g_notes), 0.0f);
+    gtk_label_set_selectable(GTK_LABEL(g_notes), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(g_notes), 90);
+    GtkWidget* scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 360);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), g_notes);
+    gtk_box_append(GTK_BOX(box), scroll);
+    GtkWidget* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+    GtkWidget* check = gtk_button_new_with_label("Check now");
+    g_signal_connect(check, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+                         if (Run({"check"})) Toast("Checking for a new build…");
+                     }), nullptr);
+    g_updateBtn = gtk_button_new_with_label("Update now");
+    gtk_widget_add_css_class(g_updateBtn, "suggested-action");
+    gtk_widget_set_tooltip_text(g_updateBtn, "Opens a terminal that downloads, builds and installs the new build, "
+                                             "then restarts the helper and both windows");
+    g_signal_connect(g_updateBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+                         if (Run({"terminal"})) Toast("Updating in a terminal; the windows restart when it is done");
+                         gtk_menu_button_popdown(GTK_MENU_BUTTON(g_mark));
+                     }), nullptr);
+    gtk_box_append(GTK_BOX(buttons), check);
+    gtk_box_append(GTK_BOX(buttons), g_updateBtn);
+    gtk_box_append(GTK_BOX(box), buttons);
+    GtkWidget* pop = gtk_popover_new();
+    gtk_popover_set_child(GTK_POPOVER(pop), box);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(g_mark), pop);
+
+    adw_header_bar_pack_start(ADW_HEADER_BAR(header), g_mark);
+    Refresh();
+    if (!kNativeWindows) CheckIfDue();
+}
+
+void BuildSection(GtkWidget* page) {
+    Section s = AddSection(page, "Updates", "yellow",
+                           "Looks for new builds of DLSS5-NR-VKLayer Enhanced and ENV_MOD. When one is out, the "
+                           "NEW BUILD mark at the top says so; click it to see what changed and to update.");
+    LinuxOnly(s);
+    GtkWidget* every = Append(s, Titled(ComboRow({"Off", "Every 6 hours", "Every 12 hours", "Daily", "Weekly"}),
+                                        "Check for updates", "A background check (a systemd user timer), also "
+                                        "when this window is closed."));
+    adw_combo_row_set_selected(ADW_COMBO_ROW(every), guint(IntervalIndex()));
+    g_signal_connect(every, "notify::selected", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+                         const guint i = adw_combo_row_get_selected(ADW_COMBO_ROW(row));
+                         if (i < 5 && Run({"set", "interval", kIntervals[i]}))
+                             Toast(i == 0 ? "Update checks are off" : "Update checks set");
+                     }), nullptr);
+    GtkWidget* follow = Append(s, Titled(ComboRow({"Released versions", "Every new commit"}), "Offer",
+                                         "Released versions: tagged releases only (0.5.8). Every new commit: "
+                                         "anything pushed, for testing."));
+    adw_combo_row_set_selected(ADW_COMBO_ROW(follow), Get(ReadIni(ConfigPath()), "follow") == "commits" ? 1u : 0u);
+    g_signal_connect(follow, "notify::selected", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
+                         const bool commits = adw_combo_row_get_selected(ADW_COMBO_ROW(row)) == 1;
+                         if (Run({"set", "follow", commits ? "commits" : "releases"})) Run({"check"});
+                     }), nullptr);
+    g_checkedRow = ActionRow(s, "Last check");
+    GtkWidget* now = Button("Check now");
+    g_signal_connect(now, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
+                         if (Run({"check"})) Toast("Checking for a new build…");
+                     }), nullptr);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(g_checkedRow), now);
+    g_seen = -2;  // fill the row at the next tick
+}
+
+}  // namespace update
+
 GtkWidget* g_layoutReset = nullptr;
 
 void OnLayoutToggle(GtkToggleButton* b, gpointer) {
@@ -5752,15 +6000,8 @@ void Activate(GtkApplication* app, gpointer) {
         // Which build this is, in plain sight next to the icon: test builds come often, and an install from
         // an old folder otherwise looks exactly like the new one. Two lines; gone after the build's first
         // kNewBuildRuns starts (the Info tab's Version row still says when it was built).
-        if (NewBuildShown()) {
-            GtkWidget* mark = gtk_label_new(nullptr);
-            gtk_label_set_markup(GTK_LABEL(mark), (std::string("<b>NEW BUILD</b>\n") + kBuildStamp).c_str());
-            gtk_label_set_justify(GTK_LABEL(mark), GTK_JUSTIFY_CENTER);
-            gtk_widget_add_css_class(mark, "caption");
-            gtk_widget_add_css_class(mark, "new-build");
-            gtk_widget_set_valign(mark, GTK_ALIGN_CENTER);
-            adw_header_bar_pack_start(ADW_HEADER_BAR(header), mark);
-        }
+        // The same mark says "NEW BUILD / 0.5.8 available" while dlssnr-update offers one (see update::).
+        update::MakeMark(header, NewBuildShown());
     }
     {
         // The desktop's button layout (KDE: "icon:minimize,maximize,close") would add a second, static icon.

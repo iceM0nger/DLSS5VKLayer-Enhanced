@@ -1079,3 +1079,31 @@ new ENV_MOD with an old helper still applies. The window shows the game while `/
 running through ENV_MOD (last: NAME)"; a file without a pid counts as ended. If a launcher chain forks and
 exits, the pid ends early: ENV_MOD's exit watcher now logs that ("ended after N s").
 
+## Update check (2026-12-15, step 2 of the user's three)
+
+`tools/dlssnr-update` (bash, installed to ~/.local/bin): `check [--notify]`, `apply`, `terminal`,
+`set interval off|6h|12h|daily|weekly`, `set follow releases|commits`, `timer`, `status`.
+- Config `~/.config/dlssnr/update.ini` (interval, follow, optional vklayer_dir/envmod_dir); `installed.ini` from
+  local_install.sh (version, commit, dir). State `~/.cache/dlssnr/update.ini` (per program: state
+  update/current/blocked/error/absent, note, installed, latest, target commit) and `update-notes.md` (the
+  CHANGELOG sections newer than the installed version, else commit titles). flock'd.
+- Check: `git fetch --tags` of the branch's own upstream (the Enhanced clone follows `mine`, never origin);
+  releases = newest version tag merged into the upstream branch, compared with `sort -V`; commits = HEAD..@{u}.
+  No tags (ENV_MOD) falls back to commits. GIT_TERMINAL_PROMPT=0, 90 s timeout.
+- Blocked: HEAD not an ancestor of the target (local commits), or local changes in files the target changes;
+  other local changes (the deleted workflows here) do not block a fast-forward.
+- Apply: re-check, warn when a process has the layer mapped (/proc/*/maps), `merge --ff-only` each, VKLayer
+  `tools/meson-build.sh && ./local_install.sh`; on success restart the helper (if running), dlssnr-gui-gtk and
+  ENV_MOD's window (if running), then re-check so the mark goes. A failed build restarts nothing.
+- Timer: dlssnr-update.timer/service in ~/.config/systemd/user, OnBootSec=3min, OnUnitActiveSec, Persistent;
+  `--notify` sends one desktop notification per offered build.
+- Window: the header's NEW BUILD mark is now a menu button (`update::`): "NEW BUILD / 0.5.8 available" while
+  offered, the build stamp for the first starts of a build otherwise; popover with the notes, Check now and
+  Update now. Settings -> Updates (interval, offer, last check with blocked/error reasons). At start it checks
+  when the last check is older than the interval.
+- Tested here on throwaway clones: current (0.5.7), offered (0.5.6 -> 0.5.7 with its CHANGELOG section;
+  ENV_MOD 2 commits behind), blocked by a local commit, blocked by a local change in a touched file, not
+  blocked by an unrelated one. Not run: apply's build and restarts, the timer, the windows on screen.
+- Later: release downloads for people without a build toolchain (needs public releases), package installs
+  (pala -Syu in the terminal).
+
