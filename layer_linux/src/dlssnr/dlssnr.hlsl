@@ -1727,5 +1727,34 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         result = white;
     }
 
+    // The wipe's handle: a dark disc on the line, halfway down, with a white ring and two chevrons
+    // (< >), so the line reads as something to move -- with the keys, or dragged with the mouse (the
+    // layer's PollCompareMouse uses the same radius for its grab zone). Drawn last, over both sides.
+    if (gCompareMode == 2)
+    {
+        const float2 px = float2(id.xy) + 0.5;
+        const float radius = clamp((float) gHeight / 36.0, 14.0, 40.0);
+        const float2 d = px - float2(gCompareSplit * (float) gWidth, 0.5 * (float) gHeight);
+        const float r = length(d);
+        if (r < radius + 1.0)
+        {
+            float3 white = float3(WhitePoint(), WhitePoint(), WhitePoint());
+            if (gHdrProxy != 0 && gHdrTransfer != 0)
+                white = LinearToPq(float3(WhitePoint() * kPqPaperWhite, WhitePoint() * kPqPaperWhite,
+                                          WhitePoint() * kPqPaperWhite));
+            const float disc = saturate(radius - r + 0.5);
+            result = lerp(result, result * 0.3, disc * 0.85);
+            const float edge = max(1.0, radius / 14.0);  // line half-width, in pixels
+            const float ring = saturate(edge + 0.5 - abs(r - (radius - edge - 0.5)));
+            // Each chevron: two strokes meeting at a tip 0.55 of the radius out, 0.28 of it tall.
+            const float ax = abs(d.x), ay = abs(d.y);
+            const float tip = radius * 0.55, armH = radius * 0.28;
+            const float stroke = abs(ax + ay - tip) * 0.70710678;
+            const float chevron = saturate(edge + 0.5 - stroke) * saturate(armH + 0.5 - ay) *
+                                  saturate(ax - (tip - armH) + 0.5);
+            result = lerp(result, white, max(ring, chevron) * disc);
+        }
+    }
+
     gTarget[id.xy] = float4(max(result, float3(0.0, 0.0, 0.0)), originalSample.a);
 }

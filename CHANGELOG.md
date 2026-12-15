@@ -20,6 +20,11 @@ and `dlssnr-shmctl` together.
   key"), as `compareleftkey` / `comparerightkey` in `dlssnr-shmctl`, or with `DLSSNR_COMPARE_LEFT_KEY` /
   `DLSSNR_COMPARE_RIGHT_KEY`. The window's Split value follows the line. Key bindings can now also be the arrow
   keys, `[`, `]`, `,` and `.`.
+- The compare wipe line has a round handle with `< >` arrows halfway down, and can be dragged with the mouse:
+  press the left button on or near the line and move. Works for X11/XWayland games (Proton included) and on
+  Windows; not for games presenting through native Wayland. The click also reaches the game, so it is for
+  menus, pauses and photo modes; while a game holds the mouse for its camera, use the keys.
+  `DLSSNR_COMPARE_MOUSE=0` turns the mouse off.
 - DX12 / DX11 hook, stage 1a (test only): `dx/dxgi.dll`, a proxy copied next to a game's .exe, the way ReShade
   gets in. It hooks the game's swapchain and Present, draws a small green square in the top-left corner and logs
   to `%LOCALAPPDATA%\dlssnr\dx.log`. No neural rendering yet. Remove the file to undo.

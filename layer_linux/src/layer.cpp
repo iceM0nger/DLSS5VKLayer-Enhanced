@@ -34,6 +34,9 @@
 #include "osd/osd_vk.h"
 #include "osd/sysstats.h"
 #include "hotkey.h"
+#include "pointer.h"
+
+#include <cmath>
 #include "vk_table.h"
 
 #include "../../common/platform.h"
@@ -739,6 +742,9 @@ struct InstanceChain {
 
 struct SwapchainState {
     std::vector<VkImage> images;
+    // The window this swapchain presents to, if the game made its surface for an X11 or Win32 window
+    // (pointer.h): the compare line can then be dragged with the mouse.
+    dlssnr::NativeWindow window;
     // The queue this swapchain was last presented on, and a fence for the repaint's own acquire.
     // A repaint has to submit somewhere, and the only queue known to be right for a swapchain is
     // the one the application itself uses.
@@ -918,6 +924,8 @@ struct DeviceChain {
 };
 
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
+// Which window each surface was made for (under g_stateMutex), read when a swapchain is made on it.
+static std::unordered_map<VkSurfaceKHR, dlssnr::NativeWindow> g_surfaceWindows;
 static std::unordered_map<VkPhysicalDevice, InstanceChain*> g_phys;
 static std::unordered_map<VkDevice, DeviceChain*> g_devices;
 static std::atomic<bool> g_anyTranslator{false};  // some instance is vkd3d-proton / DXVK
@@ -1281,6 +1289,50 @@ static void PollHotkeys(DeviceChain* dc) {
         Log("[hotkey] %s -> frame generation %s", dlssnr::KeyNameFromCode(fkey), on ? "off" : "2x");
         ShowLabel(on ? dlssnr::BadgeKind::FgOff : dlssnr::BadgeKind::FgOn);
     }
+}
+
+// The compare line, dragged with the mouse (wipe only). A press of the left button near the line takes
+// it, and until the button is let go the line follows the pointer across the game's window. The click
+// still reaches the game too, so this is for a menu, a pause or a photo mode -- while a game holds the
+// mouse for its camera the pointer does not move, and the keys are the way. DLSSNR_COMPARE_MOUSE=0
+// turns it off.
+static bool g_lineDrag = false;
+static bool g_lineLeftWas = false;
+
+static void PollCompareMouse(DeviceChain* dc, const VkPresentInfoKHR* present) {
+    static const bool off = [] {
+        const char* v = getenv("DLSSNR_COMPARE_MOUSE");
+        return v && v[0] == '0';
+    }();
+    ShmHeader* h = dc->shm.hdr;
+    if (off || !h || h->compareMode.load() != 2 || !present || !present->swapchainCount) {
+        g_lineDrag = false;
+        g_lineLeftWas = false;
+        return;
+    }
+    auto sit = dc->swapchains.find(present->pSwapchains[0]);
+    if (sit == dc->swapchains.end() || sit->second.window.kind == dlssnr::WindowKind::None) return;
+    const dlssnr::PointerState p = dlssnr::QueryPointer(sit->second.window);
+    if (!p.valid || p.w <= 0 || p.h <= 0) {
+        g_lineDrag = false;
+        g_lineLeftWas = false;
+        return;
+    }
+    float split = BitsToFloat(h->compareSplitBits.load());
+    if (!(split >= 0.0f && split <= 1.0f)) split = 0.5f;
+    if (p.left && !g_lineLeftWas) {
+        // The grab zone: the handle's radius (the shader's, in this window's pixels) plus a margin, the
+        // whole height of the line.
+        const double radius = std::min(40.0, std::max(14.0, p.h / 36.0));
+        const bool nearLine = std::fabs(double(p.x) - double(split) * p.w) <= radius + 8.0;
+        g_lineDrag = p.inside && nearLine;
+        if (g_lineDrag) Log("[compare] line taken by the mouse at %d,%d", p.x, p.y);
+    }
+    if (!p.left) g_lineDrag = false;
+    g_lineLeftWas = p.left;
+    if (!g_lineDrag) return;
+    const float next = std::min(1.0f, std::max(0.0f, (float(p.x) + 0.5f) / float(p.w)));
+    if (std::fabs(next - split) > 1e-4f) h->compareSplitBits.store(FloatToBits(next));
 }
 
 // The game's name for the interface: the executable's file name without its folder or ".exe". Under
@@ -2193,6 +2245,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateSwapchainKHR(
         sc.passThrough ? (noCopyUsage ? " (made while asleep in a vkd3d-proton/DXVK game: waits for its next swapchain)"
                           : !SupportedFormat(sc.format) ? " (unsupported format)"
                           : tooSmall ? " (too small)" : " (too large)") : "");
+    {
+        std::lock_guard<std::mutex> slk(g_stateMutex);
+        auto wit = g_surfaceWindows.find(pCreateInfo->surface);
+        if (wit != g_surfaceWindows.end()) sc.window = wit->second;
+    }
     dc->swapchains[*pSwapchain] = std::move(sc);
     return VK_SUCCESS;
 }
@@ -3792,7 +3849,10 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                 return dc->vkQueuePresentKHR(queue, pPresentInfo);
             }
         }
-        if (Awake()) PollHotkeys(dc);
+        if (Awake()) {
+            PollHotkeys(dc);
+            PollCompareMouse(dc, pPresentInfo);
+        }
         if (!Awake() || !ShmNeuralEnabled(dc->shm)) {
             // Nothing is composed, but the frames still count for the OSD.
             for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
@@ -4036,6 +4096,93 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
 }
 
 // ---------------------------------------------------------------------------
+// Surfaces: which window the game presents to (for dragging the compare line, pointer.h)
+// ---------------------------------------------------------------------------
+// The create-info structures are read through their own layouts rather than the platform headers, so
+// the layer needs neither X11 nor xcb headers. Each starts sType, pNext, flags; then:
+//   Xlib   Display* dpy, Window window (unsigned long)
+//   xcb    xcb_connection_t* connection, xcb_window_t window (uint32_t)
+//   Win32  HINSTANCE hinstance, HWND hwnd
+struct XlibSurfaceInfo { VkStructureType sType; const void* pNext; VkFlags flags; void* dpy; unsigned long window; };
+struct XcbSurfaceInfo { VkStructureType sType; const void* pNext; VkFlags flags; void* connection; uint32_t window; };
+struct Win32SurfaceInfo { VkStructureType sType; const void* pNext; VkFlags flags; void* hinstance; void* hwnd; };
+typedef VkResult(VKAPI_PTR* PFN_CreateSurface)(VkInstance, const void*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+
+static PFN_CreateSurface NextSurfaceFn(VkInstance instance, const char* name) {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    auto it = g_instances.find(instance);
+    if (it == g_instances.end() || !it->second.next_gipa) return nullptr;
+    return (PFN_CreateSurface) it->second.next_gipa(instance, name);
+}
+
+static void NoteSurface(VkSurfaceKHR surface, dlssnr::WindowKind kind, uint64_t handle) {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    g_surfaceWindows[surface] = dlssnr::NativeWindow{kind, handle};
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateXlibSurfaceKHR(VkInstance instance, const void* info,
+                                                                const VkAllocationCallbacks* alloc,
+                                                                VkSurfaceKHR* surface) {
+    PFN_CreateSurface next = NextSurfaceFn(instance, "vkCreateXlibSurfaceKHR");
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkResult r = next(instance, info, alloc, surface);
+    if (r == VK_SUCCESS && info && surface)
+        NoteSurface(*surface, dlssnr::WindowKind::X11, static_cast<const XlibSurfaceInfo*>(info)->window);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateXcbSurfaceKHR(VkInstance instance, const void* info,
+                                                               const VkAllocationCallbacks* alloc,
+                                                               VkSurfaceKHR* surface) {
+    PFN_CreateSurface next = NextSurfaceFn(instance, "vkCreateXcbSurfaceKHR");
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkResult r = next(instance, info, alloc, surface);
+    if (r == VK_SUCCESS && info && surface)
+        NoteSurface(*surface, dlssnr::WindowKind::X11, static_cast<const XcbSurfaceInfo*>(info)->window);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateWin32SurfaceKHR(VkInstance instance, const void* info,
+                                                                 const VkAllocationCallbacks* alloc,
+                                                                 VkSurfaceKHR* surface) {
+    PFN_CreateSurface next = NextSurfaceFn(instance, "vkCreateWin32SurfaceKHR");
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const VkResult r = next(instance, info, alloc, surface);
+    if (r == VK_SUCCESS && info && surface)
+        NoteSurface(*surface, dlssnr::WindowKind::Win32,
+                    uint64_t(reinterpret_cast<uintptr_t>(static_cast<const Win32SurfaceInfo*>(info)->hwnd)));
+    return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL Hook_DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
+                                                         const VkAllocationCallbacks* alloc) {
+    PFN_vkDestroySurfaceKHR next = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_surfaceWindows.erase(surface);
+        auto it = g_instances.find(instance);
+        if (it != g_instances.end() && it->second.next_gipa)
+            next = (PFN_vkDestroySurfaceKHR) it->second.next_gipa(instance, "vkDestroySurfaceKHR");
+    }
+    if (next) next(instance, surface, alloc);
+}
+
+// Only offered when the driver below has the entry point, so the game's own check for the extension
+// still sees what it would without the layer.
+static PFN_vkVoidFunction LookupSurfaceHook(VkInstance instance, const char* n) {
+    PFN_vkVoidFunction mine = nullptr;
+    if (!std::strcmp(n, "vkCreateXlibSurfaceKHR")) mine = (PFN_vkVoidFunction) Hook_CreateXlibSurfaceKHR;
+    else if (!std::strcmp(n, "vkCreateXcbSurfaceKHR")) mine = (PFN_vkVoidFunction) Hook_CreateXcbSurfaceKHR;
+    else if (!std::strcmp(n, "vkCreateWin32SurfaceKHR")) mine = (PFN_vkVoidFunction) Hook_CreateWin32SurfaceKHR;
+    else if (!std::strcmp(n, "vkDestroySurfaceKHR")) mine = (PFN_vkVoidFunction) Hook_DestroySurfaceKHR;
+    if (!mine || !instance) return nullptr;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    auto it = g_instances.find(instance);
+    if (it == g_instances.end() || !it->second.next_gipa || !it->second.next_gipa(instance, n)) return nullptr;
+    return mine;
+}
+
+// ---------------------------------------------------------------------------
 // Loader entry points
 // ---------------------------------------------------------------------------
 static PFN_vkVoidFunction LookupHook(const char* n) {
@@ -4139,6 +4286,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
     if (!std::strcmp(pName, "vkEnumerateInstanceExtensionProperties"))
         return (PFN_vkVoidFunction)vkEnumerateInstanceExtensionProperties;
     if (auto fn = LookupHook(pName)) return fn;
+    if (auto fn = LookupSurfaceHook(instance, pName)) return fn;
     if (instance) {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         auto it = g_instances.find(instance);

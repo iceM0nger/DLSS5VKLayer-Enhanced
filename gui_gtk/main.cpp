@@ -3368,7 +3368,9 @@ void BuildInspect(GtkWidget* stack) {
         Section s = AddSection(page, "Compare", "green", "The pass against itself, in game.");
         AddChoice(s, "Compare", &ShmHeader::compareMode, {"Off", "Side by side", "Wipe"},
                   "The wipe cuts one frame and resamples nothing, so it is the one to play with.");
-        AddFloat(s, "Split", &ShmHeader::compareSplitBits, 0.0, 1.0, 0.01, "Where the line between the two sides sits.");
+        AddFloat(s, "Split", &ShmHeader::compareSplitBits, 0.0, 1.0, 0.01,
+                 "Where the line between the two sides sits. In game (wipe), drag the round handle with the mouse, "
+                 "or hold the keys below.");
         AddFloat(s, "Zoom", &ShmHeader::compareZoomBits, 1.0, 2.0, 0.05,
                  "Side by side only: 1 fits the whole frame, 2 fills the half and crops.");
         AddBool(s, "Swap sides", &ShmHeader::compareSwap, "Which side the edited frame sits on.");

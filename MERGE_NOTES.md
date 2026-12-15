@@ -539,6 +539,26 @@ the layer (evdev mice are relative, Wayland hides positions), and a click would 
 Checked here: Linux syntax check of `layer.cpp` (the same 68 old warnings), `hotkey.cpp`, `shmctl.cpp` and
 `gui_gtk/main.cpp`. Not built or run yet; `hotkey_win.cpp` is not checked here.
 
+## The compare handle and dragging it with the mouse (2026-12-15)
+
+The handle is drawn by the composition shader (`dlssnr.hlsl`, wipe mode only, after the hairline): a disc at
+(split * width, height / 2), radius `clamp(height / 36, 14, 40)` px, darkened to 30%, with a white ring and two
+chevrons built from |x| + |y| = 0.55 r strokes. White is the same paper white the hairline uses, PQ-encoded on HDR10.
+**`DlssNr_Shader_Vk.h` has to be regenerated** with `tools/gen_dlssnr_spv.sh` (dxc, or glslc) after this change.
+
+Dragging needs the game's window. The layer now also hooks `vkCreateXlibSurfaceKHR`, `vkCreateXcbSurfaceKHR`,
+`vkCreateWin32SurfaceKHR` and `vkDestroySurfaceKHR` (offered only when the next layer or driver has them), keeps
+surface -> window, and copies it onto the swapchain. The create-infos are read through local mirrors of their
+layouts, so no X11/xcb headers are needed. `pointer.h` asks where the pointer is: on X11 through its own libxcb
+connection (opened by name; xcb rather than Xlib because Xlib's default error handler ends the process when a
+window vanishes mid-request), QueryPointer and GetGeometry sent together, one round trip; on Windows
+GetCursorPos / ScreenToClient / GetClientRect and the physical left button, only while the game is in front.
+`PollCompareMouse` runs after `PollHotkeys` in the present, only in wipe mode: a left press within the handle's
+radius + 8 px of the line takes it, and the split follows the pointer until the button is released.
+
+Not possible: native Wayland surfaces (the pointer belongs to the game's own seat). Not done: keeping the click from
+the game.
+
 ## Not yet ported (later steps)
 
 - Refused-raster throttle in the helper (needs Plus's `createFailed` in `core/ngx_snippet`).
