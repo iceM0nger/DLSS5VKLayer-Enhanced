@@ -3045,6 +3045,12 @@ GtkWidget* KeyRow(Section& s, const char* title, const char* help, intptr_t whic
     GtkWidget* row = Append(s, Titled(adw_action_row_new(), title, help));
     GtkWidget* b = gtk_button_new_with_label(KeyLabel(current).c_str());
     gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+    // A long binding ("Ctrl+Alt+Shift+I") may shorten with an ellipsis rather than push the row past a
+    // narrow window's edge; the whole name shows again once the window is wide enough.
+    if (GtkWidget* l = gtk_button_get_child(GTK_BUTTON(b)); l && GTK_IS_LABEL(l)) {
+        gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_START);
+        gtk_label_set_width_chars(GTK_LABEL(l), 6);
+    }
     gtk_widget_set_tooltip_text(b, "Click, then press the key, with Ctrl, Alt, Shift or Super if you want them. "
                                    "Esc or a second click cancels.");
     g_object_set_data(G_OBJECT(b), "dlssnr-which", GINT_TO_POINTER(int(which)));
@@ -3376,24 +3382,10 @@ void BuildInspect(GtkWidget* stack) {
                   "The wipe cuts one frame and resamples nothing, so it is the one to play with.");
         AddFloat(s, "Split", &ShmHeader::compareSplitBits, 0.0, 1.0, 0.01,
                  "Where the line between the two sides sits. In game (wipe), drag the round handle with the mouse, "
-                 "or hold the keys below.");
+                 "or hold the compare keys (In-game key, below).");
         AddFloat(s, "Zoom", &ShmHeader::compareZoomBits, 1.0, 2.0, 0.05,
                  "Side by side only: 1 fits the whole frame, 2 fills the half and crops.");
         AddBool(s, "Swap sides", &ShmHeader::compareSwap, "Which side the edited frame sits on.");
-        A.compareLeftKeyRow = KeyRow(s, "Move line left key",
-                                     "Hold it in game to move the compare line left; a tap moves it a little. Works "
-                                     "only while the compare view is on, so it does not take the key from the game "
-                                     "otherwise. The Split value above follows it.",
-                                     5, A.hdr ? A.hdr->compareLeftKey.load() : 0u);
-        A.compareRightKeyRow = KeyRow(s, "Move line right key", "The same, to the right.",
-                                      6, A.hdr ? A.hdr->compareRightKey.load() : 0u);
-        A.passUpKeyRow = KeyRow(s, "One pass more key",
-                                "While the compare view is on: one more model pass (Passes, on the Rendering page), "
-                                "with a PASSES label. Up to what the VRAM budget allows. Works only while comparing, "
-                                "so the game keeps the key otherwise.",
-                                7, A.hdr ? A.hdr->passUpKey.load() : 0u);
-        A.passDownKeyRow = KeyRow(s, "One pass fewer key", "The same, one pass fewer (not below 1).",
-                                  8, A.hdr ? A.hdr->passDownKey.load() : 0u);
     }
     {
         Section s = AddSection(page, "Auto-inject", "red",
@@ -3448,6 +3440,20 @@ void BuildInspect(GtkWidget* stack) {
                                       "once or restart the game.\n"
                                       "Same rules as the toggle key. Use a different key for each.",
                             4, A.hdr ? A.hdr->fgKey.load() : 0u);
+        // The compare view's keys. They act only while compare is on, so the game keeps them otherwise.
+        A.compareLeftKeyRow = KeyRow(s, "Compare: move line left",
+                                     "Hold it in game to move the compare line left; a tap moves it a little. Works "
+                                     "only while the compare view is on (wipe). Or drag the line's round handle "
+                                     "with the mouse.",
+                                     5, A.hdr ? A.hdr->compareLeftKey.load() : 0u);
+        A.compareRightKeyRow = KeyRow(s, "Compare: move line right", "The same, to the right.",
+                                      6, A.hdr ? A.hdr->compareRightKey.load() : 0u);
+        A.passUpKeyRow = KeyRow(s, "Compare: one pass more",
+                                "While the compare view is on: one more model pass (Passes, on the Rendering page), "
+                                "with a PASSES label. Up to what the VRAM budget allows.",
+                                7, A.hdr ? A.hdr->passUpKey.load() : 0u);
+        A.passDownKeyRow = KeyRow(s, "Compare: one pass fewer", "The same, one pass fewer (not below 1).",
+                                  8, A.hdr ? A.hdr->passDownKey.load() : 0u);
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());

@@ -7,6 +7,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Changed
+- The window: the four compare keys (move line left / right, one pass more / fewer) moved from the Compare section
+  to **In-game key**, next to the other keys, named "Compare: …". A long key binding no longer pushes its row past
+  the edge of a narrow window; it shortens with an ellipsis instead.
+
 ## [0.5.5] — 2026-12-15 — A movable compare line, and the Windows port's shared fixes
 
 The Windows port branch was brought into `enhanced` whole (2026-12-11), so Linux gets every shared fix and
