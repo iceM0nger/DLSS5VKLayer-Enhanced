@@ -945,6 +945,16 @@ static NVSDK_NGX_Result NVSDK_CONV DlssgEstimateVram(unsigned int, unsigned int,
     return NVSDK_NGX_Result_Success;
 }
 
+// Generated frames per real pair: DLSSNR_MFG_FRAMES if set, else what the caller asked for (1-8).
+unsigned int NgxDlssgFrameCount(const NgxSnippet& s) {
+    static const int env = [] {
+        const char* v = getenv("DLSSNR_MFG_FRAMES");
+        return v && *v ? atoi(v) : 0;
+    }();
+    const int n = env > 0 ? env : int(s.fgFrameCount);
+    return (unsigned int)(n < 1 ? 1 : (n > 8 ? 8 : n));
+}
+
 static void ApplyDlssgContract(NgxSnippet& s, uint32_t width, uint32_t height) {
     if (!s.params) return;
     DWORD seh = 0;
@@ -991,11 +1001,7 @@ static void ApplyDlssgContract(NgxSnippet& s, uint32_t width, uint32_t height) {
     // How many frames to generate between each pair of real ones. This is the number the reference
     // project patches the snippet's architecture clamp to raise; asking for it directly first
     // establishes whether the clamp is even reached by this route.
-    static const unsigned int frames = [] {
-        const char* v = getenv("DLSSNR_MFG_FRAMES");
-        const int n = v && *v ? atoi(v) : 1;
-        return (unsigned int)(n < 1 ? 1 : (n > 8 ? 8 : n));
-    }();
+    const unsigned int frames = NgxDlssgFrameCount(s);
     ParamSetUI(s.params, "DLSSG.NvAppOvrAppliedVal.MultiFrameCount", frames, &seh);
     ParamSetUI(s.params, "DLSSG.MultiFrameCount", frames, &seh);
 
@@ -1112,7 +1118,7 @@ void NgxSetDlssgEval(NgxSnippet& s, bool reset, unsigned int frameIndex) {
     // The game's own present count where it is known, rather than a count of the helper's answers.
     // They are not the same sequence and only one of them is the one being interpolated between.
     ParamSetULL(s.params, "DLSSG.BackbufferFrameID",
-                s.fgPresentIndex ? s.fgPresentIndex : ++s.fgFrameId, &seh);
+                s.fgPresentIndex ? s.fgPresentIndex : (s.fgSamePair ? s.fgFrameId : ++s.fgFrameId), &seh);
     // Claim Reflex, since claiming is the only thing this interface offers.
     //
     // The module imports no Streamline or Reflex library and names Reflex in exactly two places, so
@@ -1195,11 +1201,7 @@ void NgxSetDlssgResources(NgxSnippet& s, const NVSDK_NGX_Resource_VK* backbuffer
     // caller is expected to state it as well -- its own frame generation provider sets it. A snippet
     // asked to generate against a ceiling it cannot read has an obvious answer, and the answer it was
     // giving is MustCallEval=0.
-    static const unsigned int ceiling = [] {
-        const char* v = getenv("DLSSNR_MFG_FRAMES");
-        const int n = v && *v ? atoi(v) : 1;
-        return (unsigned int)(n < 1 ? 1 : (n > 8 ? 8 : n));
-    }();
+    const unsigned int ceiling = NgxDlssgFrameCount(s);
     ParamSetUI(s.params, "DLSSG.MultiFrameCountMax", ceiling, &seh);
     ParamSetUI(s.params, "DLSSG.DispatchFlags", 0u, &seh);
     ParamSetUI(s.params, "DLSSG.ShowDebug", 0u, &seh);

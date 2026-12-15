@@ -2015,13 +2015,13 @@ gboolean OnGraphFrame(GtkWidget* graph, GdkFrameClock*, gpointer) {
 GtkWidget* g_fgFitRow = nullptr;
 
 // The most generated frames per real one the card's frame generation supports: RTX 50 (Blackwell,
-// device ids 0x2B00-0x2FFF) multi-frame generation goes to 4x, RTX 40 (Ada, 0x2600-0x2AFF) to 2x.
+// device ids 0x2B00-0x2FFF) multi-frame generation goes to 6x, RTX 40 (Ada, 0x2600-0x2AFF) to 2x.
 // -1 when the card is not known (no device id saved).
 int CardMaxFrameGen() {
     if (A.dxvkVendor.empty() || A.dxvkDevice.empty()) return -1;
     if (A.dxvkVendor != "10de") return 0;
     const unsigned id = unsigned(strtoul(A.dxvkDevice.c_str(), nullptr, 16));
-    if (id >= 0x2B00 && id < 0x3000) return 4;
+    if (id >= 0x2B00 && id < 0x3000) return 6;
     if (id >= 0x2600 && id < 0x2B00) return 2;
     return 0;
 }
@@ -2173,7 +2173,7 @@ void SamplePerf() {
         const uint32_t fg = ShmHeaderValid(h) ? h->fgMode.load() : 0u;
         const bool showing = P.live && P.genFps >= 0.5;
         if (fg && alive) {
-            SetText(P.fgLabel, showing ? std::string("FG 2x") : std::string("FG 2x · waiting"));
+            SetText(P.fgLabel, showing ? Fmt("FG %ux", fg + 1) : Fmt("FG %ux · waiting", fg + 1));
             gtk_widget_set_visible(P.fgLabel, TRUE);
         } else {
             gtk_widget_set_visible(P.fgLabel, FALSE);
@@ -2520,7 +2520,7 @@ void UpdatePacing() {
         std::string on;
         const auto add = [&](const std::string& t) { on += (on.empty() ? "" : " · ") + t; };
         if (h->enabled.load()) add("Neural rendering");
-        if (h->fgMode.load()) add("Frame generation 2x");
+        if (h->fgMode.load()) add(Fmt("Frame generation %ux", h->fgMode.load() + 1));
         add(h->pipeline.load() ? "Alongside the frame" : "In sync");
         if (h->hdrActive.load()) add("HDR");
         if (h->compareMode.load()) add("Compare");
@@ -2926,9 +2926,9 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
         const uint32_t fg = h->fgMode.load();
         std::string t;
         if (!fg) t = "off";
-        else if (h->pipeline.load()) t = "2x — not shown while the model runs alongside the frame";
-        else if (A.genPerSec >= 0.5) t = Fmt("2x — %.0f generated frames per second", A.genPerSec);
-        else t = "2x — waiting for frames";
+        else if (h->pipeline.load()) t = Fmt("%ux — not shown while the model runs alongside the frame", fg + 1);
+        else if (A.genPerSec >= 0.5) t = Fmt("%ux — %.0f generated frames per second", fg + 1, A.genPerSec);
+        else t = Fmt("%ux — waiting for frames", fg + 1);
         SetText(I.frameGen, t);
     }
     SetText(I.model, h->modelUp.load() ? Fmt("loaded, %u feature(s) built", h->helperFeatures.load())
@@ -2971,8 +2971,10 @@ void BuildRendering(GtkWidget* stack) {
         Section s = AddSection(page, "Frame generation", "blue",
                                "NVIDIA's frame generation model makes a frame between every two, and the layer shows "
                                "it half a frame before the real one: 60 fps becomes 120.");
-        AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x"},
-                  "2x: one generated frame per real frame. Needs a display of twice the frame rate.\n"
+        AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x", "3x", "4x", "5x", "6x"},
+                  "2x: one generated frame per real frame; 3x-6x: two to five (RTX 50 only).\n"
+                  "3x-6x are being built: the helper already makes every frame (watch its log), but the screen "
+                  "still shows one of them, so it looks like 2x for now. Changing the mode needs a helper restart.\n"
                   "Works on the in-sync path (\"Run the model alongside the frame\" off) and 8-bit SDR frames.\n"
                   "Switching it on while a game runs works, but the game gets its spare swapchain image only when "
                   "it starts: restart the game if frames are skipped.");

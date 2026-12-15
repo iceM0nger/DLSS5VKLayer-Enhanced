@@ -20,6 +20,15 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - Info page: an **ENV_MOD** section (read only) with the game ENV_MOD last started, its game profile, DLSS5
   profile, how many of its own settings were applied, and when.
 
+### Changed (frame generation 3x-6x, first part: a test)
+- Frame generation offers **3x, 4x, 5x and 6x** (RTX 50; NVIDIA's own ceiling is 6x). The helper builds NVIDIA's
+  model for that many in-between frames and makes every one of them, logging each (`[mfg] ... generated frame
+  2 of 3 ...`) and saving samples at frame 900 (`mfg-b-2-generated-K-of-N.ppm` beside the helper log). The screen
+  still shows one of them (the middle), so 3x-6x look like 2x until the layer part is done.
+- The mode is fixed when the helper first builds frame generation: changing it needs a helper restart (logged).
+- The frame generation key turns it back on at the mode it had, not always 2x; the OSD, the Performance card and
+  Info show the mode (FG 3X ...). `dlssnr-helper apply --fg` takes `2x` to `6x`.
+
 ## [0.5.6] — 2026-12-15 — In-game keys after Alt+Tab
 
 ### Fixed

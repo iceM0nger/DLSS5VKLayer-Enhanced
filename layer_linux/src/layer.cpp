@@ -1321,15 +1321,22 @@ static void PollHotkeys(DeviceChain* dc) {
         Log("[hotkey] %s -> OSD %s", dlssnr::KeyNameFromCode(okey), shown ? "hidden" : "shown");
     }
 
-    // Frame generation: off <-> 2x, as the window's choice does. A game that was started with it off
+    // Frame generation: off <-> the last mode on (2x ... 6x), as the window's choice does. A game that was started with it off
     // has no spare swapchain image until it recreates its swapchain (a resolution change, or a
     // restart); until then some generated frames are skipped.
     const uint32_t fkey = FgKey(h);
     if (fkey && fkey != key && fkey != ckey && fkey != okey && g_hotkeys.Pressed(fkey)) {
-        const bool on = h->fgMode.load() != 0;
-        h->fgMode.store(on ? 0u : 1u);
+        // Back on at the mode it had (2x ... 6x), 2x when it was never on.
+        static uint32_t lastOn = 1;
+        const uint32_t was = h->fgMode.load();
+        const bool on = was != 0;
+        if (on) lastOn = was;
+        h->fgMode.store(on ? 0u : lastOn);
         h->controlSeq.fetch_add(1);
-        Log("[hotkey] %s -> frame generation %s", dlssnr::KeyNameFromCode(fkey), on ? "off" : "2x");
+        if (on)
+            Log("[hotkey] %s -> frame generation off", dlssnr::KeyNameFromCode(fkey));
+        else
+            Log("[hotkey] %s -> frame generation %ux", dlssnr::KeyNameFromCode(fkey), lastOn + 1);
         ShowLabel(on ? dlssnr::BadgeKind::FgOff : dlssnr::BadgeKind::FgOn);
     }
 }
@@ -2784,7 +2791,7 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"NR", h->enabled.load()
                                    ? OsdFmt("ON  MODEL %.1f MS", double(BitsToFloat(h->helperEvalMsBits.load())))
                                    : std::string("OFF")});
-        lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", h->fgMode.load() ? "FG 2X" : "FG OFF",
+        lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", h->fgMode.load() ? OsdFmt("FG %uX", h->fgMode.load() + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
     }
     // The hardware, in grey at the bottom: what these numbers are about.

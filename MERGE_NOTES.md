@@ -1043,3 +1043,30 @@ same file sizes as the user's files (hashes not compared); 2.7.1 vulkan-1.dll st
 - Result: the 2 s wait did not help (box off still crashed). Reverted, so no start-up wait in the layer.
   game-setup.ps1 now leaves the box on by default; `-HideDriverWarning` writes the Engine.ini line.
   The user's call: keep the box, click OK. Cause of the crash without the box still unknown.
+
+## Frame generation 3x-6x, part 1: does the model make several frames per pair? (2026-12-15, written, not built)
+
+User, with a new 280 Hz monitor: 2x looked the same, because 3x/4x had never been built. Policy from the user:
+for streamed pictures (chiaki-ng: 30 or 60 fps) limit the mode by what the monitor fits; in games leave
+NVIDIA's full range up to 6x (Crimson Desert runs 45-62 fps at full settings, so 4x is 180-248 fps on 280 Hz).
+The streaming limit comes with part 3.
+
+- `fgMode` now means generated frames per real one: 1 = 2x ... 5 = 6x (`kMaxFgMode` in the helper, clamped at
+  start). No layout change, so no SHM version bump.
+- `NgxSnippet::fgFrameCount` (set by the helper from `fgMode` before the build, `DLSSNR_MFG_FRAMES` still
+  overrides) feeds the create contract's `MultiFrameCount` and every evaluate's `MultiFrameCountMax`. The feature
+  is built once and never released (release/re-create hang in NGX's core), so the count is fixed per helper run;
+  a different choice later is logged with "restart the helper".
+- `MfgStep` evaluates `MultiFrameIndex` 1..N for each real pair, one submit each, every index but the middle
+  first and the middle last, so `fgInterp` holds the middle one for the existing 2x transport. The extra ones are
+  read back and logged on the first frames and every 120th, with samples at frame 900. `BackbufferFrameID` stays
+  the same for the evaluates of one pair (`fgSamePair`), so the model does not take them for new real frames.
+- Open question this answers: does NVIDIA's model give N distinct frames by this route? A reference project had
+  to patch the snippet's architecture clamp to raise the count. If the extra frames are refused (MustCallEval=0,
+  failed evaluates) or come out identical, that clamp is reached here too.
+- Part 2: carry N generated frames to the layer (more dma-buf exports / shared-memory slots, an SHM bump).
+  Part 3: the layer presents them evenly spaced (every 1/(N+1) of the real gap), and the stream limit.
+- Checked here: layer, GTK window and `ngx_snippet.cpp` syntax-check clean. The helper, against the host's MinGW
+  headers, shows the same 8 errors before and after the change, all inside GCC 16's libstdc++ (this shell's clang
+  is older); none in the project's code.
+

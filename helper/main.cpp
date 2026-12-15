@@ -2832,6 +2832,15 @@ static bool MfgEnabled() {
     return MfgEnvOn() || (g_fgHdr && g_fgHdr->fgMode.load() >= 1);
 }
 
+// The highest frame generation mode: 5 generated frames per real one (6x), NVIDIA's own ceiling.
+static constexpr uint32_t kMaxFgMode = 5;
+
+// Generated frames per real pair the user asks for: fgMode (1 = 2x ... 5 = 6x), at least 1.
+static uint32_t MfgWantedFrames() {
+    const uint32_t m = g_fgHdr ? g_fgHdr->fgMode.load() : 0u;
+    return m < 1 ? 1u : (m > kMaxFgMode ? kMaxFgMode : m);
+}
+
 // Where the samples go: the helper log's folder, as the Wine path of the Linux one.
 static std::string MfgDumpPath(const char* name) {
     const char* log = getenv("DLSSNR_LOG");
@@ -3005,6 +3014,8 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         }
         ns.fg.snippetName = L"nvngx_dlssg.dll";
         ns.fg.featureId = 11;
+        // Fixed for the run: the feature is built once and never released (see above).
+        ns.fg.fgFrameCount = MfgWantedFrames();
         ns.fg.fgSwapchainFormat = uint32_t(VK_FORMAT_R8G8B8A8_UNORM);
         // The whole surface: the core checks the subrect against the size it was built at.
         ns.fg.fgSubW = fw;
@@ -3024,8 +3035,9 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         ns.fgReady = ok && ns.fg.features[0];
         ns.fgW = fw;
         ns.fgH = fh;
-        Log("[mfg] frame generation %s, built at %ux%u, frame %ux%u", ns.fgReady ? "ready" : "unavailable", fw, fh,
-            w, h);
+        Log("[mfg] frame generation %s, built at %ux%u, frame %ux%u, %u generated per real frame (%ux)",
+            ns.fgReady ? "ready" : "unavailable", fw, fh, w, h, NgxDlssgFrameCount(ns.fg),
+            NgxDlssgFrameCount(ns.fg) + 1);
         if (!ns.fgReady) {
             ns.fgFailed = true;
             return false;
@@ -3094,23 +3106,79 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
     FillResource(rReal, ns.fgReal, true);
     // Reset only on the first frame: after that the history is the point.
     const bool resetEval = ns.fgFrames == 0;
-    NgxSetDlssgEval(ns.fg, resetEval, 1);
     static const unsigned int targetFps = [] {
         const char* v = getenv("DLSSNR_MFG_TARGET_FPS");
         return (unsigned int)(v && *v ? atoi(v) : 120);
     }();
-    NgxSetDlssgResources(ns.fg, &rBack, &rMv, &rDepth, &rInterp, &rReal, targetFps);
-    Stage("frame generation: settings callback");
-    const unsigned int must = NgxDlssgQuerySettings(ns.fg);
-    Stage("frame generation: evaluate");
-    const bool ok = NgxEvaluatePass(ns.fg, 0, ns.vk.cmdEval);
-    Stage("frame generation: waiting for the GPU");
-    SubmitAndWait(ns.vk, ns.vk.cmdEval);
+
+    // 3x and up: the feature makes several frames between the same two real ones, one evaluate each,
+    // told which by DLSSG.MultiFrameIndex (1 = nearest the previous real frame). Only one crosses to
+    // the layer so far, so the middle one is made last and stays in fgInterp; the others are made
+    // and measured (the 3x/4x test) until the layer can show them all.
+    const uint32_t count = NgxDlssgFrameCount(ns.fg);
+    const uint32_t shown = (count + 1) / 2;
+    if (MfgWantedFrames() != count && !getenv("DLSSNR_MFG_FRAMES")) {
+        static uint32_t saidFor = 0;
+        if (saidFor != MfgWantedFrames()) {
+            saidFor = MfgWantedFrames();
+            Log("[mfg] %ux was chosen, but frame generation was built for %ux this run: restart the helper "
+                "(and the game) to change it", saidFor + 1, count + 1);
+        }
+    }
+    const bool sampling = ((ns.fgFrames + 1) % 120) == 0;
+    unsigned int must = 0;
+    bool ok = true;
+    double extraMs = 0.0;
+    for (uint32_t step = 0; step < count && ok; ++step) {
+        // Every index but the shown one first, then the shown one.
+        uint32_t index = step + 1;
+        if (index >= shown) index = index + 1;
+        if (step == count - 1) index = shown;
+        if (step > 0) {
+            if (!BeginCmd(ns.vk.cmdEval)) return false;
+            for (GpuImage* img : {&ns.fgInterp, &ns.fgReal})
+                TransitionImage(ns.vk, ns.vk.cmdEval, *img, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_READ_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+        ns.fg.fgSamePair = step > 0;
+        NgxSetDlssgEval(ns.fg, resetEval && step == 0, index);
+        NgxSetDlssgResources(ns.fg, &rBack, &rMv, &rDepth, &rInterp, &rReal, targetFps);
+        Stage("frame generation: settings callback");
+        must = NgxDlssgQuerySettings(ns.fg);
+        Stage("frame generation: evaluate");
+        const double te = NowMs();
+        ok = NgxEvaluatePass(ns.fg, 0, ns.vk.cmdEval);
+        Stage("frame generation: waiting for the GPU");
+        SubmitAndWait(ns.vk, ns.vk.cmdEval);
+        if (!ok) {
+            Log("[mfg] evaluate failed on frame %u, generated frame %u of %u", ns.fgFrames + 1, index, count);
+            break;
+        }
+        if (index != shown) {
+            extraMs += NowMs() - te;
+            // The test: is each extra frame a picture, and does it differ from the shown one?
+            if (sampling || ns.fgFrames < 3)
+                if (const uint8_t* g = MfgReadback(ns, ns.fgInterp, w, h)) {
+                    double nz = 0, mean = 0;
+                    MfgStats(g, w, h, &nz, &mean);
+                    Log("[mfg] frame %u: generated frame %u of %u: %.1f%% non-black, mean %.1f, MustCallEval=%u",
+                        ns.fgFrames + 1, index, count, nz, mean, must);
+                    if (ns.fgFrames + 1 == 900) {
+                        char nm[64];
+                        snprintf(nm, sizeof(nm), "mfg-b-2-generated-%u-of-%u.ppm", index, count);
+                        MfgWritePpm(nm, g, w, h);
+                    }
+                }
+        }
+    }
     Stage("frame generation: samples");
     ++ns.fgFrames;
     const double ms = NowMs() - t0;
+    if (count > 1 && (ns.fgFrames % 600) == 0)
+        Log("[mfg] %ux: %u frames per real pair, %.2f ms in all (%.2f ms for the %u not shown yet)", count + 1,
+            count, ms, extraMs, count - 1);
     if (!ok) {
-        Log("[mfg] evaluate failed on frame %u", ns.fgFrames);
         if (ns.fgFrames > 30) ns.fgFailed = true;  // not a one-off: stop trying for this run
         return false;
     }
@@ -3658,8 +3726,8 @@ int main() {
     // DLSSNR_MFG=1 says frame generation is wanted; the header says so to the layer too, which asks
     // for one more swapchain image when it sees it.
     if (MfgEnvOn() && shm.hdr->fgMode.load() < 1) shm.hdr->fgMode.store(1);
-    // Only 2x exists so far; anything higher (the first builds stored 2 for it) means 2x.
-    if (shm.hdr->fgMode.load() > 1) shm.hdr->fgMode.store(1);
+    // 1 = 2x ... 5 = 6x (NVIDIA's ceiling); anything above means the highest.
+    if (shm.hdr->fgMode.load() > kMaxFgMode) shm.hdr->fgMode.store(kMaxFgMode);
 
     if (const char* v = getenv("DLSSNR_Passes"); v && *v) {
         uint32_t p = uint32_t(atoi(v));

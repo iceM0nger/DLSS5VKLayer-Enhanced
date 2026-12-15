@@ -25,6 +25,11 @@ struct NgxSnippet {
     // big enough for anything and never released -- releasing it, or building a second one, hangs
     // in NGX's core -- so a smaller frame is described by its subrect. 0 = the whole feature.
     unsigned int fgSubW = 0, fgSubH = 0;
+    // How many frames to generate between two real ones (1 = 2x ... 5 = 6x), set by the caller before
+    // the feature is built; DLSSNR_MFG_FRAMES overrides it. Fixed for the feature's life.
+    unsigned int fgFrameCount = 1;
+    // True for the 2nd..Nth evaluate between the same two real frames: the frame id stays put.
+    bool fgSamePair = false;
 
     HMODULE snippet = nullptr;
     HMODULE core = nullptr;
@@ -135,6 +140,8 @@ bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd)
 // Frame generation (nvngx_dlssg.dll, feature 11), driven directly: the evaluate-time block, the
 // resource block, and the snippet's own settings call made before each evaluate. From
 // DLSS5VKLayer-Plus; the contract was discovered from the parameter block's miss log.
+// Generated frames per real pair the feature is (or will be) built for: DLSSNR_MFG_FRAMES, else fgFrameCount.
+unsigned int NgxDlssgFrameCount(const NgxSnippet& s);
 void NgxSetDlssgEval(NgxSnippet& s, bool reset, unsigned int frameIndex = 1);
 void NgxSetDlssgResources(NgxSnippet& s, const NVSDK_NGX_Resource_VK* backbuffer,
                           const NVSDK_NGX_Resource_VK* mvec, const NVSDK_NGX_Resource_VK* depth,

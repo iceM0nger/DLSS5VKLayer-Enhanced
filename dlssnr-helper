@@ -59,7 +59,7 @@ commands:
       --profile NAME     load the saved profile NAME (~/.config/dlssnr/profiles/NAME.ini)
       --settings-file F  apply every set_* key in F (a game's own settings, from ENV_MOD), after --profile
       --envmod-profile P the ENV_MOD game profile these came from; shown on the window's Info page
-      --fg off|2x        frame generation for this program
+      --fg off|2x..6x    frame generation for this program
       --no-start         do not start the helper, only apply
       --game NAME        the program's name, for the log
   profiles             list the saved profile names, one per line
@@ -1209,7 +1209,11 @@ cmd_apply() {
     ""|keep) fgval="" ;;
     off|0) fgval=0 ;;
     2x|on|1) fgval=1 ;;
-    *) echo "warning: apply: unknown frame generation '$fg' (off or 2x); left as it is" >&2; rc=1 ;;
+    3x) fgval=2 ;;
+    4x) fgval=3 ;;
+    5x) fgval=4 ;;
+    6x) fgval=5 ;;
+    *) echo "warning: apply: unknown frame generation '$fg' (off, 2x ... 6x); left as it is" >&2; rc=1 ;;
   esac
   case "$profile" in
     */*|.*) echo "warning: apply: '$profile' is not a profile name; no profile loaded" >&2; profile=""; rc=1 ;;

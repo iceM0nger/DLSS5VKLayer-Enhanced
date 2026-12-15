@@ -596,8 +596,8 @@ struct ShmHeader {
     // v23: frame generation, stage 2 -- NVIDIA's frame generation model run between two answers, and
     // the frame it makes presented by the layer between the real ones.
     //
-    // fgMode is the user's choice: 0 off, 1 2x (one generated frame per real one); higher values are
-    // kept for 3x/4x. The helper also sets 1 at start when DLSSNR_MFG=1. The layer reads it when a swapchain is created (it asks for one more
+    // fgMode is the user's choice: 0 off, 1 2x (one generated frame per real one) ... 5 6x (five);
+    // the helper builds frame generation for that many at its first frame. The helper also sets 1 at start when DLSSNR_MFG=1. The layer reads it when a swapchain is created (it asks for one more
     // image, so it can hold a frame of its own while the application holds one) and on every present.
     std::atomic<uint32_t> fgMode;
     // The generated frame crosses as a dma-buf exactly like the answer: the helper owns an exportable
