@@ -664,6 +664,7 @@ bool NewBuildShown() { return A.buildRuns <= kNewBuildRuns; }
 namespace update {
 void Refresh();
 void BuildSection(GtkWidget* page);
+extern bool g_offered;  // a new build is offered: the tray icon glows
 }  // namespace update
 
 void LoadGtkIni() {
@@ -4172,7 +4173,9 @@ struct Tray {
     std::string busName;
     uint32_t revision = 1;
     // What the icon and menu currently say; a change emits the matching signal.
-    bool shownRunning = false, shownNr = false;
+    bool shownRunning = false, shownNr = false, shownOffered = false;
+    bool blinkOn = true;   // a new build: the icon blinks between glowing and plain
+    guint blinkId = 0;
     std::string tip;
 };
 Tray T;
@@ -4565,7 +4568,10 @@ GVariant* MenuGet(GDBusConnection*, const gchar*, const gchar*, const gchar*, co
 }
 
 // ── the icon ──
-std::string TrayIconName() { return std::string(kAppId) + (A.helperRunning ? "" : "-off"); }
+// "-new": the same icon in a yellow glow with a badge, while dlssnr-update offers a new build.
+std::string TrayIconName() {
+    return std::string(kAppId) + (A.helperRunning ? "" : "-off") + (update::g_offered && T.blinkOn ? "-new" : "");
+}
 
 GVariant* EmptyPixmaps() { return g_variant_new_array(G_VARIANT_TYPE("(iiay)"), nullptr, 0); }
 
@@ -4574,7 +4580,9 @@ GVariant* ItemGet(GDBusConnection*, const gchar*, const gchar*, const gchar*, co
     if (n == "Category") return g_variant_new_string("ApplicationStatus");
     if (n == "Id") return g_variant_new_string(kAppId);
     if (n == "Title") return g_variant_new_string("DLSS5-NR-VKLayer Enhanced");
-    if (n == "Status") return g_variant_new_string("Active");
+    // NeedsAttention: Plasma keeps the item out of the hidden ones and shows the attention icon.
+    if (n == "Status") return g_variant_new_string(update::g_offered ? "NeedsAttention" : "Active");
+    if (n == "AttentionIconName") return g_variant_new_string(update::g_offered ? TrayIconName().c_str() : "");
     if (n == "WindowId") return g_variant_new_uint32(0);
     if (n == "IconThemePath") return g_variant_new_string(IconRoot().c_str());
     if (n == "IconName") return g_variant_new_string(TrayIconName().c_str());
@@ -4718,12 +4726,32 @@ void SyncTray() {
     else TrayStop();
 }
 
+// While a new build is offered: the icon switches between its glowing and its plain look.
+gboolean BlinkTick(gpointer) {
+    const bool on = update::g_offered && T.conn && T.regItem;
+    T.blinkOn = on ? !T.blinkOn : true;
+    if (T.conn && T.regItem) {
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewIcon", nullptr, nullptr);
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewAttentionIcon", nullptr, nullptr);
+    }
+    if (on) return G_SOURCE_CONTINUE;
+    T.blinkId = 0;
+    return G_SOURCE_REMOVE;
+}
+
 // Called from the poll: keeps the icon, the tooltip and the menu's labels current.
 void TrayRefresh(const std::string& tip) {
     if (!T.conn || !T.regItem) return;
     const bool nr = A.hdr && A.hdr->enabled.load() != 0;
-    if (A.helperRunning != T.shownRunning) {
+    if (A.helperRunning != T.shownRunning || update::g_offered != T.shownOffered) {
         g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewIcon", nullptr, nullptr);
+    }
+    if (update::g_offered && !T.blinkId) T.blinkId = g_timeout_add(700, BlinkTick, nullptr);
+    if (update::g_offered != T.shownOffered) {
+        T.shownOffered = update::g_offered;
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewAttentionIcon", nullptr, nullptr);
+        g_dbus_connection_emit_signal(T.conn, nullptr, kItemPath, kSniIface, "NewStatus",
+                                      g_variant_new("(s)", update::g_offered ? "NeedsAttention" : "Active"), nullptr);
     }
     if (A.helperRunning != T.shownRunning || nr != T.shownNr) {
         T.shownRunning = A.helperRunning;
@@ -5847,6 +5875,25 @@ void SetMark(const std::string& line1, const std::string& line2) {
     g_free(a);
 }
 
+// The taskbar: Plasma (and Dock-style launchers) read com.canonical.Unity.LauncherEntry: a badge with
+// a count, and "urgent", which highlights the app's button until it goes. Sent when the offer changes.
+void TellTaskbar(bool offered) {
+    if (kNativeWindows) return;
+    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    if (!bus) return;
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "count", g_variant_new_int64(offered ? 1 : 0));
+    g_variant_builder_add(&props, "{sv}", "count-visible", g_variant_new_boolean(offered));
+    g_variant_builder_add(&props, "{sv}", "urgent", g_variant_new_boolean(offered));
+    g_dbus_connection_emit_signal(bus, nullptr, "/io/github/dlss5vklayer/launcherentry",
+                                  "com.canonical.Unity.LauncherEntry", "Update",
+                                  g_variant_new("(sa{sv})", "application://io.github.dlss5vklayer.gui.desktop", &props),
+                                  nullptr);
+    g_dbus_connection_flush_sync(bus, nullptr, nullptr);
+    g_object_unref(bus);
+}
+
 // Every second from the tick: cheap unless the state file changed.
 void Refresh() {
     if (!g_mark) return;
@@ -5856,7 +5903,13 @@ void Refresh() {
     g_seen = mtime;
     const auto kv = ReadIni(StatePath());
     const std::string line = Headline(kv);
+    const bool was = g_offered;
     g_offered = !line.empty();
+    static bool told = false;
+    if (!told || was != g_offered) {
+        told = true;
+        TellTaskbar(g_offered);
+    }
     const std::string checked = Get(kv, "checked");
     if (g_offered) {
         SetMark("NEW BUILD", line);

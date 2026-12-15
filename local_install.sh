@@ -41,6 +41,9 @@ ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
 mkdir -p "$ICON_DIR"
 install_file packaging/icons/io.github.dlss5vklayer.gui.svg "$ICON_DIR/io.github.dlss5vklayer.gui.svg"
 install_file packaging/icons/io.github.dlss5vklayer.gui-off.svg "$ICON_DIR/io.github.dlss5vklayer.gui-off.svg"
+# The same two in a yellow glow with a badge: the tray blinks to them while a new build is offered.
+install_file packaging/icons/io.github.dlss5vklayer.gui-new.svg "$ICON_DIR/io.github.dlss5vklayer.gui-new.svg"
+install_file packaging/icons/io.github.dlss5vklayer.gui-off-new.svg "$ICON_DIR/io.github.dlss5vklayer.gui-off-new.svg"
 install_file packaging/logo/dlss5-nr-vklayer-enhanced.svg "$DOCDIR/dlss5-nr-vklayer-enhanced.svg"
 install_file CHANGELOG.md "$DOCDIR/CHANGELOG.md"
 

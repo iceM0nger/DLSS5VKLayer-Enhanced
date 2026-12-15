@@ -1107,3 +1107,18 @@ exits, the pid ends early: ENV_MOD's exit watcher now logs that ("ended after N 
 - Later: release downloads for people without a build toolchain (needs public releases), package installs
   (pala -Syu in the terminal).
 
+## NEW BUILD in the tray and the taskbar (2026-12-15)
+
+User: a glowing, blinking icon in the taskbar and the tray when a new build appears.
+- Icons: `tools/gen_update_icons.py SRC OUT` nests the app icon (212 px of 256) in a blurred yellow ring and
+  adds a glowing yellow badge with an up arrow: `packaging/icons/io.github.dlss5vklayer.gui-new.svg`,
+  `...gui-off-new.svg` (installed by local_install.sh), ENV_MOD's `org.envmod.gui-new.svg` (copied into its
+  private icon folder by ensure_icon).
+- Tray (StatusNotifierItem): while `update::g_offered`, Status `NeedsAttention`, AttentionIconName = IconName,
+  and a 700 ms timer switches IconName between `-new` and plain (NewIcon + NewAttentionIcon each time).
+- Taskbar: the app's own button cannot be redrawn by the app; `com.canonical.Unity.LauncherEntry.Update`
+  (count 1, count-visible, urgent) gives Plasma's badge and attention highlight (Plasma animates it; an app
+  cannot make it blink longer). Sent when the offer changes, and once at start (clears a stale one).
+- Checked: the window syntax-checks; ENV_MOD's tray logic off-screen (icon names, status, blink, stop) and
+  its icon copy. Not seen on a real Plasma panel yet.
+

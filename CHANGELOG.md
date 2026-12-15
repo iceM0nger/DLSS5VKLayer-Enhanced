@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- A new build shows outside the window too: the **tray icon blinks** between its normal look and a glowing one
+  with a yellow badge (and asks for attention, so Plasma does not hide it), and the **taskbar** button gets a
+  badge and Plasma's attention highlight (`com.canonical.Unity.LauncherEntry`). ENV_MOD does the same with its
+  icons. Both stop when the update is installed.
+
 ### Fixed
 - Updates, "Every new commit": a clone that already had the new commits while an older build was installed
   said "nothing to install" (it compared the clone with GitHub, not with what is installed). A clone ahead of
