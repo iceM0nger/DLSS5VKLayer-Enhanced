@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.12] — 2026-12-16 — chiaki-ng: no freeze before the first frame
+
 ### Fixed
 - **chiaki-ng froze before the first stream frame with frame generation on.** The wait for a free image
   (0.5.10) only covered the swapchain the layer works on, and chiaki-ng's first acquire on its new stream

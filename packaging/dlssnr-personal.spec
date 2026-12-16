@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.11}
+%{!?dlssnr_version: %global dlssnr_version 0.5.12}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.12-1
+- chiaki-ng with frame generation: the wait for a free swapchain image covers every swapchain, so the stream no longer freezes before its first frame.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.11-1
 - No idle repaint in streaming apps or with frame generation on (chiaki-ng froze when the limit changed); the NEW BUILD popover keeps one size.
 
