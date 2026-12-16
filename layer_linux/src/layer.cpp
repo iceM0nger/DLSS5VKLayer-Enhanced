@@ -2142,11 +2142,14 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
     }
     if (!dc) return;
     // Before anything it touches is destroyed, and outside the lock it takes.
+    Stage(g_stPresent, "destroying the device: stopping the present thread");
     StopPresentThread(dc);
+    Stage(g_stPresent, "destroying the device: stopping the repaint thread");
     if (dc->repaintThread.joinable()) {
         dc->repaintRun.store(false);
         dc->repaintThread.join();
     }
+    Stage(g_stPresent, nullptr);
     // The OSD's reader thread: the library may be unloaded after the device goes.
     dlssnr::sysstats::Stop();
     {
@@ -2389,14 +2392,20 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         if (it != g_devices.end()) dc = it->second;
     }
     if (!dc) return;
+    // Every wait here is marked for the watchdog: a program that hung as it closed (chiaki-ng leaving
+    // a stream) was in none of present, acquire or submit.
+    Stage(g_stPresent, "destroying a swapchain: waiting for the present thread");
     WaitPresentJob(dc, true);  // the present thread may be showing frames on it
     ReleasePrimary(device, swapchain);
+    Stage(g_stPresent, "destroying a swapchain: waiting for the layer lock");
     LifecycleGuard lifecycle(dc);
     std::unique_lock<std::mutex> lk(dc->lock);
     auto it = dc->swapchains.find(swapchain);
     if (it != dc->swapchains.end()) {
         lk.unlock();
+        Stage(g_stPresent, "destroying a swapchain: vkDeviceWaitIdle");
         if (dc->vkDeviceWaitIdle) dc->vkDeviceWaitIdle(device);
+        Stage(g_stPresent, "destroying a swapchain: waiting for the layer lock (after the idle wait)");
         lk.lock();
         SwapchainState& sc = it->second;
         sc.badge.reset();
@@ -2416,7 +2425,9 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         dc->swapchains.erase(it);
     }
     lk.unlock();
+    Stage(g_stPresent, "destroying a swapchain: the driver's vkDestroySwapchainKHR");
     if (dc->vkDestroySwapchainKHR) dc->vkDestroySwapchainKHR(device, swapchain, pAllocator);
+    Stage(g_stPresent, nullptr);
 }
 
 // ---------------------------------------------------------------------------

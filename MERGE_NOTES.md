@@ -1238,4 +1238,8 @@ seen in is unstable.)
   and kept the first alive; ClaimPrimary only gave the role to a larger area, so the stream's swapchain
   was "not primary" for good. PrimarySwap now has lastMs; a primary quiet for 500 ms is taken over by a
   presenting swapchain (logged "takes over as primary").
+- chiaki-ng hung ("not responding") when a stream ended, after its own "Session has quit"; the
+  watchdog saw no present, acquire or submit in the layer. The teardown waits (present thread and
+  vkDeviceWaitIdle in DestroySwapchain, the thread joins in DestroyDevice, the driver's destroy) now set
+  g_stPresent stages, so the next hang names its wait. Cause not yet known.
 
