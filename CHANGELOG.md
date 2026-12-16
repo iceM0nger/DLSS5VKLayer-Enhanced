@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.13] — 2026-12-16 — Frame generation never freezes the program
+
 ### Fixed
 - **chiaki-ng still froze before the first stream frame (sound kept playing).** Its own image request
   timed out while frame generation held the swapchain's images, so the short wait added before never ran.
