@@ -1255,4 +1255,9 @@ seen in is unstable.)
   present stayed stuck in "waiting for the helper's answer" for over a minute. The repaint loop now skips
   while FrameGenWanted(dc) or IsStreamApp() (forward-declared). The same repaint was spinning on an
   out-of-date swapchain in the exit hang, so that one may be gone too.
+- 0.5.11 test: froze before the first stream frame: "no free swapchain image for a generated frame",
+  then the program's acquire gave 1 (VK_NOT_READY) and no "[mfg] the program's acquire found no free
+  image" line, so the retry never ran (IsPrimary was false: the stream swapchain takes over on its first
+  present, after that acquire). The retry now drops IsPrimary, loops 10 x 100 ms, and logs the reason
+  ("not waited: awake, frame generation") when it does not run.
 

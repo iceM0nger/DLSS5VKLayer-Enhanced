@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **chiaki-ng froze before the first stream frame with frame generation on.** The wait for a free image
+  (0.5.10) only covered the swapchain the layer works on, and chiaki-ng's first acquire on its new stream
+  swapchain comes before that one takes the role. It now covers every swapchain, retries for up to 1 s,
+  and logs why when it does not wait.
+
 ## [0.5.11] — 2026-12-16 — chiaki-ng: no freeze on a mode change
 
 ### Fixed

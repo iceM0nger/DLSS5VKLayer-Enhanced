@@ -4742,13 +4742,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
     // good. The shortage is ours, and the display frees an image within a refresh or two, so the layer
     // waits for it here, up to 100 ms. NOT_READY, and TIMEOUT with no fence or semaphore signalled, leave
     // both untouched, so asking again is allowed.
-    if ((r == VK_NOT_READY || r == VK_TIMEOUT) && timeout < 100ull * 1000ull * 1000ull && Awake() &&
-        FrameGenWanted(dc) && IsPrimary(device, swapchain)) {
-        Stage(g_stAcquire, "driver acquire (waiting for an image frame generation holds)");
-        r = dc->vkAcquireNextImageKHR(device, swapchain, 100ull * 1000ull * 1000ull, semaphore, fence, pImageIndex);
+    if ((r == VK_NOT_READY || r == VK_TIMEOUT) && timeout < 100ull * 1000ull * 1000ull) {
+        // Any swapchain of this device, not only the primary: chiaki-ng's first acquire on its new stream
+        // swapchain comes before that swapchain has presented and taken the primary role.
+        const bool fg = Awake() && FrameGenWanted(dc);
         static std::atomic<uint32_t> n{0};
-        if (n.fetch_add(1) < 3)
-            Log("[mfg] the program's acquire found no free image (frame generation holds them); waited: %d", int(r));
+        const uint32_t k = n.fetch_add(1);
+        if (fg) {
+            Stage(g_stAcquire, "driver acquire (waiting for an image frame generation holds)");
+            const double t0 = NowMs();
+            for (int i = 0; i < 10 && (r == VK_NOT_READY || r == VK_TIMEOUT); ++i)
+                r = dc->vkAcquireNextImageKHR(device, swapchain, 100ull * 1000ull * 1000ull, semaphore, fence,
+                                              pImageIndex);
+            if (k < 5)
+                Log("[mfg] the program's acquire found no free image (frame generation holds them); waited %.0f ms: %d",
+                    NowMs() - t0, int(r));
+        } else if (k < 5) {
+            Log("[layer] the program's acquire gave %d (timeout %llu ns); not waited: awake %d, frame generation %d",
+                int(r), (unsigned long long)timeout, int(Awake()), int(FrameGenWanted(dc)));
+        }
     }
     Stage(g_stAcquire, nullptr);
     g_nAcquire.fetch_add(1, std::memory_order_relaxed);
