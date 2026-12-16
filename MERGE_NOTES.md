@@ -1250,4 +1250,9 @@ seen in is unstable.)
   the images ("no free swapchain image for a generated frame"). Hook_AcquireNextImageKHR retries a
   NOT_READY/TIMEOUT with a timeout under 100 ms once, with 100 ms, when FG is wanted, the layer is awake
   and the swapchain is primary. No deadlock: PresentGenerated only try_locks acquireLock and skips.
+- After 0.5.10: chiaki-ng froze again: helper restart for the cap change (4x -> 6x at 45 fps), the stream
+  paused, the idle repaint started ("generated frames NOT asked for ... repaint 1", "frame held") and the
+  present stayed stuck in "waiting for the helper's answer" for over a minute. The repaint loop now skips
+  while FrameGenWanted(dc) or IsStreamApp() (forward-declared). The same repaint was spinning on an
+  out-of-date swapchain in the exit hang, so that one may be gone too.
 

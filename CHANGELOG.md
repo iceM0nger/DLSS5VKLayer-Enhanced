@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **chiaki-ng froze for good after the frame generation limit changed** (the stream dropped to 45 fps,
+  4x became 6x and the helper restarted). A stream presents only when a video frame comes, so the layer's
+  idle repaint (meant for paused games) started in the gap and held the layer's lock through a helper
+  that was not there. The idle repaint is now off in streaming apps and while frame generation is on.
+
 ## [0.5.10] — 2026-12-16 — chiaki-ng stream fix
 
 ### Fixed

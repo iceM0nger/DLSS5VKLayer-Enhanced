@@ -974,6 +974,7 @@ struct DeviceChain {
 static bool AsyncPresentEnabled();
 static double WaitPresentJob(DeviceChain* dc, bool all);
 static void StopPresentThread(DeviceChain* dc);
+static bool IsStreamApp();
 
 static std::unordered_map<VkInstance, InstanceChain> g_instances;
 // Which window each surface was made for (under g_stateMutex), read when a swapchain is made on it.
@@ -1974,6 +1975,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateDevice(
                     PollHotkeys(dc);
                     if (g_toggleMs != labelBefore) dc->repaintUntilMs = NowMs() + 3300.0;
                 }
+
+                // Not with frame generation, and not in a streaming app. A repaint holds the layer's
+                // lock through a whole helper round trip, beside the present thread's frames, and a
+                // stream pauses between video frames as a matter of course: in chiaki-ng a repaint
+                // started while the helper restarted for a new mode, and the stream froze for good.
+                if (FrameGenWanted(dc) || IsStreamApp()) continue;
 
                 // Switching the effect off is itself something to answer: the composed result is
                 // what is sitting in the swapchain, and nothing will overwrite it until the
