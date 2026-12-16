@@ -1234,4 +1234,8 @@ seen in is unstable.)
 - Fix (same day): chiaki-ng's AppImage starts as ./AppRun (a link to usr/bin/chiaki), so ProgramName alone
   missed it; IsStreamApp also matches the file name of readlink(/proc/self/exe).  The readlink is Linux-only (#ifndef _WIN32): layer.cpp is also built into the Windows layer DLL, whose
   ProgramName already is the real exe; without the guard the Windows build failed.
+- Fix (same day): with chiaki-ng nothing toggled. It made a second 1920x1080 swapchain for the stream
+  and kept the first alive; ClaimPrimary only gave the role to a larger area, so the stream's swapchain
+  was "not primary" for good. PrimarySwap now has lastMs; a primary quiet for 500 ms is taken over by a
+  presenting swapchain (logged "takes over as primary").
 

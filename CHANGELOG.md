@@ -53,6 +53,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   glowing green line under it; a warm glow joins behind NEW BUILD while one is offered.
 
 ### Fixed
+- **chiaki-ng: neural rendering, compare and frame generation stopped reaching the stream.** chiaki-ng
+  makes a new swapchain of the same size for the stream and keeps the old one alive; the old one kept the
+  layer's primary role, so the stream was passed through untouched and the keys changed nothing that
+  could be seen. A primary that has not presented for half a second now hands the role on.
 - Flicker with frame generation and the OSD on: the OSD's text and graph were painted (on the CPU, every
   50 ms) inside whichever present came next, mostly a generated frame on the present thread, which then
   went out a few ms late, a regular judder. Only the real frame's present paints now; generated frames

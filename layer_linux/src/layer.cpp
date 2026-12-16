@@ -994,13 +994,15 @@ struct PrimarySwap {
     VkDevice device = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     uint64_t area = 0;
+    double lastMs = 0.0;  // its last present
 };
 static PrimarySwap g_primary;
 // Its own mutex, never nested with dc->lock or g_stateMutex, so the lock order in the present hook
 // cannot invert against the device hooks.
 static std::mutex g_primaryMutex;
 
-// Adopts a larger swapchain; a present from anything else passes through untouched.
+// Adopts a larger swapchain, or any that presents while the primary has gone quiet; a present from
+// anything else passes through untouched.
 // Frame generation, stage 2. On when the helper says so (fgMode 1, which DLSSNR_MFG=1 sets at its
 // start) or when this process has DLSSNR_MFG=1; DLSSNR_MFG=0 here keeps it off for this program.
 static bool FrameGenWanted(DeviceChain* dc) {
@@ -1038,11 +1040,23 @@ static bool FrameGenWantedAtCreate(DeviceChain* dc) {
 static bool ClaimPrimary(VkDevice device, VkSwapchainKHR swapchain, uint32_t w, uint32_t h) {
     std::lock_guard<std::mutex> lk(g_primaryMutex);
     const uint64_t area = uint64_t(w) * h;
-    if (g_primary.swapchain == swapchain && g_primary.device == device) return true;
-    if (g_primary.swapchain != VK_NULL_HANDLE && area <= g_primary.area) return false;
+    const double now = NowMs();
+    if (g_primary.swapchain == swapchain && g_primary.device == device) {
+        g_primary.lastMs = now;
+        return true;
+    }
+    // A primary that stopped presenting but still lives: chiaki-ng makes a new swapchain of the same
+    // size for the stream and keeps the old one, which held the claim for good -- neural rendering,
+    // compare and frame generation then never reached the stream. Half a second of silence hands it on.
+    const bool quiet = g_primary.lastMs > 0.0 && now - g_primary.lastMs > 500.0;
+    if (g_primary.swapchain != VK_NULL_HANDLE && area <= g_primary.area && !quiet) return false;
+    if (g_primary.swapchain != VK_NULL_HANDLE)
+        Log("[layer] swapchain %p takes over as primary from %p (%s)", (void*)swapchain, (void*)g_primary.swapchain,
+            area > g_primary.area ? "larger" : "the old one went quiet");
     g_primary.device = device;
     g_primary.swapchain = swapchain;
     g_primary.area = area;
+    g_primary.lastMs = now;
     return true;
 }
 
