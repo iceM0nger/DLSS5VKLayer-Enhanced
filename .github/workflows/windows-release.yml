@@ -1,0 +1,108 @@
+name: Windows release zip
+
+# Builds the Windows package for a release tag (x.y.z-1) and attaches it to that tag's GitHub release,
+# creating the release with the version's CHANGELOG section when there is none. The Windows updater
+# (windows/update.ps1) finds new builds through these releases.
+#
+# Runs on every pushed release tag; "Run workflow" (Actions tab) builds it again for an existing tag.
+# Everything is cross-built on Linux, as WINDOWS_PORT.md describes: the layer, the helper and dxgi.dll with
+# meson/cross-clang-mingw64.ini, the settings window with MSYS2's GTK and meson/cross-clang-ucrt64-gtk.ini.
+on:
+  push:
+    tags: ['[0-9]+.[0-9]+.[0-9]+-[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. 0.6.1-1)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows-zip:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Toolchain (mingw-w64 with posix threads, clang 20, meson)
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 meson ninja-build pkg-config zstd curl \
+            libglib2.0-bin python3 zip
+          # clang 20 or newer: MSYS2's GTK ships GCC 16's C++ headers, which older clang cannot read.
+          curl -fsSL -o "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          sudo bash "$RUNNER_TEMP/llvm.sh" 20
+          mkdir -p "$HOME/llvm20"
+          for t in clang clang++ llvm-ar llvm-strip llvm-objdump; do ln -sf "/usr/bin/$t-20" "$HOME/llvm20/$t"; done
+          echo "$HOME/llvm20" >> "$GITHUB_PATH"
+          # The layer needs std::call_once: mingw's posix thread model, and clang must not pick the win32 one.
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          for d in /usr/lib/gcc/x86_64-w64-mingw32/*-win32; do sudo mv "$d" "$(dirname "$d")/.hidden-$(basename "$d")"; done
+
+      - name: Layer, helper and dxgi.dll
+        run: |
+          set -euxo pipefail
+          clang++ --version
+          meson setup build/windows --native-file meson/native-clang.ini --cross-file meson/cross-clang-mingw64.ini
+          meson compile -C build/windows
+
+      - name: Settings window (MSYS2 GTK)
+        run: |
+          set -euxo pipefail
+          sudo bash windows/fetch_gtk_sysroot.sh /opt/msys2
+          meson setup build/wgui --native-file meson/native-clang.ini \
+            --cross-file meson/cross-clang-ucrt64-gtk.ini -Dwindows_gui=true
+          meson compile -C build/wgui
+          bash windows/bundle_gui.sh build/wgui "$RUNNER_TEMP/gui" /opt/msys2
+
+      - name: Package
+        run: |
+          set -euxo pipefail
+          ver="${TAG%-*}"
+          name="dlssnr-windows-$TAG"
+          out="$RUNNER_TEMP/$name"
+          mkdir -p "$out"
+          for f in VkLayer_NV_dlssnr.dll VkLayer_NV_dlssnr.json VkLayer_NV_dlssnr_auto.json dlssnr_helper.exe \
+                   dxgi.dll install.ps1 uninstall.ps1 game-setup.ps1 update.ps1; do
+            cp "build/windows/windows/$f" "$out/"
+          done
+          mv "$RUNNER_TEMP/gui" "$out/gui"
+          cp CHANGELOG.md README.md "$out/"
+          # install.ps1 copies this into %LOCALAPPDATA%\dlssnr\installed.ini (the window's build stamp, the
+          # updater's "installed" version).
+          printf 'version=%s\ntag=%s\ncommit=%s\nbuilt=%s\n' "$ver" "$TAG" "$(git rev-parse HEAD)" \
+            "$(date -u '+%F %T UTC')" > "$out/build.ini"
+          (cd "$RUNNER_TEMP" && zip -qr9 "$GITHUB_WORKSPACE/$name.zip" "$name")
+          ls -l "$name.zip"
+          sha256sum "$name.zip"
+          echo "ZIP=$name.zip" >> "$GITHUB_ENV"
+          echo "VER=$ver" >> "$GITHUB_ENV"
+
+      - name: Release
+        run: |
+          set -euxo pipefail
+          # The version's CHANGELOG section ("## [0.6.1] — date — title" up to the next "## [").
+          awk -v v="$VER" '
+            index($0, "## [" v "]") == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          head="$(grep -m1 -F "## [$VER]" CHANGELOG.md | awk -F ' — ' '{print $3}')"
+          title="$VER${head:+ — $head}"
+          [ -s notes.md ] || echo "Release $TAG." > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
+          else
+            gh release create "$TAG" "$ZIP" --verify-tag --title "$title" --notes-file notes.md
+          fi

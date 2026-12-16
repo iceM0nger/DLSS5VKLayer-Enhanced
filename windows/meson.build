@@ -75,7 +75,8 @@ if get_option('windows_layer')
     install: false,
   )
 
-  foreach f : ['VkLayer_NV_dlssnr.json', 'VkLayer_NV_dlssnr_auto.json', 'install.ps1', 'uninstall.ps1', 'game-setup.ps1']
+  foreach f : ['VkLayer_NV_dlssnr.json', 'VkLayer_NV_dlssnr_auto.json', 'install.ps1', 'uninstall.ps1', 'game-setup.ps1',
+            'update.ps1']
     configure_file(input: f, output: f, copy: true)
   endforeach
 endif

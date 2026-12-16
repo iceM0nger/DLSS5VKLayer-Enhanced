@@ -5970,7 +5970,10 @@ bool g_offered = false;
 const char* const kIntervals[] = {"off", "6h", "12h", "daily", "weekly"};
 const gint64 kIntervalSec[] = {0, 6 * 3600, 12 * 3600, 24 * 3600, 7 * 24 * 3600};
 
-std::string CacheDir() { return Env("XDG_CACHE_HOME", Home() + "/.cache") + "/dlssnr"; }
+// Windows: %LOCALAPPDATA%\dlssnr\cache (written by update.ps1). Linux: ~/.cache/dlssnr (dlssnr-update).
+std::string CacheDir() {
+    return kNativeWindows ? ConfigDir() + "\\cache" : Env("XDG_CACHE_HOME", Home() + "/.cache") + "/dlssnr";
+}
 std::string StatePath() { return CacheDir() + "/update.ini"; }
 std::string NotesPath() { return CacheDir() + "/update-notes.md"; }
 std::string ConfigPath() { return ConfigDir() + "/update.ini"; }
@@ -5982,7 +5985,12 @@ std::string Get(const std::vector<std::pair<std::string, std::string>>& kv, cons
     return v;
 }
 
+// Linux: dlssnr-update. Windows: update.ps1, which install.ps1 puts beside the layer.
 std::string Tool() {
+    if (kNativeWindows) {
+        const std::string ps = ConfigDir() + "\\layer\\update.ps1";
+        return Exists(ps) ? ps : std::string();
+    }
     const std::string own = Home() + "/.local/bin/dlssnr-update";
     if (Exists(own)) return own;
     gchar* found = g_find_program_in_path("dlssnr-update");
@@ -5994,9 +6002,28 @@ std::string Tool() {
 bool Run(std::initializer_list<const char*> args) {
     const std::string tool = Tool();
     if (tool.empty()) {
-        Toast("dlssnr-update is not installed: run local_install.sh once");
+        Toast(kNativeWindows ? "update.ps1 is not installed: run install.ps1 from a release zip once"
+                             : "dlssnr-update is not installed: run local_install.sh once");
         return false;
     }
+#ifdef _WIN32
+    // PowerShell runs it: hidden for a check or a setting, in a console window of its own for the update
+    // and the token prompt ("terminal", "token"), which wait for Enter at the end.
+    const bool visible = args.size() && (strcmp(*args.begin(), "terminal") == 0 || strcmp(*args.begin(), "token") == 0);
+    std::wstring cmd = L"powershell.exe -NoProfile -ExecutionPolicy Bypass ";
+    if (!visible) cmd += L"-WindowStyle Hidden ";
+    cmd += L"-File \"" + dlssnr::plat::Wide(tool) + L"\"";
+    for (const char* a : args) cmd += L" \"" + dlssnr::plat::Wide(a) + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, visible ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#endif
     std::vector<gchar*> argv;
     argv.push_back(const_cast<gchar*>(tool.c_str()));
     for (const char* a : args) argv.push_back(const_cast<gchar*>(a));
@@ -6133,9 +6160,6 @@ void CheckIfDue() {
 }
 
 void MakeMark(GtkWidget* header, bool stampDue) {
-    if (kNativeWindows) {
-        if (!stampDue) return;
-    }
     g_stamp = stampDue;
     g_label = gtk_label_new(nullptr);
     gtk_label_set_justify(GTK_LABEL(g_label), GTK_JUSTIFY_CENTER);
@@ -6180,10 +6204,16 @@ void MakeMark(GtkWidget* header, bool stampDue) {
                      }), nullptr);
     g_updateBtn = gtk_button_new_with_label("Update now");
     gtk_widget_add_css_class(g_updateBtn, "suggested-action");
-    gtk_widget_set_tooltip_text(g_updateBtn, "Opens a terminal that downloads, builds and installs the new build, "
-                                             "then restarts the helper and both windows");
+    gtk_widget_set_tooltip_text(g_updateBtn, kNativeWindows
+                                                 ? "Opens a window that downloads the new build's zip from GitHub and "
+                                                   "installs it, then starts the helper and this window again. "
+                                                   "Close your games first."
+                                                 : "Opens a terminal that downloads, builds and installs the new build, "
+                                                   "then restarts the helper and both windows");
     g_signal_connect(g_updateBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
-                         if (Run({"terminal"})) Toast("Updating in a terminal; the windows restart when it is done");
+                         if (Run({"terminal"}))
+                             Toast(kNativeWindows ? "Updating in its own window; this window closes and comes back"
+                                                  : "Updating in a terminal; the windows restart when it is done");
                          gtk_menu_button_popdown(GTK_MENU_BUTTON(g_mark));
                      }), nullptr);
     gtk_box_append(GTK_BOX(buttons), check);
@@ -6195,17 +6225,19 @@ void MakeMark(GtkWidget* header, bool stampDue) {
 
     adw_header_bar_pack_start(ADW_HEADER_BAR(header), g_mark);
     Refresh();
-    if (!kNativeWindows) CheckIfDue();
+    CheckIfDue();
 }
 
 void BuildSection(GtkWidget* page) {
     Section s = AddSection(page, "Updates", "yellow",
                            "Looks for new builds of DLSS5-NR-VKLayer Enhanced and ENV_MOD. When one is out, the "
                            "NEW BUILD mark at the top says so; click it to see what changed and to update.");
-    LinuxOnly(s);
     GtkWidget* every = Append(s, Titled(ComboRow({"Off", "Every 6 hours", "Every 12 hours", "Daily", "Weekly"}),
-                                        "Check for updates", "A background check (a systemd user timer), also "
-                                        "when this window is closed."));
+                                        "Check for updates",
+                                        kNativeWindows ? "A background check (a Windows scheduled task), also when "
+                                                         "this window is closed. Builds come from GitHub releases."
+                                                       : "A background check (a systemd user timer), also "
+                                                         "when this window is closed."));
     adw_combo_row_set_selected(ADW_COMBO_ROW(every), guint(IntervalIndex()));
     g_signal_connect(every, "notify::selected", G_CALLBACK(+[](GObject* row, GParamSpec*, gpointer) {
                          const guint i = adw_combo_row_get_selected(ADW_COMBO_ROW(row));
@@ -6220,6 +6252,17 @@ void BuildSection(GtkWidget* page) {
                          const bool commits = adw_combo_row_get_selected(ADW_COMBO_ROW(row)) == 1;
                          if (Run({"set", "follow", commits ? "commits" : "releases"})) Run({"check"});
                      }), nullptr);
+    // Only releases have a Windows build (a zip); every commit would need a build on this computer.
+    LinuxOnlyRow(follow);
+    if (kNativeWindows) {
+        GtkWidget* tok = ActionRow(s, "GitHub token");
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(tok),
+                                    "Needed while the repository is private: a fine-grained token with read-only "
+                                    "Contents access to it. Stored encrypted for your Windows account.");
+        GtkWidget* set = Button("Set…");
+        g_signal_connect(set, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) { Run({"token"}); }), nullptr);
+        adw_action_row_add_suffix(ADW_ACTION_ROW(tok), set);
+    }
     g_checkedRow = ActionRow(s, "Last check");
     GtkWidget* now = Button("Check now");
     g_signal_connect(now, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {

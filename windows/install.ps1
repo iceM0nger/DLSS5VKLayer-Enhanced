@@ -21,6 +21,10 @@ foreach ($f in $files) {
 New-Item -ItemType Directory -Force $dest | Out-Null
 try {
     foreach ($f in $files) { Copy-Item -Force (Join-Path $src $f) $dest }
+    # The updater and the DX12 hook come with release zips; a build folder may lack them.
+    foreach ($f in 'update.ps1', 'dxgi.dll', 'game-setup.ps1') {
+        if (Test-Path (Join-Path $src $f)) { Copy-Item -Force (Join-Path $src $f) $dest }
+    }
 } catch {
     throw "Copy failed. Close every game and the helper (it may hold the DLL), then run this again. $_"
 }
@@ -63,6 +67,18 @@ foreach ($d in @($dest, $guiDest)) {
 }
 
 $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+# installed.ini: the window's NEW BUILD stamp and the updater's installed version. A release zip has
+# build.ini (version, tag, commit); a build folder has none, and then only the time is known.
+$info = [ordered]@{ installed = $stamp }
+$buildIni = Join-Path $src 'build.ini'
+if (Test-Path $buildIni) {
+    foreach ($line in Get-Content -LiteralPath $buildIni) {
+        if ($line -match '^\s*(version|tag|commit|built)\s*=\s*(.*?)\s*$') { $info[$Matches[1]] = $Matches[2] }
+    }
+}
+$info['source'] = $src
+[IO.File]::WriteAllLines((Join-Path $env:LOCALAPPDATA 'dlssnr\installed.ini'),
+    [string[]]($info.Keys | ForEach-Object { "$_=$($info[$_])" }), (New-Object Text.UTF8Encoding $false))
 $built = (Get-Item (Join-Path $dest 'VkLayer_NV_dlssnr.dll')).LastWriteTimeUtc.ToString('yyyy-MM-dd HH:mm:ss') + ' UTC'
 Write-Host "[$stamp] Installed to $dest"
 Write-Host "Layer build: $built (the layer log's 'loaded' line shows the same build time)"

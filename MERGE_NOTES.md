@@ -1342,3 +1342,26 @@ D3D proxy, all frame work in the helper (one Vulkan copy of the composition, no 
   queue-family ownership transfer. If the picture-in-picture shows, increment 2 replaces it with the
   composition and the model.
 
+## Windows updates through release zips (2026-12-16, written, not run yet)
+
+- `.github/workflows/windows-release.yml`: on a pushed tag `x.y.z-n` (or Run workflow with a tag), Ubuntu
+  24.04 cross-builds the WINDOWS_PORT.md way (mingw-w64 posix, `*-win32` gcc dir hidden, clang 20 from
+  apt.llvm.org linked as plain `clang`/`clang++`/`llvm-*`, MSYS2 GTK sysroot in /opt/msys2), packs
+  `dlssnr-windows-<tag>/` (layer, manifests, helper, dxgi.dll, the four .ps1, gui\, CHANGELOG, README,
+  build.ini) and uploads it to the tag's release, creating the release from the CHANGELOG section if needed.
+  The old upstream workflows stay deleted locally (never staged); they are workflow_dispatch only anyway.
+- `windows/update.ps1` (PowerShell 5.1, ASCII only): GitHub REST `releases?per_page=30`, newest non-draft
+  release with a `dlssnr-windows-*.zip` asset vs `installed.ini` tag; writes the same `vklayer_*` keys as
+  dlssnr-update to `%LOCALAPPDATA%\dlssnr\cache\update.ini`, notes of every newer release to
+  `update-notes.md`. Download with curl.exe (`-H @file`, so the token is not on the command line; curl drops
+  Authorization on the redirect to GitHub's storage), SHA-256 from the asset's `digest`. Closes our window
+  (CloseMainWindow, 10 s, then kill) and helper (by path under %LOCALAPPDATA%\dlssnr), runs install.ps1,
+  restarts what was running (also when the install failed). Scheduled task "DLSS5-NR-VKLayer update check"
+  via `conhost --headless`. Token: `update.ps1 token`, DPAPI `github-token.dat`, or DLSSNR_GITHUB_TOKEN.
+- Window: `update::Tool()` = `%LOCALAPPDATA%\dlssnr\layer\update.ps1`; `Run()` on Windows is CreateProcessW of
+  powershell (hidden, or its own console for `terminal`/`token`); cache dir `%LOCALAPPDATA%\dlssnr\cache`;
+  the mark is always built and CheckIfDue runs; Updates section no longer LINUX ONLY, the "Offer" row is;
+  new GitHub token row. Only the Linux side of the window was compiled here.
+- Bootstrapping: the first zip is the next release's; install it by hand once (unzip, run install.ps1),
+  then updates come through the window.
+

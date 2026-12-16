@@ -7,6 +7,19 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Updates on Windows.** Every release tag now gets a ready-built Windows zip on its GitHub release
+  (`dlssnr-windows-<version>.zip`, made by the new `windows-release` workflow), and Windows has an updater,
+  `update.ps1`, installed beside the layer. The window's NEW BUILD mark, **Check now**, **Update now** and
+  Settings → Updates (no longer LINUX ONLY) work as on Linux: Update now downloads the zip, checks its SHA-256,
+  closes the window and helper, runs the zip's `install.ps1` and starts both again. The background check is a
+  Windows scheduled task (off / 6 h / 12 h / daily / weekly). Windows follows released versions only.
+  While the repository is private, the updater needs a GitHub token: Settings → Updates → **GitHub token**
+  (a fine-grained token with read-only Contents access; stored encrypted with Windows DPAPI).
+- `install.ps1` writes `%LOCALAPPDATA%\dlssnr\installed.ini` (installed time, version, tag, commit), so the
+  window's NEW BUILD stamp shows the installed version on Windows too, and copies `update.ps1`, `dxgi.dll`
+  and `game-setup.ps1` into the layer folder.
+
 ## [0.6.0] — 2026-12-16 — DX12 frames through the helper (Stage 3, increment 1)
 
 ### Added
