@@ -8,6 +8,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Fixed
+- The NEW BUILD popover keeps one size (640 px wide, the notes scrolling past 260 px): with notes in it,
+  it used to shrink to a narrow, tall strip. ENV_MOD's the same.
 - **chiaki-ng froze for good after the frame generation limit changed** (the stream dropped to 45 fps,
   4x became 6x and the helper restarted). A stream presents only when a video frame comes, so the layer's
   idle repaint (meant for paused games) started in the gap and held the layer's lock through a helper

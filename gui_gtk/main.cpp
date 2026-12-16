@@ -6146,9 +6146,14 @@ void MakeMark(GtkWidget* header, bool stampDue) {
     gtk_widget_set_margin_end(box, 8);
     gtk_widget_set_margin_top(box, 8);
     gtk_widget_set_margin_bottom(box, 8);
+    // One size whatever it says: a wrapping label in a scrolled window asks for a narrow column, so the
+    // popover shrank to a tall strip when notes came in. 640 px wide, and the text area 260 px high
+    // (scrolling past that), the size it has with a short message.
+    gtk_widget_set_size_request(box, 640, -1);
     g_head = gtk_label_new("");
     gtk_widget_add_css_class(g_head, "heading");
     gtk_label_set_xalign(GTK_LABEL(g_head), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(g_head), TRUE);
     gtk_box_append(GTK_BOX(box), g_head);
     g_notes = gtk_label_new("");
     gtk_label_set_wrap(GTK_LABEL(g_notes), TRUE);
@@ -6158,8 +6163,8 @@ void MakeMark(GtkWidget* header, bool stampDue) {
     gtk_label_set_max_width_chars(GTK_LABEL(g_notes), 90);
     GtkWidget* scroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
-    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 360);
+    gtk_widget_set_size_request(scroll, -1, 260);
+    gtk_widget_set_vexpand(scroll, TRUE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), g_notes);
     gtk_box_append(GTK_BOX(box), scroll);
     GtkWidget* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
