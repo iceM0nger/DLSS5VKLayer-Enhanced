@@ -2999,6 +2999,18 @@ static bool MfgStep(NeuralState& ns, GpuImage& frame) {
         ns.fgClear = true;
         ns.fgFrames = 0;  // the next evaluate resets the history
     }
+    // A streaming app: built once the layer has measured the stream and published what fits the display
+    // (fgCap), so it is built for that mode at once. Built for the chosen mode first, it was rebuilt by a
+    // helper restart three seconds in: a freeze, then five seconds with the layer off. Not past six
+    // seconds of frames, for a layer that cannot measure (no refresh rate known).
+    if (!ns.fgReady && g_fgHdr && g_fgHdr->layerStream.load() == 1 && g_fgHdr->fgCap.load() == 0) {
+        static double since = 0.0;
+        if (since == 0.0) {
+            since = NowMs();
+            Log("[mfg] a streaming app: frame generation waits for the layer's measure of the stream");
+        }
+        if (NowMs() - since < 6000.0) return false;
+    }
     if (!ns.fgReady) {
         static const std::pair<uint32_t, uint32_t> maxSize = [] {
             unsigned mw = 1920, mh = 1200;

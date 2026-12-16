@@ -1271,3 +1271,8 @@ seen in is unstable.)
   timeout UINT64_MAX and the NVIDIA driver still returns VK_NOT_READY while generated frames hold the
   images; the layer's retry got one, but each retry took the full 100 ms. Now 200 x 5 ms, logged at the
   first 5 and every 100th (count included). The Info row shows fgCap when it holds the mode.
+- chiaki-ng a few seconds in: FG built for 6x, StreamCap published 4x after 3 s, FgModeCheck restarted
+  the helper: 1 s answer waits, then "no answer x4 ... retrying in 5s". MfgStep now returns false (real
+  frame alone, genResp still answered) while layerStream == 1 and fgCap == 0, for at most 6 s; and
+  ShmNeuralEnabled re-enables at once when helperState goes back to kHelperRunning (lastHelperState).
+

@@ -8,6 +8,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Fixed
+- **A streaming app no longer freezes and loses neural rendering a few seconds in.** Frame generation was
+  built for the chosen mode at once, and when the layer had measured the stream (60 fps: 4x fits) the
+  window restarted the helper for it: 3-5 s of frozen picture, then 5 s with the layer off. The helper
+  now waits for that measure (up to 6 s) and builds the right mode first; and after any helper restart
+  the layer switches back on as soon as the helper runs, not 5 s later.
 - Info: the Frame generation row says the mode a streaming app really runs: "5x (6x chosen, 5x fits the
   display)" instead of the chosen 6x.
 - chiaki-ng's picture no longer stops for 100 ms when frame generation holds the images: the layer asks for

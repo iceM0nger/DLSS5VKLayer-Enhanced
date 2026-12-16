@@ -194,6 +194,7 @@ struct ShmMap {
     uint32_t firstHeartbeat = 0;
     bool everAnswered = false;
     double retryAfterMs = 0.0;
+    uint32_t lastHelperState = 0;  // the helper's state when last looked at (a restart: back to running)
     uint32_t lastControlSeq = 0;
     uint32_t lastHeartbeat = 0;
 
@@ -362,6 +363,20 @@ static bool ShmNeuralEnabled(ShmMap& s) {
             s.dead = false;
             s.timeouts = 0;
             Log("[shm] control changed, re-enabling");
+        }
+    }
+    // A helper that has just come back (a restart for a new frame generation mode): try again now, not
+    // after the 5 s pause, which kept neural rendering off for five seconds after every restart.
+    {
+        const uint32_t hs = s.hdr->helperState.load();
+        if (hs != s.lastHelperState) {
+            const bool back = hs == kHelperRunning && s.lastHelperState != kHelperRunning;
+            s.lastHelperState = hs;
+            if (back && s.dead && ::ShmNeuralEnabled(s.hdr)) {
+                s.dead = false;
+                s.timeouts = 0;
+                Log("[shm] the helper is running again, trying again");
+            }
         }
     }
     const uint32_t hb = s.hdr->heartbeat.load();
