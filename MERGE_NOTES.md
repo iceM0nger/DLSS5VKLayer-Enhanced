@@ -1281,4 +1281,11 @@ seen in is unstable.)
   -- the last two names hooked only when next_dpa has them. DumpThreads() logs /proc/self/task
   comm/state/wchan/syscall once per stop, 10 s in (Linux only). ptrace_scope is 1, so gdb/eu-stack
   need sudo from the user.
+- 0.5.15 result: chiaki-ng's "render" thread sits in vkWaitForFences (poll) on its own fence forever after
+  "Session has quit"; main thread in a futex (probably joining it). eu-stack under sudo gave no frames
+  (AppImage libs). Theory: the queue is blocked behind the layer's generated-frame copy, which waits on
+  genAcquire, and the hidden stream window never gets that image back. DumpLayerFences() (once per
+  stuck program wait, 3 s in) logs genPending + vkGetFenceStatus(genFence) and the ring fences; if the
+  copy is NOT DONE, the fix is to stop the GPU waiting on generated acquires (acquire with a fence and
+  submit only when it has signalled).
 

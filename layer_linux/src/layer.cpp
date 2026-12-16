@@ -4348,6 +4348,37 @@ static void DumpThreads() {
 #endif
 }
 
+// The program waits on its own fence for seconds: is the GPU queue stuck behind something of the layer's?
+// A generated frame's copy waits on its swapchain image's acquire semaphore, and a window the compositor
+// no longer shows may never give that image back -- then everything queued after it, the program's work
+// included, waits too. This says whether the layer's own fences are done.
+static void DumpLayerFences() {
+    Log("[watchdog] the layer's own GPU work (a fence not signalled = still queued or running):");
+    std::lock_guard<std::mutex> gl(g_stateMutex);
+    for (auto& kv : g_devices) {
+        DeviceChain* dc = kv.second;
+        std::unique_lock<std::mutex> lk(dc->lock, std::try_to_lock);
+        if (!lk.owns_lock()) {
+            Log("[watchdog]   device %p: the layer lock is held (by %s)", (void*)kv.first,
+                g_stPresent.what.load() ? g_stPresent.what.load() : "?");
+            continue;
+        }
+        if (!dc->vkGetFenceStatus) continue;
+        for (auto& s : dc->swapchains) {
+            const SwapchainState& sc = s.second;
+            int ringDone = 0, ringNot = 0;
+            for (uint32_t i = 0; i < SwapchainState::kRing; ++i)
+                if (sc.ringFence[i]) (dc->vkGetFenceStatus(kv.first, sc.ringFence[i]) == VK_SUCCESS ? ringDone : ringNot)++;
+            const VkResult g = sc.genFence ? dc->vkGetFenceStatus(kv.first, sc.genFence) : VK_SUCCESS;
+            Log("[watchdog]   swapchain %p %ux%u, %zu images: generated frame copy %s (fence %d), frame ring "
+                "%d done / %d not signalled, %llu generated shown",
+                (void*)s.first, sc.width, sc.height, sc.images.size(),
+                sc.genPending ? (g == VK_SUCCESS ? "submitted, done" : "submitted, NOT DONE") : "none pending", int(g),
+                ringDone, ringNot, (unsigned long long)sc.genShown);
+        }
+    }
+}
+
 static void StartWatchdog() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -4357,7 +4388,7 @@ static void StartWatchdog() {
             StageMark* marks[] = { &g_stPresent, &g_stAcquire, &g_stSubmit, &g_stWait };
             constexpr int kMarks = 4;
             double reported[kMarks] = { 0.0, 0.0, 0.0, 0.0 };
-            bool threadsDumped = false;
+            bool threadsDumped = false, fencesDumped = false;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 const double now = NowMs();
@@ -4365,10 +4396,18 @@ static void StartWatchdog() {
                 for (int i = 0; i < kMarks; ++i) {
                     const char* w = marks[i]->what.load(std::memory_order_relaxed);
                     const double since = marks[i]->since.load(std::memory_order_relaxed);
-                    if (!w || now - since < 2000.0) { reported[i] = 0.0; continue; }
+                    if (!w || now - since < 2000.0) {
+                        reported[i] = 0.0;
+                        if (marks[i] == &g_stWait && !w) fencesDumped = false;
+                        continue;
+                    }
                     if (reported[i] != 0.0 && now - reported[i] < 5000.0) continue;
                     reported[i] = now;
                     any = true;
+                    if (marks[i] == &g_stWait && !fencesDumped && now - since > 3000.0) {
+                        fencesDumped = true;
+                        DumpLayerFences();
+                    }
                     Log("[watchdog] %s stuck for %.0f ms: %s", marks[i]->kind, now - since, w);
                 }
                 // The presents stopped, with nothing of the layer's stuck: say what the application still
