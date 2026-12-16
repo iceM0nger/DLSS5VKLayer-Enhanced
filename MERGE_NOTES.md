@@ -1232,5 +1232,6 @@ seen in is unstable.)
 - Never less than 2x: a stream faster than half the refresh rate still gets 2x.
 - Checked: layer, shmctl, window, helper compile with only the old diagnostics. Not run.
 - Fix (same day): chiaki-ng's AppImage starts as ./AppRun (a link to usr/bin/chiaki), so ProgramName alone
-  missed it; IsStreamApp also matches the file name of readlink(/proc/self/exe).
+  missed it; IsStreamApp also matches the file name of readlink(/proc/self/exe).  The readlink is Linux-only (#ifndef _WIN32): layer.cpp is also built into the Windows layer DLL, whose
+  ProgramName already is the real exe; without the guard the Windows build failed.
 

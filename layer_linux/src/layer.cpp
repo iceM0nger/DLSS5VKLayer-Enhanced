@@ -2730,6 +2730,7 @@ static bool IsStreamApp() {
         // The name it was started by and the file it really is: an AppImage starts as ./AppRun, a link
         // to usr/bin/chiaki.
         std::string name = dlssnr::plat::ProgramName();
+#ifndef _WIN32  // on Windows the program name is already the real file's
         char exe[4096] = {0};
         const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
         if (n > 0) {
@@ -2737,6 +2738,7 @@ static bool IsStreamApp() {
             const char* slash = strrchr(exe, '/');
             name += std::string(" ") + (slash ? slash + 1 : exe);
         }
+#endif
         for (char& c : name) c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
         const char* env = getenv("DLSSNR_STREAM_APPS");
         std::string list = env && *env ? env : "chiaki,moonlight,greenlight,steamlink,parsec";
