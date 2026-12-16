@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-16 — DX12 frames through the helper (Stage 3, increment 1)
+
 ### Added
 - **Stage 3, DX12 on Windows, increment 1: frames from DX12 games reach the helper and come back.** The
   `dxgi.dll` proxy (put next to a game's .exe) copies each DX12 frame into a texture it shares with the helper,
