@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.18}
+%{!?dlssnr_version: %global dlssnr_version 0.5.19}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.19-1
+- chiaki-ng no longer hangs on leaving a stream: the layer signals the present fence of a late present the driver refused.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.18-1
 - Hang diagnostics: fence tracking also covers present fences, fence resets, failed submits and acquires, and submits on unknown queues.
 

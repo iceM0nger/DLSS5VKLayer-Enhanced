@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.19] — 2026-12-16 — chiaki-ng leaves a stream without hanging
+
 ### Fixed
 - **chiaki-ng no longer hangs on leaving a stream.** With frame generation on, the game's present goes out
   later, from the layer's present thread. chiaki-ng replaces its swapchain right at the start of a stream,
