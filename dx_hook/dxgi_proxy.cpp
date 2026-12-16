@@ -14,6 +14,8 @@
 #include <d3d11_1.h>
 #include <d3d12.h>
 
+#include "../common/dx_bridge.h"
+
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -99,7 +101,9 @@ Fn RealProc(const char* name) {
 }
 
 // ── options: %LOCALAPPDATA%\dlssnr\dx.txt, lines "key=value" ─────────────────────────────────────────
-bool g_marker = true;  // marker=0 turns the green square off (hook and log only)
+bool g_marker = true;   // marker=0 turns the green square off (hook and log only)
+bool g_bridge = true;   // bridge=0: frames are not sent to the helper (stage 1a behaviour)
+int g_bridgeWaitMs = 100;  // bridge_wait_ms: how long a Present waits for the helper's result
 
 void LoadOptions() {
     FILE* f = _wfopen((LogDir() + L"\\dx.txt").c_str(), L"r");
@@ -108,6 +112,8 @@ void LoadOptions() {
     while (fgets(line, sizeof line, f)) {
         int v = 0;
         if (sscanf(line, " marker = %d", &v) == 1) g_marker = v != 0;
+        else if (sscanf(line, " bridge = %d", &v) == 1) g_bridge = v != 0;
+        else if (sscanf(line, " bridge_wait_ms = %d", &v) == 1) g_bridgeWaitMs = v < 5 ? 5 : (v > 2000 ? 2000 : v);
     }
     fclose(f);
 }
@@ -209,10 +215,35 @@ struct D3D12Marker {
     bool broken = false;
 };
 
+// The DX bridge (common/dx_bridge.h): the frame goes to the helper through a texture and a fence shared
+// with it, and comes back processed. Everything here is D3D12; the helper does its part in Vulkan.
+struct D3D12Share {
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12Resource* tex = nullptr;      // the shared texture: the frame goes in, the result comes out
+    ID3D12Fence* shared = nullptr;      // the shared fence: 2k+1 frame in, 2k+2 result out
+    HANDLE texHandle = nullptr, fenceHandle = nullptr;
+    ID3D12CommandAllocator* alloc[kRing] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* local = nullptr;       // for reusing the allocators
+    HANDLE event = nullptr;
+    UINT64 localValue = 0, slotValue[kRing] = {};
+    UINT slot = 0;
+    UINT64 frame = 0;                   // k
+    UINT64 pendingOut = 0;              // a result the helper has not delivered yet (late frame)
+    UINT width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint32_t gen = 0;
+    bool broken = false;                // until the back buffers change
+    unsigned late = 0, done = 0;
+    bool said = false;
+};
+
 struct SwapState {
     bool d3d12 = false, d3d11 = false;
     IUnknown* creator = nullptr;  // D3D12: the command queue; D3D11: the device
     D3D12Marker m12;
+    D3D12Share share;
     // FPS log
     LARGE_INTEGER lastLog{};
     unsigned frames = 0;
@@ -266,6 +297,266 @@ SwapState& StateFor(IDXGISwapChain* sc) {
         d11->Release();
     }
     return st;
+}
+
+// ── the DX bridge to the helper ──────────────────────────────────────────────────────────────────────
+namespace xb = dlssnr::dxbridge;
+xb::Box* g_box = nullptr;
+HANDLE g_boxMap = nullptr, g_frameEvent = nullptr;
+DWORD g_boxTried = 0;
+uint32_t g_beat = 0;
+DWORD g_beatAt = 0;
+
+// The helper's mailbox, if a helper with the bridge is running (looked for at most once a second).
+bool BridgeAlive() {
+    if (!g_bridge) return false;
+    const DWORD now = GetTickCount();
+    if (!g_box) {
+        if (g_boxTried && now - g_boxTried < 1000) return false;
+        g_boxTried = now;
+        g_boxMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, xb::kBoxName);
+        if (!g_boxMap) return false;
+        g_box = static_cast<xb::Box*>(MapViewOfFile(g_boxMap, FILE_MAP_ALL_ACCESS, 0, 0, xb::kBoxBytes));
+        if (!g_box) { CloseHandle(g_boxMap); g_boxMap = nullptr; return false; }
+        g_frameEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, xb::kFrameEvent);
+        Log("DX bridge: found the helper's mailbox (helper pid %u)", g_box->bridgePid.load());
+    }
+    if (g_box->magic != xb::kMagic || g_box->version != xb::kVersion || !g_box->bridgePid.load()) return false;
+    // A helper that stopped leaves its heartbeat still: then frames go out untouched.
+    const uint32_t beat = g_box->heartbeat.load();
+    if (beat != g_beat) { g_beat = beat; g_beatAt = now; }
+    return now - g_beatAt < 1000;
+}
+
+DXGI_FORMAT ShareFormat(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+void DropShared(D3D12Share& s) {
+    // Nothing of ours may still be on the GPU: wait for the last list.
+    if (s.local && s.local->GetCompletedValue() < s.localValue) {
+        s.local->SetEventOnCompletion(s.localValue, s.event);
+        WaitForSingleObject(s.event, 2000);
+    }
+    if (s.tex) { s.tex->Release(); s.tex = nullptr; }
+    if (s.shared) { s.shared->Release(); s.shared = nullptr; }
+    if (s.texHandle) { CloseHandle(s.texHandle); s.texHandle = nullptr; }
+    if (s.fenceHandle) { CloseHandle(s.fenceHandle); s.fenceHandle = nullptr; }
+    s.frame = 0;
+    s.pendingOut = 0;
+}
+
+// The command list for one step, on an allocator the GPU is done with.
+bool BeginList(D3D12Share& s) {
+    const UINT k = s.slot;
+    if (s.slotValue[k] && s.local->GetCompletedValue() < s.slotValue[k]) {
+        s.local->SetEventOnCompletion(s.slotValue[k], s.event);
+        WaitForSingleObject(s.event, 2000);
+        if (s.local->GetCompletedValue() < s.slotValue[k]) {
+            Log("DX bridge: the GPU did not finish our copy in 2 s; the bridge is off for this swapchain");
+            s.broken = true;
+            return false;
+        }
+    }
+    if (FAILED(s.alloc[k]->Reset()) || FAILED(s.list->Reset(s.alloc[k], nullptr))) {
+        Log("DX bridge: could not reset a command list; the bridge is off for this swapchain");
+        s.broken = true;
+        return false;
+    }
+    return true;
+}
+
+void SubmitList(D3D12Share& s) {
+    s.list->Close();
+    ID3D12CommandList* lists[] = {s.list};
+    s.queue->ExecuteCommandLists(1, lists);
+    s.queue->Signal(s.local, ++s.localValue);
+    s.slotValue[s.slot] = s.localValue;
+    s.slot = (s.slot + 1) % kRing;
+}
+
+void Transition(ID3D12GraphicsCommandList* l, ID3D12Resource* a, D3D12_RESOURCE_STATES aFrom, D3D12_RESOURCE_STATES aTo,
+                ID3D12Resource* b, D3D12_RESOURCE_STATES bFrom, D3D12_RESOURCE_STATES bTo) {
+    D3D12_RESOURCE_BARRIER r[2]{};
+    for (auto& x : r) {
+        x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    }
+    r[0].Transition.pResource = a;
+    r[0].Transition.StateBefore = aFrom;
+    r[0].Transition.StateAfter = aTo;
+    r[1].Transition.pResource = b;
+    r[1].Transition.StateBefore = bFrom;
+    r[1].Transition.StateAfter = bTo;
+    l->ResourceBarrier(2, r);
+}
+
+// A new shared texture and fence for this size and format, announced to the helper; true once it
+// imported them.
+bool MakeShared(D3D12Share& s, UINT w, UINT h, DXGI_FORMAT fmt) {
+    DropShared(s);
+    s.width = w;
+    s.height = h;
+    s.format = fmt;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = fmt;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    HRESULT hr = s.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                   nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&s.tex));
+    if (FAILED(hr)) { Log("DX bridge: could not make the shared texture (0x%08lx)", (unsigned long)hr); return false; }
+    hr = s.device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&s.shared));
+    if (FAILED(hr)) { Log("DX bridge: could not make the shared fence (0x%08lx)", (unsigned long)hr); return false; }
+    const uint32_t gen = g_box->gen.load() + 1;
+    wchar_t texName[xb::kNameChars], fenceName[xb::kNameChars];
+    swprintf(texName, xb::kNameChars, L"Local\\dlssnr-dx-%lu-%u-texture", (unsigned long)GetCurrentProcessId(), gen);
+    swprintf(fenceName, xb::kNameChars, L"Local\\dlssnr-dx-%lu-%u-fence", (unsigned long)GetCurrentProcessId(), gen);
+    if (FAILED(hr = s.device->CreateSharedHandle(s.tex, nullptr, GENERIC_ALL, texName, &s.texHandle)) ||
+        FAILED(hr = s.device->CreateSharedHandle(s.shared, nullptr, GENERIC_ALL, fenceName, &s.fenceHandle))) {
+        Log("DX bridge: could not share the texture or fence (0x%08lx)", (unsigned long)hr);
+        return false;
+    }
+    const LUID luid = s.device->GetAdapterLuid();
+    xb::Box& b = *g_box;
+    b.width = w;
+    b.height = h;
+    b.dxgiFormat = uint32_t(fmt);
+    b.adapterLuidLow = luid.LowPart;
+    b.adapterLuidHigh = luid.HighPart;
+    memcpy(b.textureName, texName, sizeof texName);
+    memcpy(b.fenceName, fenceName, sizeof fenceName);
+    static const std::string exe = ExeName();
+    snprintf(b.gameExe, sizeof b.gameExe, "%s", exe.c_str());
+    b.frameValue.store(0);
+    b.gamePid.store(GetCurrentProcessId());
+    b.gen.store(gen);
+    if (g_frameEvent) SetEvent(g_frameEvent);
+    // The helper imports them on its next turn (it wakes at least every 100 ms).
+    for (int i = 0; i < 400; ++i) {
+        if (b.genAccepted.load() == gen) {
+            s.gen = gen;
+            Log("DX bridge: the helper took the shared texture (%ux%u, %s), generation %u", w, h, FormatName(fmt), gen);
+            return true;
+        }
+        if (b.genFailed.load() == gen) {
+            char why[sizeof b.error + 1] = {};
+            memcpy(why, b.error, sizeof b.error);
+            Log("DX bridge: the helper could not take the shared texture: %s", why);
+            return false;
+        }
+        Sleep(5);
+    }
+    Log("DX bridge: the helper did not answer in 2 s");
+    return false;
+}
+
+// The frame through the helper and back. True when the back buffer now holds the helper's result.
+bool Bridge12(IDXGISwapChain* sc, SwapState& st) {
+    D3D12Share& s = st.share;
+    if (s.broken || !st.creator || !BridgeAlive()) return false;
+    if (!s.device) {
+        if (FAILED(st.creator->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&s.queue))) ||
+            FAILED(s.queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&s.device)))) {
+            s.broken = true;
+            return false;
+        }
+        bool ok = true;
+        for (UINT i = 0; ok && i < kRing; ++i)
+            ok = SUCCEEDED(s.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator),
+                                                            reinterpret_cast<void**>(&s.alloc[i])));
+        ok = ok && SUCCEEDED(s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.alloc[0], nullptr,
+                                                         __uuidof(ID3D12GraphicsCommandList),
+                                                         reinterpret_cast<void**>(&s.list)));
+        if (ok) s.list->Close();
+        ok = ok && SUCCEEDED(s.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                                   reinterpret_cast<void**>(&s.local)));
+        s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!ok || !s.event || s.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            Log("DX bridge: could not set up on this queue; frames go out untouched");
+            s.broken = true;
+            return false;
+        }
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    if (FAILED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3)))) return false;
+    const UINT index = sc3->GetCurrentBackBufferIndex();
+    sc3->Release();
+    ID3D12Resource* bb = nullptr;
+    if (FAILED(sc->GetBuffer(index, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb)))) return false;
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const DXGI_FORMAT fmt = ShareFormat(bd.Format);
+    bool ok = false;
+    do {
+        if (fmt == DXGI_FORMAT_UNKNOWN) {
+            if (!s.said) { s.said = true; Log("DX bridge: back buffer format %d is not handled yet", int(bd.Format)); }
+            break;
+        }
+        // A new size or format (or a helper that restarted): a new texture and fence.
+        if (!s.tex || s.width != UINT(bd.Width) || s.height != bd.Height || s.format != fmt ||
+            g_box->genAccepted.load() != s.gen) {
+            if (!MakeShared(s, UINT(bd.Width), bd.Height, fmt)) {
+                DropShared(s);
+                s.broken = true;
+                break;
+            }
+        }
+        // The helper still owes the last frame's result: it writes into the same texture, so this frame
+        // goes out untouched.
+        if (s.pendingOut && s.shared->GetCompletedValue() < s.pendingOut) break;
+        s.pendingOut = 0;
+
+        // In: the back buffer into the shared texture, then 2k+1.
+        if (!BeginList(s)) break;
+        Transition(s.list, bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE, s.tex,
+                   D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        s.list->CopyResource(s.tex, bb);
+        Transition(s.list, bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT, s.tex,
+                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        SubmitList(s);
+        ++s.frame;
+        const UINT64 in = 2 * s.frame - 1, out = 2 * s.frame;
+        s.queue->Signal(s.shared, in);
+        g_box->frameValue.store(in);
+        if (g_frameEvent) SetEvent(g_frameEvent);
+
+        // Out: on the CPU, never on the GPU, so a helper that stops can only cost a late frame, not a hang.
+        if (s.shared->GetCompletedValue() < out) {
+            s.shared->SetEventOnCompletion(out, s.event);
+            WaitForSingleObject(s.event, DWORD(g_bridgeWaitMs));
+        }
+        if (s.shared->GetCompletedValue() < out) {
+            s.pendingOut = out;
+            if (s.late++ < 5)
+                Log("DX bridge: the helper's result for frame %llu did not come in %d ms; the frame goes out as is",
+                    (unsigned long long)s.frame, g_bridgeWaitMs);
+            break;
+        }
+        if (!BeginList(s)) break;
+        Transition(s.list, s.tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, bb,
+                   D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        s.list->CopyResource(bb, s.tex);
+        Transition(s.list, s.tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON, bb,
+                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        SubmitList(s);
+        if (s.done++ == 0) Log("DX bridge: first frame through the helper and back");
+        ok = true;
+    } while (false);
+    bb->Release();
+    return ok;
 }
 
 // ── the marker: a small green square in the top-left corner ───────────────────────────────────────
@@ -392,10 +683,12 @@ void WriteStatus(IDXGISwapChain* sc, const SwapState& st, double fps) {
     const std::wstring tmp = dir + L"\\dx_status.tmp", dst = dir + L"\\dx_status.txt";
     FILE* f = _wfopen(tmp.c_str(), L"w");
     if (!f) return;
-    fprintf(f, "pid=%lu\nexe=%s\napi=%s\nwidth=%u\nheight=%u\nformat=%s\nbuffers=%u\nfps=%.1f\nchain=%d\nmarker=%d\ntime=%llu\n",
+    fprintf(f, "pid=%lu\nexe=%s\napi=%s\nwidth=%u\nheight=%u\nformat=%s\nbuffers=%u\nfps=%.1f\nchain=%d\nmarker=%d\ntime=%llu\n"
+               "bridge=%d\nbridge_frames=%u\nbridge_late=%u\n",
             (unsigned long)GetCurrentProcessId(), ExeName().c_str(), st.d3d12 ? "D3D12" : st.d3d11 ? "D3D11" : "other",
             d.BufferDesc.Width, d.BufferDesc.Height, FormatName(d.BufferDesc.Format), d.BufferCount, fps,
-            g_chained ? 1 : 0, g_marker ? 1 : 0, unixSec);
+            g_chained ? 1 : 0, g_marker ? 1 : 0, unixSec, st.share.gen && !st.share.broken ? 1 : 0, st.share.done,
+            st.share.late);
     fclose(f);
     MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
 }
@@ -408,7 +701,10 @@ void OnPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (!st.described) Describe(sc, st);
     const bool trace = st.traced < 3;
     if (trace) Log("present %u: start (marker %s)", st.traced + 1, g_marker ? "on" : "off by dx.txt");
-    if (g_marker) {
+    // DX12 through the helper when one is running; the green square only shows without it.
+    const bool bridged = st.d3d12 && Bridge12(sc, st);
+    if (trace && st.d3d12) Log("present %u: %s", st.traced + 1, bridged ? "through the helper" : "not through the helper");
+    if (g_marker && !bridged) {
         if (st.d3d12) Mark12(sc, st);
         else if (st.d3d11) Mark11(sc, st);
         if (trace) Log("present %u: marker recorded", st.traced + 1);
@@ -484,7 +780,11 @@ HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain* sc, UINT count, UINT
         (unsigned long)hr);
     std::lock_guard<std::mutex> lk(g_swapLock);
     auto it = g_swaps.find(sc);
-    if (it != g_swaps.end()) it->second.described = false;
+    if (it != g_swaps.end()) {
+        it->second.described = false;
+        it->second.share.broken = false;  // new back buffers: the bridge may try again
+        it->second.share.said = false;
+    }
     return hr;
 }
 
@@ -627,8 +927,9 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         QueryPerformanceFrequency(&g_freq);
         LoadOptions();
         AddVectoredExceptionHandler(0, CrashLogger);
-        Log("=== dlssnr dxgi.dll proxy loaded, built %s %s UTC (stage 1a: hook test, green square %s) ===", __DATE__,
-            __TIME__, g_marker ? "on" : "off by dx.txt");
+        Log("=== dlssnr dxgi.dll proxy loaded, built %s %s UTC (stage 3, increment 1: DX12 frames through the "
+            "helper %s; green square without it %s) ===", __DATE__, __TIME__, g_bridge ? "on" : "off by dx.txt",
+            g_marker ? "on" : "off by dx.txt");
     }
     return TRUE;
 }

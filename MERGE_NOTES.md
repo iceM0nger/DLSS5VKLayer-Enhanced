@@ -1311,3 +1311,34 @@ seen in is unstable.)
   first stream swapchain's present fences then), not on leaving the stream; the changelog says so now.
 - All chiaki-ng issues of this round marked fixed (user-confirmed 2026-12-16): freeze at the first frame,
   freeze + layer off a few seconds in, hang on closing the app.
+
+## Stage 3: DX12 frame path, increment 1 (2026-12-16, written, cross-checked only)
+
+User's hook priority: Windows DX12 > DX11 > Vulkan (only if the game has it); Linux Vulkan > DX12 > DX11.
+Translators on Windows (vkd3d-proton/DXVK) crashed Dune, so DX games keep native D3D. Design chosen: a thin
+D3D proxy, all frame work in the helper (one Vulkan copy of the composition, no Vulkan in the game process).
+
+- `common/dx_bridge.h`: mailbox `Local\dlssnr-dx-bridge` (4 KB file mapping, magic DXBR v1) and the
+  auto-reset event `Local\dlssnr-dx-frame`. Separate from the main shm, so no protocol bump. Fence values
+  per frame: proxy signals 2k+1 (frame in the texture), helper signals 2k+2 (result in it).
+- Proxy (`Bridge12`): per swapchain a committed DEFAULT texture with D3D12_HEAP_FLAG_SHARED (the back
+  buffer's size, typed UNORM format: R8G8B8A8, B8G8R8A8, R10G10B10A2, R16G16B16A16F; SRGB folded to UNORM,
+  CopyResource allows it) and a D3D12_FENCE_FLAG_SHARED fence, both with CreateSharedHandle names
+  `Local\dlssnr-dx-<pid>-<gen>-texture/fence`. gen = box gen + 1; waits up to 2 s for genAccepted/genFailed.
+  Per Present: list in (bb PRESENT->COPY_SOURCE, tex COMMON->COPY_DEST, CopyResource), Signal(2k+1),
+  SetEvent; then a CPU wait (bridge_wait_ms, default 100) for 2k+2 -- never a GPU Wait, so a dead helper
+  costs a late frame, not a GPU hang. On time: list out (tex -> bb). Late: pendingOut, and frames go out
+  untouched until the helper catches up. Own allocator ring + local fence. Bridge off when the helper's
+  heartbeat is still for 1 s. Green square only on frames not bridged. dx_status.txt adds bridge,
+  bridge_frames, bridge_late.
+- Helper (`helper/dx_bridge.cpp`, thread from main after ShmOpen): own vulkan-1.dll instance (1.2) and
+  device on the adapter LUID the proxy wrote (VkPhysicalDeviceIDProperties), with external_memory_win32,
+  external_semaphore_win32, timelineSemaphore. Imports by name: image with D3D12_RESOURCE_BIT + dedicated
+  allocation; timeline semaphore with D3D12_FENCE_BIT. Per frame: acquire from VK_QUEUE_FAMILY_EXTERNAL in
+  GENERAL, copy to a scratch image, blit it at 1/4 size to (16,16), release to EXTERNAL in GENERAL; submit
+  waits the semaphore at 2k+1 and signals 2k+2. Logs frames per 5 s.
+- Not compiled to a binary here (syntax only; the helper keeps its old stl_iterator clang noise).
+  Untested: names in the Local namespace for NVIDIA's Vulkan import, GENERAL as the cross-API layout, the
+  queue-family ownership transfer. If the picture-in-picture shows, increment 2 replaces it with the
+  composition and the model.
+

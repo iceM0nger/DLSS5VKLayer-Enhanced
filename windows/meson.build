@@ -11,6 +11,7 @@ windows_cpp_link_args = [
 
 executable('dlssnr_helper',
   '../helper/main.cpp',
+  '../helper/dx_bridge.cpp',
   '../core/ngx_snippet.cpp',
   '../core/guard.cpp',
   include_directories: windows_inc,

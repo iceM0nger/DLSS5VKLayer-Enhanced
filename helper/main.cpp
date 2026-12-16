@@ -3842,6 +3842,8 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
     return true;
 }
 
+void StartDxBridge();  // dx_bridge.cpp: frames from the dxgi.dll proxy in DX12 games
+
 int main() {
     // Wine delivers OutputDebugString through a debug-print exception. Install the
     // filter before the first log call so that exception can never reach an older or
@@ -3863,6 +3865,7 @@ int main() {
     ShmMap shm{};
     if (!ShmOpen(shm)) return 2;
     g_fgHdr = shm.hdr;
+    StartDxBridge();
     // DLSSNR_MFG=1 says frame generation is wanted; the header says so to the layer too, which asks
     // for one more swapchain image when it sees it.
     if (MfgEnvOn() && shm.hdr->fgMode.load() < 1) shm.hdr->fgMode.store(1);

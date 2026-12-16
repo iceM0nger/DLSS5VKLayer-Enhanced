@@ -7,6 +7,17 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Stage 3, DX12 on Windows, increment 1: frames from DX12 games reach the helper and come back.** The
+  `dxgi.dll` proxy (put next to a game's .exe) copies each DX12 frame into a texture it shares with the helper,
+  signals a shared fence, and waits up to 100 ms for the helper's result, which it copies back before the
+  game's Present. The game stays pure D3D12; the helper's new DX bridge does its part with its own Vulkan
+  device on the same GPU. This increment only proves the exchange: the picture gets a **quarter-size copy of
+  itself in the top-left corner** (picture-in-picture). Neural rendering through it is increment 2. Without a
+  running helper the game's frames go out untouched (and the stage-1a green square shows as before).
+  `%LOCALAPPDATA%\dlssnr\dx.txt`: `bridge=0` turns it off, `bridge_wait_ms=` sets the wait (5-2000).
+  `DLSSNR_DX_BRIDGE=0` turns the helper's side off. Logs: `dx.log` (proxy), `helper.log` (`[dx]` lines).
+
 ## [0.5.20] — 2026-12-16 — chiaki-ng: all fixed
 
 ### Fixed (confirmed)
