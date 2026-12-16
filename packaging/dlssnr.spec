@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.13}
+%{!?dlssnr_version: %global dlssnr_version 0.5.14}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.14-1
+- Streaming apps: frame generation built for the measured mode (no helper restart a few seconds in), the layer back on as soon as a restarted helper runs, 5 ms image waits, Info shows the mode that fits the display.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.13-1
 - Frame generation never leaves the program without a swapchain image: the layer waits up to a second, then turns it off for that swapchain (chiaki-ng froze before its first stream frame).
 

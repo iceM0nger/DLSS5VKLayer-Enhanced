@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.14] — 2026-12-16 — Streaming apps start smoothly
+
 ### Fixed
 - **A streaming app no longer freezes and loses neural rendering a few seconds in.** Frame generation was
   built for the chosen mode at once, and when the layer had measured the stream (60 fps: 4x fits) the
