@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.16] — 2026-12-16 — Is the GPU queue stuck behind the layer?
+
 ### Added
 - When a program waits on its own fence for more than three seconds, the watchdog logs whether the
   layer's own GPU work is done (generated-frame copy and frame ring per swapchain): the next step on
