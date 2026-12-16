@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.18] — 2026-12-16 — Present fences in the hang tracking
+
 ### Added
 - The fence tracking also covers present fences (swapchain maintenance1, which chiaki-ng enables),
   fences the program resets without submitting again, failed submits and image requests, and submits on
