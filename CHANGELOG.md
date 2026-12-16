@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.11] — 2026-12-16 — chiaki-ng: no freeze on a mode change
+
 ### Fixed
 - The NEW BUILD popover keeps one size (640 px wide, the notes scrolling past 260 px): with notes in it,
   it used to shrink to a narrow, tall strip. ENV_MOD's the same.
