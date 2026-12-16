@@ -7,6 +7,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **chiaki-ng still froze before the first stream frame (sound kept playing).** Its own image request
+  timed out while frame generation held the swapchain's images, so the short wait added before never ran.
+  The layer now waits up to a second whatever timeout the program gave, and if there is still no image,
+  turns frame generation off for that swapchain so the stream goes on; the log says
+  "frame generation OFF for swapchain ...".
+
 ## [0.5.12] — 2026-12-16 — chiaki-ng: no freeze before the first frame
 
 ### Fixed

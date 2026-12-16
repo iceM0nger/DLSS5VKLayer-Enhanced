@@ -4742,9 +4742,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
     // good. The shortage is ours, and the display frees an image within a refresh or two, so the layer
     // waits for it here, up to 100 ms. NOT_READY, and TIMEOUT with no fence or semaphore signalled, leave
     // both untouched, so asking again is allowed.
-    if ((r == VK_NOT_READY || r == VK_TIMEOUT) && timeout < 100ull * 1000ull * 1000ull) {
-        // Any swapchain of this device, not only the primary: chiaki-ng's first acquire on its new stream
-        // swapchain comes before that swapchain has presented and taken the primary role.
+    if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+        // Any swapchain of this device, whatever timeout the program gave: chiaki-ng's first acquire on its
+        // stream swapchain comes before that swapchain takes the primary role, and its own timeout already
+        // ran out once with frame generation holding the images.
         const bool fg = Awake() && FrameGenWanted(dc);
         static std::atomic<uint32_t> n{0};
         const uint32_t k = n.fetch_add(1);
@@ -4755,8 +4756,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
                 r = dc->vkAcquireNextImageKHR(device, swapchain, 100ull * 1000ull * 1000ull, semaphore, fence,
                                               pImageIndex);
             if (k < 5)
-                Log("[mfg] the program's acquire found no free image (frame generation holds them); waited %.0f ms: %d",
-                    NowMs() - t0, int(r));
+                Log("[mfg] the program's acquire (timeout %llu ns) found no free image; waited %.0f ms: %d",
+                    (unsigned long long)timeout, NowMs() - t0, int(r));
+            if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+                // Still none: frame generation off for this swapchain, so it stops taking images, and the
+                // program gets one rather than a picture that never moves again.
+                {
+                    std::lock_guard<std::mutex> dl(dc->lock);
+                    auto it = dc->swapchains.find(swapchain);
+                    if (it != dc->swapchains.end()) it->second.genOff = true;
+                }
+                Log("[mfg] NO image for the program after a second: frame generation OFF for swapchain %p so it "
+                    "can go on (restart the program to try again)", (void*)swapchain);
+                r = dc->vkAcquireNextImageKHR(device, swapchain, 1000ull * 1000ull * 1000ull, semaphore, fence,
+                                              pImageIndex);
+                Log("[mfg] the program's acquire after that: %d", int(r));
+            }
         } else if (k < 5) {
             Log("[layer] the program's acquire gave %d (timeout %llu ns); not waited: awake %d, frame generation %d",
                 int(r), (unsigned long long)timeout, int(Awake()), int(FrameGenWanted(dc)));

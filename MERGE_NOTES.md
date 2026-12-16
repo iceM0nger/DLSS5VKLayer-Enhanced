@@ -1260,4 +1260,9 @@ seen in is unstable.)
   image" line, so the retry never ran (IsPrimary was false: the stream swapchain takes over on its first
   present, after that acquire). The retry now drops IsPrimary, loops 10 x 100 ms, and logs the reason
   ("not waited: awake, frame generation") when it does not run.
+- 0.5.12 test: same freeze, and neither acquire log line: chiaki-ng's timeout was >= 100 ms and still
+  VK_NOT_READY, so the images stay held longer than a short wait (cause unknown; no leak found in
+  PresentGenerated). The retry now ignores the program's timeout (10 x 100 ms, logging timeout and
+  result); after that the swapchain's genOff is set (under dc->lock) and the program's acquire gets
+  another second. Fail-open: the stream goes on without generated frames.
 
