@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.19}
+%{!?dlssnr_version: %global dlssnr_version 0.5.20}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.20-1
+- chiaki-ng issues marked fixed (confirmed): no freeze at the start, no layer-off phase, no hang on closing.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.19-1
 - chiaki-ng no longer hangs on leaving a stream: the layer signals the present fence of a late present the driver refused.
 

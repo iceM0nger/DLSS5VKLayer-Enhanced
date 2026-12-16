@@ -1304,9 +1304,10 @@ seen in is unstable.)
   f980 (retiring ed30), so the thread's present gave VK_ERROR_OUT_OF_DATE_KHR (reported as "the program's
   present gave -1000001004" through asyncResult) and NVIDIA left the VkSwapchainPresentFenceInfo fence
   unsignalled. PresentThreadMain now does vkQueueSubmit(queue, 0, nullptr, fence) when its present fails,
-  the job had a fence, and vkGetFenceStatus says NOT_READY. Open: the earlier "FG off still hangs" report
+  the job had a fence, and vkGetFenceStatus says NOT_READY. (Closed: the user confirmed chiaki-ng now works and closes normally; the earlier "FG off still hangs" report)
   -- the game-thread paths pass the present on at once, so a hang there would be a different case.
 - 0.5.19 confirmed by the user: chiaki-ng closes normally after a stream with FG on; the log shows "its
   present fence is signalled by the layer instead: 0". The hang was on closing the app (it waits for the
   first stream swapchain's present fences then), not on leaving the stream; the changelog says so now.
-
+- All chiaki-ng issues of this round marked fixed (user-confirmed 2026-12-16): freeze at the first frame,
+  freeze + layer off a few seconds in, hang on closing the app.

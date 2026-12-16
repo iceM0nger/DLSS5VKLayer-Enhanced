@@ -7,6 +7,14 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.20] — 2026-12-16 — chiaki-ng: all fixed
+
+### Fixed (confirmed)
+- **chiaki-ng with neural rendering and frame generation works from start to close**, tested by the user:
+  the picture no longer freezes at the first stream frame (0.5.13), the stream starts at the mode that fits
+  the display without a freeze or the layer switching off (0.5.14), and closing chiaki-ng no longer hangs
+  (0.5.19). The 0.5.9 known issue is closed.
+
 ## [0.5.19] — 2026-12-16 — chiaki-ng closes without hanging
 
 ### Fixed
@@ -177,10 +185,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   wineserver, steam.exe ...) stayed behind. It now counts only a real game process in the launch, and says
   "Wine is still closing: ..." while those are left.
 
-### Known issues
-- chiaki-ng can stop responding when a stream ends (after its own "Session has quit"). The layer's watchdog
+### Known issues (all fixed)
+- ~~chiaki-ng can stop responding when a stream ends (after its own "Session has quit"). The layer's watchdog
   now also watches the waits in swapchain and device teardown, so `grep "stuck for"` in chiaki-ng's log names
-  the one it is in. Until it is fixed: frame generation off before leaving the stream.
+  the one it is in. Until it is fixed: frame generation off before leaving the stream.~~
   *(Fixed in 0.5.19: the hang was on closing chiaki-ng, waiting for a late present's fence.)*
 
 ## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window

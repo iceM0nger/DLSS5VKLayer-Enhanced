@@ -1,5 +1,5 @@
 project('dlss5vklayer', 'cpp',
-  version: '0.5.19',  # keep equal to common/version.h and packaging/*.spec
+  version: '0.5.20',  # keep equal to common/version.h and packaging/*.spec
   default_options: [
     'cpp_std=c++17',
     'warning_level=3',
