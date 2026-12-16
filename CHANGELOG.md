@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.9] — 2026-12-16 — Frame generation 3x-6x, streaming apps
+
 ### Added
 - **Frame generation 3x-6x, part 3: streaming apps get what the monitor shows.** In chiaki-ng, Moonlight,
   Steam Link or Parsec the frames come at the stream's rate, and more generated frames than the monitor
@@ -84,6 +86,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - Info -> ENV_MOD kept showing a game after it was closed while Wine's own processes (explorer.exe,
   wineserver, steam.exe ...) stayed behind. It now counts only a real game process in the launch, and says
   "Wine is still closing: ..." while those are left.
+
+### Known issues
+- chiaki-ng can stop responding when a stream ends (after its own "Session has quit"). The layer's watchdog
+  now also watches the waits in swapchain and device teardown, so `grep "stuck for"` in chiaki-ng's log names
+  the one it is in. Until it is fixed: frame generation off before leaving the stream.
 
 ## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window
 
