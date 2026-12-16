@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.15] — 2026-12-16 — Hang diagnostics
+
 ### Added
 - **Hang diagnostics for programs that freeze outside the layer** (chiaki-ng on leaving a stream). The
   program's own waits -- for the GPU to go idle, for a fence, for a timeline semaphore -- are passed
