@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.10] — 2026-12-16 — chiaki-ng stream fix
+
 ### Fixed
 - **chiaki-ng: the stream's picture froze with frame generation on** (the keys and labels still worked).
   Frame generation's presents hold swapchain images, and chiaki-ng asks for its next image without
