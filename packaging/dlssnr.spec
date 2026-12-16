@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.6.0}
+%{!?dlssnr_version: %global dlssnr_version 0.6.1}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.6.1-1
+- Windows updates: a release zip for every version and an updater in the window.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.6.0-1
 - Stage 3, DX12 on Windows, increment 1: frames from DX12 games go through the helper's DX bridge and back (picture-in-picture test).
 

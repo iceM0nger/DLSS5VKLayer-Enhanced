@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-16 — Updates on Windows
+
 ### Added
 - **Updates on Windows.** Every release tag now gets a ready-built Windows zip on its GitHub release
   (`dlssnr-windows-<version>.zip`, made by the new `windows-release` workflow), and Windows has an updater,
