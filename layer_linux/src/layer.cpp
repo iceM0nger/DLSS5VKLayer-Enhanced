@@ -4283,6 +4283,19 @@ static void PresentThreadMain(DeviceChain* dc) {
             Stage(g_stPresent, "present thread: the real frame");
             r = dc->vkQueuePresentKHR(job.queue, &pi);
             Stage(g_stPresent, nullptr);
+            // This present went out later than the game made it. By then the game may have replaced the
+            // swapchain (chiaki-ng does at the start of a stream), and the driver refuses it as out of date
+            // -- without ever signalling the present fence it carried. The game waits for every such fence
+            // before it lets go of the swapchain, and hung there on leaving the stream. So a refused
+            // present's fence is signalled here, by an empty submit on the same queue.
+            if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && job.hasFence && job.fence &&
+                dc->vkGetFenceStatus(dc->self, job.fence) == VK_NOT_READY) {
+                const VkResult fr = dc->vkQueueSubmit(job.queue, 0, nullptr, job.fence);
+                static std::atomic<int> said{0};
+                if (said.fetch_add(1) < 5)
+                    Log("[mfg] the game's present went out late and was refused (%d); its present fence is "
+                        "signalled by the layer instead: %d", int(r), int(fr));
+            }
             const double held = next > 0.0 ? std::max(0.0, NowMs() - holdFrom) : 0.0;
             dc->holdEmaMs = dc->holdEmaMs * 0.9 + held * 0.1;
             if (dc->shm.hdr && LayerEnabled() && Awake())

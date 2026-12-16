@@ -1298,4 +1298,12 @@ seen in is unstable.)
   fence (VkSwapchainPresentFenceInfo, 1000275001) is the main suspect; every present path forwards pNext.
   Now tracked too: present fences (TrackPresent), vkResetFences (hooked, TrackReset), failed submits and
   acquires (TrackFailed / failed acquire with a fence), refused submits on unknown queues (logged).
+- 0.5.18 result, the cause: "the program waits on fence ..., from present #7 ...: the present fence of
+  image 0 of swapchain ...ed30". ed30 was the first stream swapchain; its present #7 was queued to the
+  present thread, which waited 100 ms for generated frames that did not come; meanwhile chiaki-ng made
+  f980 (retiring ed30), so the thread's present gave VK_ERROR_OUT_OF_DATE_KHR (reported as "the program's
+  present gave -1000001004" through asyncResult) and NVIDIA left the VkSwapchainPresentFenceInfo fence
+  unsignalled. PresentThreadMain now does vkQueueSubmit(queue, 0, nullptr, fence) when its present fails,
+  the job had a fence, and vkGetFenceStatus says NOT_READY. Open: the earlier "FG off still hangs" report
+  -- the game-thread paths pass the present on at once, so a hang there would be a different case.
 

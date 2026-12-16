@@ -7,6 +7,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **chiaki-ng no longer hangs on leaving a stream.** With frame generation on, the game's present goes out
+  later, from the layer's present thread. chiaki-ng replaces its swapchain right at the start of a stream,
+  so one of those late presents was refused as out of date, and the driver never signalled the present
+  fence it carried (swapchain maintenance1). chiaki-ng waits for every such fence before it closes the
+  swapchain: on leaving the stream, forever. The layer now signals a refused late present's fence itself.
+
 ## [0.5.18] — 2026-12-16 — Present fences in the hang tracking
 
 ### Added
