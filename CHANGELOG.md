@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Hang diagnostics for programs that freeze outside the layer** (chiaki-ng on leaving a stream). The
+  program's own waits -- for the GPU to go idle, for a fence, for a timeline semaphore -- are passed
+  straight on but marked, so the watchdog names the one it hangs in; and after ten seconds without a
+  present it logs once what each of the program's threads is waiting on.
+
 ## [0.5.14] — 2026-12-16 — Streaming apps start smoothly
 
 ### Fixed

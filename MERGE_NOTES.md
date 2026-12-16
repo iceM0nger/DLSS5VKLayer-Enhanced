@@ -1275,4 +1275,10 @@ seen in is unstable.)
   the helper: 1 s answer waits, then "no answer x4 ... retrying in 5s". MfgStep now returns false (real
   frame alone, genResp still answered) while layerStream == 1 and fgCap == 0, for at most 6 s; and
   ShmNeuralEnabled re-enables at once when helperState goes back to kHelperRunning (lastHelperState).
+- 0.5.14: the stream itself is stable (5x, no restart). chiaki-ng still hangs after "Session has quit":
+  0 acquires, 0 submits, no layer stage (no vkDestroySwapchainKHR yet). New g_stWait mark for the
+  app's vkQueueWaitIdle (now also staged), vkDeviceWaitIdle, vkWaitForFences and vkWaitSemaphores(KHR)
+  -- the last two names hooked only when next_dpa has them. DumpThreads() logs /proc/self/task
+  comm/state/wchan/syscall once per stop, 10 s in (Linux only). ptrace_scope is 1, so gdb/eu-stack
+  need sudo from the user.
 

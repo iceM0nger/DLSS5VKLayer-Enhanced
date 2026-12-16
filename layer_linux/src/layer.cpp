@@ -42,6 +42,7 @@
 
 #include "../../common/platform.h"
 #ifndef _WIN32
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -137,6 +138,9 @@ struct StageMark {
     std::atomic<double> since{0.0};
 };
 static StageMark g_stPresent{"present"}, g_stAcquire{"acquire"}, g_stSubmit{"submit"};
+// The application's own waits (GPU idle, fences, timeline semaphores): passed straight on, only marked,
+// so a program that hangs in one of them says which.
+static StageMark g_stWait{"wait"};
 // What the application does once its presents stop: still acquiring (and what it gets back), still
 // submitting, or nothing (waiting on its own fence or semaphore, outside the layer).
 static std::atomic<uint64_t> g_nAcquire{0}, g_nSubmit{0}, g_nPresent{0};
@@ -894,6 +898,9 @@ struct DeviceChain {
 #define X(name) PFN_##name name = nullptr;
     DEVICE_FN_LIST(X)
 #undef X
+    // vkWaitSemaphores under both its names, looked up when the program asks for them (Vulkan 1.2 or the
+    // timeline semaphore extension; a device without either never gets the hook).
+    std::atomic<PFN_vkWaitSemaphores> nextWaitSem{nullptr}, nextWaitSemKHR{nullptr};
     std::atomic<bool> inert{false};
     std::mutex lock;
     // Held around every vkAcquireNextImageKHR on this device, the application's and the layer's own.
@@ -4301,19 +4308,61 @@ static void StopPresentThread(DeviceChain* dc) {
     dc->presentThread.join();  // a queued job is finished first
 }
 
+// Every thread of this process: its name, state, where the kernel has it waiting and the system call it
+// is in (from /proc/self/task), for a program whose presents stopped with nothing of the layer running.
+static void DumpThreads() {
+#ifndef _WIN32
+    Log("[watchdog] the program's threads (name, state, waiting in, system call):");
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    auto readSmall = [](const std::string& path) {
+        std::string out;
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) return out;
+        char buf[256];
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = 0;
+        out = buf;
+        while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
+        return out;
+    };
+    int count = 0;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        const std::string base = std::string("/proc/self/task/") + e->d_name + "/";
+        const std::string comm = readSmall(base + "comm");
+        const std::string stat = readSmall(base + "stat");
+        // The state is the field after the ")" that ends the name.
+        char state = '?';
+        const size_t rp = stat.rfind(')');
+        if (rp != std::string::npos && rp + 2 < stat.size()) state = stat[rp + 2];
+        std::string sys = readSmall(base + "syscall");
+        if (sys.find(' ') != std::string::npos) sys.resize(sys.find(' '));
+        const std::string wchan = readSmall(base + "wchan");
+        Log("[watchdog]   %s %s: %c, %s, syscall %s", e->d_name, comm.c_str(), state,
+            wchan.empty() || wchan == "0" ? "-" : wchan.c_str(), sys.empty() ? "?" : sys.c_str());
+        if (++count >= 128) break;
+    }
+    closedir(d);
+#endif
+}
+
 static void StartWatchdog() {
     static std::once_flag once;
     std::call_once(once, [] {
         const char* v = getenv("DLSSNR_WATCHDOG");
         if (v && v[0] == '0') return;
         std::thread([] {
-            StageMark* marks[] = { &g_stPresent, &g_stAcquire, &g_stSubmit };
-            double reported[3] = { 0.0, 0.0, 0.0 };
+            StageMark* marks[] = { &g_stPresent, &g_stAcquire, &g_stSubmit, &g_stWait };
+            constexpr int kMarks = 4;
+            double reported[kMarks] = { 0.0, 0.0, 0.0, 0.0 };
+            bool threadsDumped = false;
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 const double now = NowMs();
                 bool any = false;
-                for (int i = 0; i < 3; ++i) {
+                for (int i = 0; i < kMarks; ++i) {
                     const char* w = marks[i]->what.load(std::memory_order_relaxed);
                     const double since = marks[i]->since.load(std::memory_order_relaxed);
                     if (!w || now - since < 2000.0) { reported[i] = 0.0; continue; }
@@ -4337,11 +4386,18 @@ static void StartWatchdog() {
                             g_stPresent.what.load() ? g_stPresent.what.load() : "not in the layer");
                         any = true;
                     }
+                    // Ten seconds without a present: once, what each of the program's threads waits on.
+                    // When none of it is in the layer, this is the only way to see where it hangs.
+                    if (!threadsDumped && now - lastP > 10000.0) {
+                        threadsDumped = true;
+                        DumpThreads();
+                    }
                 } else {
                     gapReported = 0.0;
+                    threadsDumped = false;
                 }
                 if (any) {
-                    for (int i = 0; i < 3; ++i) {
+                    for (int i = 0; i < kMarks; ++i) {
                         const char* w = marks[i]->what.load(std::memory_order_relaxed);
                         Log("[watchdog]   %s: %s", marks[i]->kind, w ? w : "(not in the layer)");
                     }
@@ -4733,8 +4789,56 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueWaitIdle(VkQueue queue) {
     DeviceChain* dc = DeviceForQueue(queue);
     if (!dc || !dc->vkQueueWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    Stage(g_stWait, "vkQueueWaitIdle: waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
-    return dc->vkQueueWaitIdle(queue);
+    Stage(g_stWait, "vkQueueWaitIdle: the driver waits for the queue to finish");
+    const VkResult r = dc->vkQueueWaitIdle(queue);
+    Stage(g_stWait, nullptr);
+    return r;
+}
+
+static DeviceChain* DeviceFor(VkDevice device) {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    auto it = g_devices.find(device);
+    return it != g_devices.end() ? it->second : nullptr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_DeviceWaitIdle(VkDevice device) {
+    DeviceChain* dc = DeviceFor(device);
+    if (!dc || !dc->vkDeviceWaitIdle) return VK_ERROR_INITIALIZATION_FAILED;
+    Stage(g_stWait, "vkDeviceWaitIdle: the driver waits for the GPU to finish");
+    const VkResult r = dc->vkDeviceWaitIdle(device);
+    Stage(g_stWait, nullptr);
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
+                                                          VkBool32 waitAll, uint64_t timeout) {
+    DeviceChain* dc = DeviceFor(device);
+    if (!dc || !dc->vkWaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
+    if (timeout) Stage(g_stWait, "vkWaitForFences: the program waits for its own fence");
+    const VkResult r = dc->vkWaitForFences(device, fenceCount, pFences, waitAll, timeout);
+    if (timeout) Stage(g_stWait, nullptr);
+    return r;
+}
+
+static VkResult WaitSemaphoresVia(PFN_vkWaitSemaphores fn, VkDevice device, const VkSemaphoreWaitInfo* info,
+                                  uint64_t timeout) {
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    if (timeout) Stage(g_stWait, "vkWaitSemaphores: the program waits for its own timeline semaphore");
+    const VkResult r = fn(device, info, timeout);
+    if (timeout) Stage(g_stWait, nullptr);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info,
+                                                           uint64_t timeout) {
+    DeviceChain* dc = DeviceFor(device);
+    return WaitSemaphoresVia(dc ? dc->nextWaitSem.load() : nullptr, device, info, timeout);
+}
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitSemaphoresKHR(VkDevice device, const VkSemaphoreWaitInfo* info,
+                                                              uint64_t timeout) {
+    DeviceChain* dc = DeviceFor(device);
+    return WaitSemaphoresVia(dc ? dc->nextWaitSemKHR.load() : nullptr, device, info, timeout);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
@@ -4904,6 +5008,8 @@ static PFN_vkVoidFunction LookupHook(const char* n) {
     if (!std::strcmp(n, "vkQueueSubmit")) return (PFN_vkVoidFunction)Hook_QueueSubmit;
     if (!std::strcmp(n, "vkQueueSubmit2")) return (PFN_vkVoidFunction)Hook_QueueSubmit2;
     if (!std::strcmp(n, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)Hook_QueueWaitIdle;
+    if (!std::strcmp(n, "vkDeviceWaitIdle")) return (PFN_vkVoidFunction)Hook_DeviceWaitIdle;
+    if (!std::strcmp(n, "vkWaitForFences")) return (PFN_vkVoidFunction)Hook_WaitForFences;
     if (!std::strcmp(n, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)Hook_QueuePresentKHR;
     return nullptr;
 }
@@ -4918,6 +5024,8 @@ static PFN_vkVoidFunction LookupDeviceHook(const char* n) {
     if (!std::strcmp(n, "vkQueueSubmit")) return (PFN_vkVoidFunction)Hook_QueueSubmit;
     if (!std::strcmp(n, "vkQueueSubmit2")) return (PFN_vkVoidFunction)Hook_QueueSubmit2;
     if (!std::strcmp(n, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)Hook_QueueWaitIdle;
+    if (!std::strcmp(n, "vkDeviceWaitIdle")) return (PFN_vkVoidFunction)Hook_DeviceWaitIdle;
+    if (!std::strcmp(n, "vkWaitForFences")) return (PFN_vkVoidFunction)Hook_WaitForFences;
     if (!std::strcmp(n, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)Hook_QueuePresentKHR;
     return nullptr;
 }
@@ -5004,6 +5112,16 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
     if (!pName) return nullptr;
     if (!std::strcmp(pName, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
     if (auto fn = LookupDeviceHook(pName)) return fn;
+    // vkWaitSemaphores: only where the driver has it, so a program that checks for it still finds out.
+    const bool ws = !std::strcmp(pName, "vkWaitSemaphores"), wsk = !ws && !std::strcmp(pName, "vkWaitSemaphoresKHR");
+    if (device && (ws || wsk)) {
+        DeviceChain* dc = DeviceFor(device);
+        if (!dc || !dc->next_dpa) return nullptr;
+        auto next = (PFN_vkWaitSemaphores)dc->next_dpa(device, pName);
+        if (!next) return nullptr;
+        (ws ? dc->nextWaitSem : dc->nextWaitSemKHR).store(next);
+        return ws ? (PFN_vkVoidFunction)Hook_WaitSemaphores : (PFN_vkVoidFunction)Hook_WaitSemaphoresKHR;
+    }
     if (device) {
         std::lock_guard<std::mutex> lk(g_stateMutex);
         auto it = g_devices.find(device);
