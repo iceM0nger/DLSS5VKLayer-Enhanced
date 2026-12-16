@@ -2214,7 +2214,11 @@ void SamplePerf() {
         // Remembered while no helper runs too: the helper builds for it when it starts with FG off.
         if (fg >= 1 && fg <= 5 && h->fgLastOn.load() != fg) const_cast<ShmHeader*>(h)->fgLastOn.store(fg);
         const bool showing = P.live && P.genFps >= 0.5;
-        if (fg && alive) {
+        const uint32_t fgCap = ShmHeaderValid(h) ? h->fgCap.load() : 0u;
+        if (fg && alive && fgCap >= 1 && fg > fgCap) {
+            SetText(P.fgLabel, Fmt("FG %ux · %ux fits the display", fg + 1, fgCap + 1));
+            gtk_widget_set_visible(P.fgLabel, TRUE);
+        } else if (fg && alive) {
             SetText(P.fgLabel, showing ? Fmt("FG %ux", fg + 1) : Fmt("FG %ux · waiting", fg + 1));
             gtk_widget_set_visible(P.fgLabel, TRUE);
         } else {
@@ -3100,6 +3104,10 @@ void BuildRendering(GtkWidget* stack) {
         Section s = AddSection(page, "Frame generation", "blue",
                                "NVIDIA's frame generation model makes a frame between every two, and the layer shows "
                                "it half a frame before the real one: 60 fps becomes 120.");
+        AddInt(s, "Display refresh (Hz)", &ShmHeader::displayHzSet, 0, 1000,
+               "For streaming apps (chiaki-ng, Moonlight, Steam Link, Parsec): frame generation is held to the "
+               "largest multiple whose frames the monitor can show (a 60 fps stream at 280 Hz: 4x). 0 (default) "
+               "takes the highest refresh rate of your monitors. Games are not limited.");
         AddChoice(s, "Frame generation", &ShmHeader::fgMode, {"Off", "2x", "3x", "4x", "5x", "6x"},
                   "2x: one generated frame per real frame; 3x-6x: two to five (RTX 50 only).\n"
                   "Every generated frame is shown, evenly spaced between the real ones (4x at 45 fps: 180 on "
@@ -5571,9 +5579,29 @@ void UpdateStatus() {
 // The helper builds frame generation for one mode and keeps it for its run. When another mode is chosen (the
 // window, ENV_MOD, dlssnr-shmctl) and stays chosen for 1.5 s, the helper is restarted so it builds that one; F8
 // switching it off and on keeps the mode and restarts nothing. Only once a helper has built it (fgBuilt).
+// The monitors' highest refresh rate, in mHz, for the layer's limit in streaming apps (displayHz).
+uint32_t HighestRefreshMhz() {
+    GdkDisplay* display = gdk_display_get_default();
+    GListModel* monitors = display ? gdk_display_get_monitors(display) : nullptr;
+    uint32_t best = 0;
+    const guint n = monitors ? g_list_model_get_n_items(monitors) : 0;
+    for (guint i = 0; i < n; ++i) {
+        GdkMonitor* m = GDK_MONITOR(g_list_model_get_item(monitors, i));
+        if (!m) continue;
+        const int r = gdk_monitor_get_refresh_rate(m);
+        if (r > 0 && uint32_t(r) > best) best = uint32_t(r);
+        g_object_unref(m);
+    }
+    return best;
+}
+
 void FgModeCheck() {
     ShmHeader* h = A.hdr;
     if (!h || h->magic.load() != kShmMagic || h->version.load() != kShmVersion) return;
+    {
+        const uint32_t hz = HighestRefreshMhz();
+        if (hz && h->displayHz.load() != hz) h->displayHz.store(hz);
+    }
     if (A.fgRestartPending) {
         // Stopped: start it again.
         if (!A.helperRunning && h->helperState.load() != kHelperRunning) {
@@ -5585,6 +5613,9 @@ void FgModeCheck() {
     const uint32_t built = h->fgBuilt.load();
     uint32_t want = h->fgMode.load();
     if (want == 0) want = h->fgLastOn.load();
+    // A streaming app: the layer's limit (what the monitor shows).
+    const uint32_t cap = h->fgCap.load();
+    if (cap >= 1 && want > cap) want = cap;
     if (!A.helperRunning || built == 0 || want == 0 || want > 5 || want == built) {
         A.fgMismatchSinceUs = 0;
         return;

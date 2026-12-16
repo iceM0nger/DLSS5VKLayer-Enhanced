@@ -61,7 +61,9 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v32: genLater, genResp, layerGenUsed (frame generation after the answer, so the game does not wait for it).
 // v33: fgBuilt (the frame generation mode the running helper built, so the window can restart it when
 // another one is chosen).
-static constexpr uint32_t kShmVersion = 33;
+// v34: displayHz, displayHzSet, fgCap, layerStream (frame generation limited to what the monitor shows,
+// for streaming apps).
+static constexpr uint32_t kShmVersion = 34;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -710,6 +712,17 @@ struct ShmHeader {
     // or when it could not. The count is fixed for the helper's run: the window restarts the helper when
     // the mode chosen (fgMode, or fgLastOn while it is off) stays different from this.
     std::atomic<uint32_t> fgBuilt;
+    // Frame generation for streaming apps (chiaki-ng, Moonlight ...), v34. Their frames come at the
+    // stream's rate, and more generated frames than the monitor can show only queue up: the layer limits
+    // the mode to the largest whose stream rate x multiple fits the refresh rate. Real games are not
+    // limited. displayHz: the window's monitors, highest refresh, in mHz (0 unknown); displayHzSet: the
+    // user's own figure in Hz, which wins (0 detect; saved). fgCap: the largest fgMode the layer can use
+    // now (1 = 2x ... 5 = 6x), 0 no limit; the helper builds for min(chosen, fgCap). layerStream: 1 while
+    // the layer runs in a streaming app.
+    std::atomic<uint32_t> displayHz;
+    std::atomic<uint32_t> displayHzSet;
+    std::atomic<uint32_t> fgCap;
+    std::atomic<uint32_t> layerStream;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -725,7 +738,9 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2156, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2172, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, layerStream) == 2168, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, fgCap) == 2164, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, fgBuilt) == 2152, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerGenUsed) == 2148, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, genLater) == 2140, "layout changed -- bump kShmVersion");
@@ -808,7 +823,7 @@ inline void ShmResetSettings(ShmHeader* h) {
         uint32_t layerProxySeq, layerAnswerSeq;
         uint32_t hdrDetected, hdrActive, proxyFormat, hdrEncode;
         uint32_t genExportSeq, genPid, genFd, genGen, layerGenSeq, genReq, layerGenFrames;
-        uint32_t layerGenShm, genWhere, genW, genH, genCount, fgLastOn;
+        uint32_t layerGenShm, genWhere, genW, genH, genCount, fgLastOn, displayHzSet;
         uint32_t layerFrameP99Bits, layerHoldMsBits, layerGenSkipped, layerPassedThrough;
         uint32_t injectSeq, injectWant, injectBid, injectQuietMs, injectOwner, injectBeatMs;
     } v;
@@ -834,6 +849,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_SAVE(layerGenShm); DLSSNR_SAVE(genWhere); DLSSNR_SAVE(genW); DLSSNR_SAVE(genH);
     DLSSNR_SAVE(genCount);
     DLSSNR_SAVE(fgLastOn);
+    DLSSNR_SAVE(displayHzSet);
     DLSSNR_SAVE(layerFrameP99Bits); DLSSNR_SAVE(layerHoldMsBits); DLSSNR_SAVE(layerGenSkipped);
     DLSSNR_SAVE(layerPassedThrough);
     DLSSNR_SAVE(injectSeq); DLSSNR_SAVE(injectWant); DLSSNR_SAVE(injectBid); DLSSNR_SAVE(injectQuietMs);
@@ -867,6 +883,7 @@ inline void ShmResetSettings(ShmHeader* h) {
     DLSSNR_LOAD(layerGenShm); DLSSNR_LOAD(genWhere); DLSSNR_LOAD(genW); DLSSNR_LOAD(genH);
     DLSSNR_LOAD(genCount);
     DLSSNR_LOAD(fgLastOn);
+    DLSSNR_LOAD(displayHzSet);
     DLSSNR_LOAD(layerFrameP99Bits); DLSSNR_LOAD(layerHoldMsBits); DLSSNR_LOAD(layerGenSkipped);
     DLSSNR_LOAD(layerPassedThrough);
     DLSSNR_LOAD(injectSeq); DLSSNR_LOAD(injectWant); DLSSNR_LOAD(injectBid); DLSSNR_LOAD(injectQuietMs);

@@ -8,6 +8,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Added
+- **Frame generation 3x-6x, part 3: streaming apps get what the monitor shows.** In chiaki-ng, Moonlight,
+  Steam Link or Parsec the frames come at the stream's rate, and more generated frames than the monitor
+  can show only queue up. There the mode is held to the largest multiple that fits (a 60 fps stream on a
+  280 Hz monitor: 4x; at 30 fps: 6x); games keep the full range. The refresh rate comes from your
+  monitors (the highest), or from the new **Display refresh (Hz)** setting. The OSD says "FG 4X FIT" and
+  the window "FG 6x · 4x fits the display" while the limit is on; the window restarts the helper for it.
+  `DLSSNR_STREAM_APPS` replaces the list of streaming apps (`none`: no limit). Shared memory v34.
 - **Changing the frame generation mode restarts the helper by itself.** The helper builds frame generation
   for one mode and keeps it; until now a new mode needed a helper restart by hand, or the old one stayed
   (the OSD said 4x while 2x ran). With the window open, a mode that stays different from the one built for

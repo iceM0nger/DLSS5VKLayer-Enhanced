@@ -844,6 +844,9 @@ struct SwapchainState {
                                // layer is often asleep then, and logs nothing)
     double lastRealMs = 0.0;   // when the application last presented, and the gap between its presents
     double intervalMs = 0.0;
+    // Streaming apps: the frame generation limit under consideration and since when (StreamCap).
+    uint32_t capCandidate = 0;
+    double capSinceMs = 0.0;
     // The last 1000 gaps: the "1% low" and "0.1% low" (the slowest 1% / 0.1% of them), and the OSD's graph.
     static constexpr uint32_t kGaps = 1000;
     static constexpr uint32_t kGraphGaps = 240;   // how many the graph shows
@@ -2141,6 +2144,8 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroyDevice(VkDevice device,
     if (dc->shm.hdr && dc->shm.hdr->layerPid.load() == dlssnr::plat::ProcessId()) {
         dc->shm.hdr->layerPid.store(0);
         dc->shm.hdr->layerCompositionUp.store(0);
+        dc->shm.hdr->fgCap.store(0);       // a streaming app's limit is not the next program's
+        dc->shm.hdr->layerStream.store(0);
     }
     if (dc->vkDeviceWaitIdle) dc->vkDeviceWaitIdle(device);
     {
@@ -2717,6 +2722,62 @@ static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb,
 
 // The gap between the application's presents: the interval the generated frame splits, the 1% low and the
 // OSD's frame rate. Every real present counts, with neural rendering off too (F12), or the OSD would read 0.
+// A streaming app (chiaki-ng, Moonlight, Steam Link, Parsec ...): its frames come at the stream's rate, so
+// frame generation beyond what the monitor shows only queues up. DLSSNR_STREAM_APPS replaces the list
+// (comma-separated parts of the program name, any case); "none" treats nothing as one.
+static bool IsStreamApp() {
+    static const bool yes = [] {
+        std::string name = dlssnr::plat::ProgramName();
+        for (char& c : name) c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        const char* env = getenv("DLSSNR_STREAM_APPS");
+        std::string list = env && *env ? env : "chiaki,moonlight,greenlight,steamlink,parsec";
+        for (char& c : list) c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        bool hit = false;
+        if (list != "none") {
+            size_t from = 0;
+            while (from <= list.size() && !hit) {
+                const size_t comma = list.find(',', from);
+                const std::string part = list.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+                if (!part.empty() && name.find(part) != std::string::npos) hit = true;
+                if (comma == std::string::npos) break;
+                from = comma + 1;
+            }
+        }
+        if (hit) Log("[mfg] %s is a streaming app: frame generation is held to what the monitor shows", name.c_str());
+        return hit;
+    }();
+    return yes;
+}
+
+// The largest frame generation mode whose frames the monitor can show at the stream's rate (fgCap), for a
+// streaming app; 0 otherwise. A new figure is published once it has held for 3 s, so a wobble in the
+// stream's rate does not restart the helper.
+static void StreamCap(DeviceChain* dc, SwapchainState& sc, double now) {
+    ShmHeader* h = dc->shm.hdr;
+    if (!h) return;
+    if (!IsStreamApp()) {
+        if (h->layerStream.load()) h->layerStream.store(0);
+        if (h->fgCap.load()) h->fgCap.store(0);
+        return;
+    }
+    if (h->layerStream.load() != 1) h->layerStream.store(1);
+    const uint32_t set = h->displayHzSet.load();
+    const double hz = set ? double(set) : double(h->displayHz.load()) / 1000.0;
+    if (hz < 20.0 || sc.intervalMs <= 0.0) return;
+    const double base = 1000.0 / sc.intervalMs;
+    // 2 % of room for a refresh rate like 59.94 against a 60 fps stream.
+    const int fits = int(hz * 1.02 / base);
+    const uint32_t cap = uint32_t(std::max(1, std::min(5, fits - 1)));
+    if (cap != sc.capCandidate) {
+        sc.capCandidate = cap;
+        sc.capSinceMs = now;
+        return;
+    }
+    if (now - sc.capSinceMs < 3000.0 || h->fgCap.load() == cap) return;
+    h->fgCap.store(cap);
+    Log("[mfg] streaming at %.1f fps on a %.0f Hz display: frame generation up to %ux", base, hz, cap + 1);
+}
+
 static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
     const double now = NowMs();
     if (sc.lastRealMs > 0.0) {
@@ -2727,6 +2788,7 @@ static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
         dc->lastExtraMs = 0.0;
         if (dt > 0.0 && dt < 100.0)
             sc.intervalMs = sc.intervalMs > 0.0 ? sc.intervalMs * 0.9 + own * 0.1 : own;
+        StreamCap(dc, sc, now);
         // Every gap up to a second goes into the 1% low; a longer one is a pause, not a frame.
         if (dt > 0.0 && dt < 1000.0) {
             sc.gaps[sc.gapPos] = float(dt);
@@ -2849,7 +2911,8 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"NR", h->enabled.load()
                                    ? OsdFmt("ON  MODEL %.1f MS", double(BitsToFloat(h->helperEvalMsBits.load())))
                                    : std::string("OFF")});
-        lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", h->fgMode.load() ? OsdFmt("FG %uX", h->fgMode.load() + 1).c_str() : "FG OFF",
+        const uint32_t fgShown = h->fgCap.load() && h->fgMode.load() > h->fgCap.load() ? h->fgCap.load() : h->fgMode.load();
+        lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
     }
     // The hardware, in grey at the bottom: what these numbers are about.

@@ -2853,6 +2853,9 @@ static uint32_t MfgWantedFrames() {
     uint32_t m = g_fgHdr->fgMode.load();
     if (m >= 1 && m <= kMaxFgMode && g_fgHdr->fgLastOn.load() != m) g_fgHdr->fgLastOn.store(m);
     if (m < 1) m = g_fgHdr->fgLastOn.load();
+    // A streaming app: no more than the monitor shows (the layer's fgCap).
+    const uint32_t cap = g_fgHdr->fgCap.load();
+    if (cap >= 1 && m > cap) m = cap;
     return m < 1 ? 1u : (m > kMaxFgMode ? kMaxFgMode : m);
 }
 

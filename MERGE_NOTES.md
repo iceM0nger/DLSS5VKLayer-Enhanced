@@ -1214,3 +1214,21 @@ Test before it (2x, Atomic Heart, shared memory): 30 + 30 = 61, against 42 with 
   before the hold. The skips in that run (42 and 33 at once) came with the helper restart and three sets
   that missed the 100 ms wait.
 
+## Frame generation 3x-6x, part 3: the streaming-app limit (2026-12-16)
+
+User policy: streaming apps like chiaki-ng are held to what the monitor fits; real games get NVIDIA's
+full range up to 6x. (Reflex 2 Frame Warp looked at the same day and set aside: the ReShade add-on it was
+seen in is unstable.)
+- v34: displayHz (window, mHz, highest monitor refresh via gdk_monitor_get_refresh_rate), displayHzSet
+  (user, Hz, saved as set_display_hz, also in the Saved struct), fgCap (layer: largest fgMode usable, 0 no
+  limit), layerStream. Offsets 2156-2168, header 2172.
+- Layer: IsStreamApp (ProgramName against chiaki, moonlight, greenlight, steamlink, parsec, or
+  DLSSNR_STREAM_APPS; "none"). StreamCap in CountPresent: base = 1000 / intervalMs, fits = hz * 1.02 /
+  base, cap = clamp(fits - 1, 1, 5), published after it held 3 s. Cleared at DestroyDevice. The OSD's
+  MODE says "FG nX FIT" when the cap is below the chosen mode.
+- Helper: MfgWantedFrames takes min(chosen, fgCap). Window: FgModeCheck stores displayHz each tick and
+  compares fgBuilt with the capped mode, so the existing auto-restart rebuilds for it; the FG label says
+  "FG 6x · 4x fits the display".
+- Never less than 2x: a stream faster than half the refresh rate still gets 2x.
+- Checked: layer, shmctl, window, helper compile with only the old diagnostics. Not run.
+
