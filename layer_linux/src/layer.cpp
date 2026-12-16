@@ -2727,7 +2727,16 @@ static void RecordBadge(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb,
 // (comma-separated parts of the program name, any case); "none" treats nothing as one.
 static bool IsStreamApp() {
     static const bool yes = [] {
+        // The name it was started by and the file it really is: an AppImage starts as ./AppRun, a link
+        // to usr/bin/chiaki.
         std::string name = dlssnr::plat::ProgramName();
+        char exe[4096] = {0};
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (n > 0) {
+            exe[n] = 0;
+            const char* slash = strrchr(exe, '/');
+            name += std::string(" ") + (slash ? slash + 1 : exe);
+        }
         for (char& c : name) c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
         const char* env = getenv("DLSSNR_STREAM_APPS");
         std::string list = env && *env ? env : "chiaki,moonlight,greenlight,steamlink,parsec";

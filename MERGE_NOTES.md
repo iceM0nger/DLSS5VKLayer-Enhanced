@@ -1231,4 +1231,6 @@ seen in is unstable.)
   "FG 6x · 4x fits the display".
 - Never less than 2x: a stream faster than half the refresh rate still gets 2x.
 - Checked: layer, shmctl, window, helper compile with only the old diagnostics. Not run.
+- Fix (same day): chiaki-ng's AppImage starts as ./AppRun (a link to usr/bin/chiaki), so ProgramName alone
+  missed it; IsStreamApp also matches the file name of readlink(/proc/self/exe).
 
