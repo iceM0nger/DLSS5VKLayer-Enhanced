@@ -3070,11 +3070,16 @@ void UpdateInfo(bool mismatch, bool layerAlive, bool idle, bool active, const st
                            (ckeyName && *ckeyName ? Fmt(" (compare key %s)", ckeyName) : std::string(" (no compare key)")));
     {
         const uint32_t fg = h->fgMode.load();
+        // A streaming app is held to what the display shows (fgCap): the mode it runs, and the one chosen.
+        const uint32_t cap = h->fgCap.load();
+        const bool held = fg && cap >= 1 && fg > cap;
+        const std::string mode = held ? Fmt("%ux (%ux chosen, %ux fits the display)", cap + 1, fg + 1, cap + 1)
+                                      : Fmt("%ux", fg + 1);
         std::string t;
         if (!fg) t = "off";
-        else if (h->pipeline.load()) t = Fmt("%ux — not shown while the model runs alongside the frame", fg + 1);
-        else if (A.genPerSec >= 0.5) t = Fmt("%ux — %.0f generated frames per second", fg + 1, A.genPerSec);
-        else t = Fmt("%ux — waiting for frames", fg + 1);
+        else if (h->pipeline.load()) t = mode + " — not shown while the model runs alongside the frame";
+        else if (A.genPerSec >= 0.5) t = mode + Fmt(" — %.0f generated frames per second", A.genPerSec);
+        else t = mode + " — waiting for frames";
         SetText(I.frameGen, t);
     }
     SetText(I.model, h->modelUp.load() ? Fmt("loaded, %u feature(s) built", h->helperFeatures.load())

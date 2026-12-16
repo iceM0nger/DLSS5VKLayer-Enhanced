@@ -4752,12 +4752,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
         if (fg) {
             Stage(g_stAcquire, "driver acquire (waiting for an image frame generation holds)");
             const double t0 = NowMs();
-            for (int i = 0; i < 10 && (r == VK_NOT_READY || r == VK_TIMEOUT); ++i)
-                r = dc->vkAcquireNextImageKHR(device, swapchain, 100ull * 1000ull * 1000ull, semaphore, fence,
+            // In 5 ms steps: each of these took the full 100 ms when asked for in one go (the driver sat out
+            // the timeout), a hitch every time. Up to a second in all.
+            for (int i = 0; i < 200 && (r == VK_NOT_READY || r == VK_TIMEOUT); ++i)
+                r = dc->vkAcquireNextImageKHR(device, swapchain, 5ull * 1000ull * 1000ull, semaphore, fence,
                                               pImageIndex);
-            if (k < 5)
-                Log("[mfg] the program's acquire (timeout %llu ns) found no free image; waited %.0f ms: %d",
-                    (unsigned long long)timeout, NowMs() - t0, int(r));
+            if (k < 5 || (k + 1) % 100 == 0)
+                Log("[mfg] the program's acquire (timeout %llu ns) found no free image (%u times); waited %.1f ms: %d",
+                    (unsigned long long)timeout, k + 1, NowMs() - t0, int(r));
             if (r == VK_NOT_READY || r == VK_TIMEOUT) {
                 // Still none: frame generation off for this swapchain, so it stops taking images, and the
                 // program gets one rather than a picture that never moves again.

@@ -7,6 +7,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- Info: the Frame generation row says the mode a streaming app really runs: "5x (6x chosen, 5x fits the
+  display)" instead of the chosen 6x.
+- chiaki-ng's picture no longer stops for 100 ms when frame generation holds the images: the layer asks for
+  one in 5 ms steps (the driver sat out the whole 100 ms), and the log counts how often it happens. (The
+  driver answers "not ready" even to chiaki-ng's wait-forever request, so the wait stays.)
+
 ## [0.5.13] — 2026-12-16 — Frame generation never freezes the program
 
 ### Fixed

@@ -1266,3 +1266,8 @@ seen in is unstable.)
   result); after that the swapchain's genOff is set (under dc->lock) and the program's acquire gets
   another second. Fail-open: the stream goes on without generated frames.
 
+
+- 0.5.13 works in chiaki-ng (156 generated frames/s). The log answered the cause: chiaki-ng acquires with
+  timeout UINT64_MAX and the NVIDIA driver still returns VK_NOT_READY while generated frames hold the
+  images; the layer's retry got one, but each retry took the full 100 ms. Now 200 x 5 ms, logged at the
+  first 5 and every 100th (count included). The Info row shows fgCap when it holds the mode.
