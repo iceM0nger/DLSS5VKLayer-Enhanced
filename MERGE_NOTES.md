@@ -1288,4 +1288,9 @@ seen in is unstable.)
   stuck program wait, 3 s in) logs genPending + vkGetFenceStatus(genFence) and the ring fences; if the
   copy is NOT DONE, the fix is to stop the GPU waiting on generated acquires (acquire with a fence and
   submit only when it has signalled).
+- 0.5.16 result: generated copy done; the ring fences are pipelined-only (sync mode here), so no answer
+  from them. User tests: helper stopped (frames pass through) -> chiaki-ng exits normally; NR on with FG
+  off -> still hangs. So the compose path is involved. TrackSubmit/TrackAcquire/TrackPresent (only
+  IsStreamApp() or DLSSNR_TRACK=1) keep the last signaller of each semaphore/fence and the last waiter;
+  DumpWaitOrigin() logs the stuck wait's fence origin with its wait semaphores' state.
 

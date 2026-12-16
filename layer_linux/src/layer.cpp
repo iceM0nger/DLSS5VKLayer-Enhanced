@@ -4348,6 +4348,95 @@ static void DumpThreads() {
 #endif
 }
 
+// Where the program's fences and semaphores come from: the last operation that signals each one (a submit,
+// with what it waited on, or an acquire), and the last that waited on a semaphore. Kept so that a program
+// waiting forever on a fence can be told what that fence's submit is still waiting for.
+static std::mutex g_trackMu;
+static std::unordered_map<uint64_t, std::string> g_fenceFrom, g_semSignal, g_semWaited;
+static std::atomic<uint64_t> g_trackN{0};
+static std::atomic<uint64_t> g_waitingOn{0};  // the fence (or semaphore) the program's stuck wait is on
+static std::atomic<bool> g_waitingSem{false};
+static inline uint64_t H(const void* p) { return uint64_t(uintptr_t(p)); }
+static bool IsStreamApp();
+// Only where it is needed (streaming apps, or DLSSNR_TRACK=1): a string and a map entry per submit.
+static bool TrackOn() {
+    static const int env = [] {
+        const char* v = getenv("DLSSNR_TRACK");
+        return v && *v ? (*v == '1' ? 1 : 0) : -1;
+    }();
+    return env == 1 || (env == -1 && IsStreamApp());
+}
+template <typename T> static inline uint64_t H(T h) { return (uint64_t)h; }
+
+static std::string SemState(uint64_t sem) {
+    // Caller holds g_trackMu.
+    auto a = g_semSignal.find(sem);
+    auto b = g_semWaited.find(sem);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%#llx", (unsigned long long)sem);
+    return std::string(buf) + " [signalled by " + (a != g_semSignal.end() ? a->second : std::string("nothing seen")) +
+           "; last waited by " + (b != g_semWaited.end() ? b->second : std::string("nothing seen")) + "]";
+}
+
+// One submit: its waits and signals, recorded (call before the driver submit).
+static void TrackSubmit(VkQueue queue, uint32_t nWait, const VkSemaphore* waits, const uint64_t* waitVals,
+                        uint32_t nSig, const VkSemaphore* sigs, const uint64_t* sigVals, VkFence fence,
+                        const char* kind) {
+    if (!TrackOn()) return;
+    const uint64_t n = g_trackN.fetch_add(1) + 1;
+    char head[96];
+    snprintf(head, sizeof(head), "%s #%llu on queue %p", kind, (unsigned long long)n, (void*)queue);
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    std::string desc = head;
+    desc += ", waiting for {";
+    for (uint32_t i = 0; i < nWait; ++i) {
+        char v[40] = "";
+        if (waitVals && waitVals[i]) snprintf(v, sizeof(v), " value %llu", (unsigned long long)waitVals[i]);
+        desc += (i ? "; " : "") + SemState(H(waits[i])) + v;
+        g_semWaited[H(waits[i])] = head;
+    }
+    desc += "}";
+    for (uint32_t i = 0; i < nSig; ++i) {
+        char v[40] = "";
+        if (sigVals && sigVals[i]) snprintf(v, sizeof(v), " (value %llu)", (unsigned long long)sigVals[i]);
+        g_semSignal[H(sigs[i])] = std::string(head) + v;
+    }
+    if (fence) g_fenceFrom[H(fence)] = desc;
+}
+
+static void TrackAcquire(VkSwapchainKHR sc, VkSemaphore sem, VkFence fence, uint32_t index, VkResult r) {
+    if ((r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) || !TrackOn()) return;
+    const uint64_t n = g_trackN.fetch_add(1) + 1;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "acquire #%llu of image %u from swapchain %p", (unsigned long long)n, index,
+             (void*)sc);
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    if (sem) g_semSignal[H(sem)] = buf;
+    if (fence) g_fenceFrom[H(fence)] = buf;
+}
+
+static void TrackPresent(VkQueue queue, const VkPresentInfoKHR* pi) {
+    if (!pi || !TrackOn()) return;
+    const uint64_t n = g_trackN.fetch_add(1) + 1;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "present #%llu on queue %p", (unsigned long long)n, (void*)queue);
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i) g_semWaited[H(pi->pWaitSemaphores[i])] = buf;
+}
+
+static void DumpWaitOrigin() {
+    const uint64_t h = g_waitingOn.load();
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    if (g_waitingSem.load()) {
+        Log("[watchdog] the program waits on semaphore %s", SemState(h).c_str());
+        return;
+    }
+    auto it = g_fenceFrom.find(h);
+    Log("[watchdog] the program waits on fence %#llx, from %s", (unsigned long long)h,
+        it != g_fenceFrom.end() ? it->second.c_str() : "nothing the layer saw");
+}
+
 // The program waits on its own fence for seconds: is the GPU queue stuck behind something of the layer's?
 // A generated frame's copy waits on its swapchain image's acquire semaphore, and a window the compositor
 // no longer shows may never give that image back -- then everything queued after it, the program's work
@@ -4406,6 +4495,7 @@ static void StartWatchdog() {
                     any = true;
                     if (marks[i] == &g_stWait && !fencesDumped && now - since > 3000.0) {
                         fencesDumped = true;
+                        DumpWaitOrigin();
                         DumpLayerFences();
                     }
                     Log("[watchdog] %s stuck for %.0f ms: %s", marks[i]->kind, now - since, w);
@@ -4751,6 +4841,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
 // Vulkan swapchain on its own (the game does not see it), and that one is set up for neural rendering
 // and, with frame generation on, gets its spare image. Only for translators; capped per swapchain.
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    TrackPresent(queue, pPresentInfo);
     const VkResult res = PresentInner(queue, pPresentInfo);
     if (res != VK_SUCCESS || !g_anyTranslator.load(std::memory_order_relaxed) || !Awake() || !pPresentInfo)
         return res;
@@ -4807,6 +4898,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t s
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
     Stage(g_stSubmit, "driver submit");
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const VkSubmitInfo& si = pSubmits[i];
+        const uint64_t *wv = nullptr, *sv = nullptr;
+        for (auto* e = (const VkBaseInStructure*)si.pNext; e; e = e->pNext)
+            if (e->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                auto* t = (const VkTimelineSemaphoreSubmitInfo*)e;
+                if (t->waitSemaphoreValueCount == si.waitSemaphoreCount) wv = t->pWaitSemaphoreValues;
+                if (t->signalSemaphoreValueCount == si.signalSemaphoreCount) sv = t->pSignalSemaphoreValues;
+            }
+        TrackSubmit(queue, si.waitSemaphoreCount, si.pWaitSemaphores, wv, si.signalSemaphoreCount,
+                    si.pSignalSemaphores, sv, i + 1 == submitCount ? fence : VK_NULL_HANDLE, "submit");
+    }
+    if (!submitCount && fence) TrackSubmit(queue, 0, nullptr, nullptr, 0, nullptr, nullptr, fence, "empty submit");
     const VkResult r = dc->vkQueueSubmit(queue, submitCount, pSubmits, fence);
     Stage(g_stSubmit, nullptr);
     return r;
@@ -4820,6 +4924,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t 
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
     Stage(g_stSubmit, "driver submit");
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const VkSubmitInfo2& si = pSubmits[i];
+        std::vector<VkSemaphore> w(si.waitSemaphoreInfoCount), g(si.signalSemaphoreInfoCount);
+        std::vector<uint64_t> wv(w.size()), gv(g.size());
+        for (uint32_t k = 0; k < w.size(); ++k) {
+            w[k] = si.pWaitSemaphoreInfos[k].semaphore;
+            wv[k] = si.pWaitSemaphoreInfos[k].value;
+        }
+        for (uint32_t k = 0; k < g.size(); ++k) {
+            g[k] = si.pSignalSemaphoreInfos[k].semaphore;
+            gv[k] = si.pSignalSemaphoreInfos[k].value;
+        }
+        TrackSubmit(queue, uint32_t(w.size()), w.data(), wv.data(), uint32_t(g.size()), g.data(), gv.data(),
+                    i + 1 == submitCount ? fence : VK_NULL_HANDLE, "submit2");
+    }
+    if (!submitCount && fence) TrackSubmit(queue, 0, nullptr, nullptr, 0, nullptr, nullptr, fence, "empty submit2");
     const VkResult r = dc->vkQueueSubmit2(queue, submitCount, pSubmits, fence);
     Stage(g_stSubmit, nullptr);
     return r;
@@ -4855,7 +4975,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitForFences(VkDevice device, uint32
                                                           VkBool32 waitAll, uint64_t timeout) {
     DeviceChain* dc = DeviceFor(device);
     if (!dc || !dc->vkWaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
-    if (timeout) Stage(g_stWait, "vkWaitForFences: the program waits for its own fence");
+    if (timeout) {
+        if (fenceCount && pFences) {
+            g_waitingSem.store(false);
+            g_waitingOn.store(H(pFences[0]));
+        }
+        Stage(g_stWait, "vkWaitForFences: the program waits for its own fence");
+    }
     const VkResult r = dc->vkWaitForFences(device, fenceCount, pFences, waitAll, timeout);
     if (timeout) Stage(g_stWait, nullptr);
     return r;
@@ -4864,7 +4990,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitForFences(VkDevice device, uint32
 static VkResult WaitSemaphoresVia(PFN_vkWaitSemaphores fn, VkDevice device, const VkSemaphoreWaitInfo* info,
                                   uint64_t timeout) {
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
-    if (timeout) Stage(g_stWait, "vkWaitSemaphores: the program waits for its own timeline semaphore");
+    if (timeout) {
+        if (info && info->semaphoreCount) {
+            g_waitingSem.store(true);
+            g_waitingOn.store(H(info->pSemaphores[0]));
+        }
+        Stage(g_stWait, "vkWaitSemaphores: the program waits for its own timeline semaphore");
+    }
     const VkResult r = fn(device, info, timeout);
     if (timeout) Stage(g_stWait, nullptr);
     return r;
@@ -4938,6 +5070,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
         }
     }
     Stage(g_stAcquire, nullptr);
+    if (pImageIndex) TrackAcquire(swapchain, semaphore, fence, *pImageIndex, r);
     g_nAcquire.fetch_add(1, std::memory_order_relaxed);
     g_lastAcquire.store(int(r), std::memory_order_relaxed);
     return r;

@@ -7,6 +7,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Where a stuck program's fence comes from.** In streaming apps (or with `DLSSNR_TRACK=1`) the layer
+  remembers, for each fence and semaphore, the submit or acquire that signals it and what that submit
+  waited on. When the program waits on a fence for three seconds, the log names its submit and the
+  semaphores that are still missing. Next step on chiaki-ng's hang on leaving a stream, which happens with
+  neural rendering on (frame generation off or on) and not with the helper stopped.
+
 ## [0.5.16] — 2026-12-16 — Is the GPU queue stuck behind the layer?
 
 ### Added
