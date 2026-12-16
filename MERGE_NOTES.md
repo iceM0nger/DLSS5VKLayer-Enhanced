@@ -1242,4 +1242,7 @@ seen in is unstable.)
   watchdog saw no present, acquire or submit in the layer. The teardown waits (present thread and
   vkDeviceWaitIdle in DestroySwapchain, the thread joins in DestroyDevice, the driver's destroy) now set
   g_stPresent stages, so the next hang names its wait. Cause not yet known.
+- NEW BUILD stamp: InstalledStamp() reads installed.ini (installed + short commit, written by
+  local_install.sh) and is what build/build_runs in gtk.ini count; kBuildStamp only where there is no
+  record. Before, layer-only updates left the window binary (and its __DATE__) unchanged, so no mark.
 

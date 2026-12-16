@@ -660,6 +660,19 @@ std::string GtkIniPath() { return ConfigDir() + "/gtk.ini"; }
 
 // The NEW BUILD mark: shown for the first starts of a build only, then it goes.
 constexpr const char* kBuildStamp = __DATE__ " " __TIME__ " UTC";
+
+// The installed build: local_install.sh records the commit and when it installed in installed.ini, so an
+// update that only changed the layer or the helper (this window not rebuilt) is still a new build. Its
+// install time and short commit; the window's own compile time where there is no record.
+std::string InstalledStamp() {
+    std::string when, commit;
+    for (const auto& kv : ReadIni(ConfigDir() + "/installed.ini")) {
+        if (kv.first == "installed") when = kv.second;
+        else if (kv.first == "commit") commit = kv.second;
+    }
+    if (when.empty()) return kBuildStamp;
+    return commit.size() >= 7 ? when + " · " + commit.substr(0, 7) : when;
+}
 constexpr int kNewBuildRuns = 3;
 bool NewBuildShown() { return A.buildRuns <= kNewBuildRuns; }
 
@@ -6079,9 +6092,10 @@ void Refresh() {
         if (notes.size() > 8000) notes = notes.substr(0, 8000) + "\n…";
         SetText(g_notes, notes.empty() ? std::string("No notes came with it.") : notes);
     } else {
-        SetMark("NEW BUILD", kBuildStamp);
+        SetMark("NEW BUILD", InstalledStamp());
         gtk_widget_set_tooltip_text(g_mark, "This build is new on this computer");
-        SetText(g_head, std::string("This build: ") + DLSSNR_VERSION + ", built " + kBuildStamp);
+        SetText(g_head, std::string("This build: ") + DLSSNR_VERSION + ", installed " + InstalledStamp() +
+                            " (window built " + kBuildStamp + ")");
         SetText(g_notes, checked.empty() ? std::string("No check for a newer build yet.")
                                          : "No newer build found (checked " + checked + ").");
     }
@@ -6416,10 +6430,11 @@ int main(int argc, char** argv) {
     argv[argc] = nullptr;
     LoadConfig();
     LoadGtkIni();
-    if (A.buildSeen == kBuildStamp) {
+    const std::string stamp = InstalledStamp();
+    if (A.buildSeen == stamp) {
         if (A.buildRuns <= kNewBuildRuns) ++A.buildRuns;
     } else {
-        A.buildSeen = kBuildStamp;
+        A.buildSeen = stamp;
         A.buildRuns = 1;
     }
     SaveGtkIni();

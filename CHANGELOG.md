@@ -53,6 +53,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   glowing green line under it; a warm glow joins behind NEW BUILD while one is offered.
 
 ### Fixed
+- **NEW BUILD after every update.** The mark went by the window's own compile time, so an update that
+  only changed the layer or the helper never showed it. It now goes by the install (time and commit,
+  from installed.ini), as ENV_MOD's goes by its commit.
 - **chiaki-ng: neural rendering, compare and frame generation stopped reaching the stream.** chiaki-ng
   makes a new swapchain of the same size for the stream and keeps the old one alive; the old one kept the
   layer's primary role, so the stream was passed through untouched and the keys changed nothing that
