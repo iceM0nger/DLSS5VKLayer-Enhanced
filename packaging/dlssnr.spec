@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.5.16}
+%{!?dlssnr_version: %global dlssnr_version 0.5.17}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.17-1
+- Hang diagnostics: in streaming apps the layer tells which submit a stuck program fence belongs to and what that submit still waits for.
+
 * Wed Dec 16 2026 DLSS5-NR-VKLayer Enhanced - 0.5.16-1
 - Hang diagnostics: a program fence wait stuck for three seconds logs whether the layer's own GPU work (generated-frame copy, frame ring) is done.
 

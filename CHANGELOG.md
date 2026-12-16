@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.5.17] — 2026-12-16 — Where a stuck fence comes from
+
 ### Added
 - **Where a stuck program's fence comes from.** In streaming apps (or with `DLSSNR_TRACK=1`) the layer
   remembers, for each fence and semaphore, the submit or acquire that signals it and what that submit
