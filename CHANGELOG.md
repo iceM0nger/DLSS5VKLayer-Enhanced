@@ -7,14 +7,14 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
-## [0.5.19] — 2026-12-16 — chiaki-ng leaves a stream without hanging
+## [0.5.19] — 2026-12-16 — chiaki-ng closes without hanging
 
 ### Fixed
-- **chiaki-ng no longer hangs on leaving a stream.** With frame generation on, the game's present goes out
+- **chiaki-ng no longer hangs when it is closed** (after a stream with frame generation; confirmed). With frame generation on, the game's present goes out
   later, from the layer's present thread. chiaki-ng replaces its swapchain right at the start of a stream,
   so one of those late presents was refused as out of date, and the driver never signalled the present
   fence it carried (swapchain maintenance1). chiaki-ng waits for every such fence before it closes the
-  swapchain: on leaving the stream, forever. The layer now signals a refused late present's fence itself.
+  swapchain: on closing the app, forever. The layer now signals a refused late present's fence itself.
 
 ## [0.5.18] — 2026-12-16 — Present fences in the hang tracking
 
@@ -181,6 +181,7 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - chiaki-ng can stop responding when a stream ends (after its own "Session has quit"). The layer's watchdog
   now also watches the waits in swapchain and device teardown, so `grep "stuck for"` in chiaki-ng's log names
   the one it is in. Until it is fixed: frame generation off before leaving the stream.
+  *(Fixed in 0.5.19: the hang was on closing chiaki-ng, waiting for a late present's fence.)*
 
 ## [0.5.8] — 2026-12-15 — NEW BUILD: updates from the window
 

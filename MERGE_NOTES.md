@@ -1306,4 +1306,7 @@ seen in is unstable.)
   unsignalled. PresentThreadMain now does vkQueueSubmit(queue, 0, nullptr, fence) when its present fails,
   the job had a fence, and vkGetFenceStatus says NOT_READY. Open: the earlier "FG off still hangs" report
   -- the game-thread paths pass the present on at once, so a hang there would be a different case.
+- 0.5.19 confirmed by the user: chiaki-ng closes normally after a stream with FG on; the log shows "its
+  present fence is signalled by the layer instead: 0". The hang was on closing the app (it waits for the
+  first stream swapchain's present fences then), not on leaving the stream; the changelog says so now.
 
