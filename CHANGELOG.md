@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **chiaki-ng: the stream's picture froze with frame generation on** (the keys and labels still worked).
+  Frame generation's presents hold swapchain images, and chiaki-ng asks for its next image without
+  waiting; it got "not ready" and never presented again. With frame generation on, the layer now waits
+  for a free image (up to 100 ms) instead of passing that answer on.
+
 ## [0.5.9] — 2026-12-16 — Frame generation 3x-6x, streaming apps
 
 ### Added

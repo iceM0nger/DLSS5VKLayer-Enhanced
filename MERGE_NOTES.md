@@ -1245,4 +1245,9 @@ seen in is unstable.)
 - NEW BUILD stamp: InstalledStamp() reads installed.ini (installed + short commit, written by
   local_install.sh) and is what build/build_runs in gtk.ini count; kBuildStamp only where there is no
   record. Before, layer-only updates left the window binary (and its __DATE__) unchanged, so no mark.
+- After 0.5.9: chiaki-ng's picture froze after the primary handover. Its acquire (timeout 0) got
+  VK_NOT_READY (watchdog: "1 acquires (last result 1)", then no presents) while generated frames held
+  the images ("no free swapchain image for a generated frame"). Hook_AcquireNextImageKHR retries a
+  NOT_READY/TIMEOUT with a timeout under 100 ms once, with 100 ms, when FG is wanted, the layer is awake
+  and the swapchain is primary. No deadlock: PresentGenerated only try_locks acquireLock and skips.
 

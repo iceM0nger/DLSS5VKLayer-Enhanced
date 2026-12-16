@@ -4729,7 +4729,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_AcquireNextImageKHR(VkDevice device, 
     Stage(g_stAcquire, "waiting for the acquire lock");
     std::lock_guard<std::mutex> lk(dc->acquireLock);
     Stage(g_stAcquire, "driver acquire (the game waits for a free image)");
-    const VkResult r = dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    VkResult r = dc->vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
+    // Frame generation's presents hold images the program would otherwise have free. A program that asks
+    // without waiting (chiaki-ng's renderer, timeout 0) then hears "not ready" and stopped presenting for
+    // good. The shortage is ours, and the display frees an image within a refresh or two, so the layer
+    // waits for it here, up to 100 ms. NOT_READY, and TIMEOUT with no fence or semaphore signalled, leave
+    // both untouched, so asking again is allowed.
+    if ((r == VK_NOT_READY || r == VK_TIMEOUT) && timeout < 100ull * 1000ull * 1000ull && Awake() &&
+        FrameGenWanted(dc) && IsPrimary(device, swapchain)) {
+        Stage(g_stAcquire, "driver acquire (waiting for an image frame generation holds)");
+        r = dc->vkAcquireNextImageKHR(device, swapchain, 100ull * 1000ull * 1000ull, semaphore, fence, pImageIndex);
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1) < 3)
+            Log("[mfg] the program's acquire found no free image (frame generation holds them); waited: %d", int(r));
+    }
     Stage(g_stAcquire, nullptr);
     g_nAcquire.fetch_add(1, std::memory_order_relaxed);
     g_lastAcquire.store(int(r), std::memory_order_relaxed);
