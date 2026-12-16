@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- The fence tracking also covers present fences (swapchain maintenance1, which chiaki-ng enables),
+  fences the program resets without submitting again, failed submits and image requests, and submits on
+  a queue the layer does not know. In 0.5.17 chiaki-ng's stuck fence came from none of the operations
+  tracked then.
+
 ## [0.5.17] — 2026-12-16 — Where a stuck fence comes from
 
 ### Added

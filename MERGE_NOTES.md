@@ -1293,4 +1293,9 @@ seen in is unstable.)
   off -> still hangs. So the compose path is involved. TrackSubmit/TrackAcquire/TrackPresent (only
   IsStreamApp() or DLSSNR_TRACK=1) keep the last signaller of each semaphore/fence and the last waiter;
   DumpWaitOrigin() logs the stuck wait's fence origin with its wait semaphores' state.
+- 0.5.17 result: "fence 0x70caf0009120, from nothing the layer saw"; still hangs with the helper on. Not a
+  submit or a successful acquire. chiaki-ng's device has VK_KHR/EXT_swapchain_maintenance1, so a present
+  fence (VkSwapchainPresentFenceInfo, 1000275001) is the main suspect; every present path forwards pNext.
+  Now tracked too: present fences (TrackPresent), vkResetFences (hooked, TrackReset), failed submits and
+  acquires (TrackFailed / failed acquire with a fence), refused submits on unknown queues (logged).
 

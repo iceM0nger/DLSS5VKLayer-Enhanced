@@ -4405,11 +4405,17 @@ static void TrackSubmit(VkQueue queue, uint32_t nWait, const VkSemaphore* waits,
 }
 
 static void TrackAcquire(VkSwapchainKHR sc, VkSemaphore sem, VkFence fence, uint32_t index, VkResult r) {
-    if ((r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) || !TrackOn()) return;
+    if (!TrackOn()) return;
+    const bool ok = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+    if (!ok && !fence) return;  // nothing signalled, nothing to remember
     const uint64_t n = g_trackN.fetch_add(1) + 1;
-    char buf[128];
-    snprintf(buf, sizeof(buf), "acquire #%llu of image %u from swapchain %p", (unsigned long long)n, index,
-             (void*)sc);
+    char buf[160];
+    if (ok)
+        snprintf(buf, sizeof(buf), "acquire #%llu of image %u from swapchain %p", (unsigned long long)n, index,
+                 (void*)sc);
+    else
+        snprintf(buf, sizeof(buf), "acquire #%llu from swapchain %p that FAILED (%d): fence and semaphore NOT "
+                 "signalled", (unsigned long long)n, (void*)sc, int(r));
     std::lock_guard<std::mutex> lk(g_trackMu);
     if (sem) g_semSignal[H(sem)] = buf;
     if (fence) g_fenceFrom[H(fence)] = buf;
@@ -4422,6 +4428,40 @@ static void TrackPresent(VkQueue queue, const VkPresentInfoKHR* pi) {
     snprintf(buf, sizeof(buf), "present #%llu on queue %p", (unsigned long long)n, (void*)queue);
     std::lock_guard<std::mutex> lk(g_trackMu);
     for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i) g_semWaited[H(pi->pWaitSemaphores[i])] = buf;
+    // VK_EXT/KHR_swapchain_maintenance1: a fence per swapchain, signalled by the driver after the present.
+    for (auto* e = static_cast<const VkBaseInStructure*>(pi->pNext); e; e = e->pNext) {
+        if (int(e->sType) != 1000275001) continue;
+        const auto* f = reinterpret_cast<const PresentChainEntry*>(e);
+        const VkFence* fences = static_cast<const VkFence*>(f->values);
+        for (uint32_t i = 0; fences && i < f->swapchainCount && i < pi->swapchainCount; ++i) {
+            if (!fences[i]) continue;
+            char d[192];
+            snprintf(d, sizeof(d), "%s: the present fence of image %u of swapchain %p (%u wait semaphores)", buf,
+                     pi->pImageIndices[i], (void*)pi->pSwapchains[i], pi->waitSemaphoreCount);
+            g_fenceFrom[H(fences[i])] = d;
+        }
+    }
+}
+
+// The result of a tracked submit or present, when it failed: its fence will never be signalled.
+static void TrackFailed(VkFence fence, const char* what, VkResult r) {
+    if (!fence || !TrackOn()) return;
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    auto it = g_fenceFrom.find(H(fence));
+    char b[96];
+    snprintf(b, sizeof(b), " -- which FAILED (%s gave %d)", what, int(r));
+    if (it != g_fenceFrom.end()) it->second += b;
+}
+
+static void TrackReset(uint32_t n, const VkFence* fences) {
+    if (!TrackOn() || !fences) return;
+    std::lock_guard<std::mutex> lk(g_trackMu);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& d = g_fenceFrom[H(fences[i])];
+        if (d.rfind("RESET by the program", 0) == 0) continue;
+        d = "RESET by the program and not submitted again since (last before that: " +
+            (d.empty() ? std::string("nothing seen") : d) + ")";
+    }
 }
 
 static void DumpWaitOrigin() {
@@ -4843,6 +4883,10 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     TrackPresent(queue, pPresentInfo);
     const VkResult res = PresentInner(queue, pPresentInfo);
+    if (res < 0 && pPresentInfo && TrackOn()) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 5) Log("[layer] the program's present gave %d", int(res));
+    }
     if (res != VK_SUCCESS || !g_anyTranslator.load(std::memory_order_relaxed) || !Awake() || !pPresentInfo)
         return res;
     DeviceChain* dc = nullptr;
@@ -4893,7 +4937,11 @@ static DeviceChain* DeviceForQueue(VkQueue queue) {
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t submitCount,
                                                         const VkSubmitInfo* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
-    if (!dc || !dc->vkQueueSubmit) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!dc || !dc->vkQueueSubmit) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 5) Log("[layer] a submit on queue %p the layer does not know: refused", (void*)queue);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     g_nSubmit.fetch_add(1, std::memory_order_relaxed);
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
@@ -4912,6 +4960,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t s
     }
     if (!submitCount && fence) TrackSubmit(queue, 0, nullptr, nullptr, 0, nullptr, nullptr, fence, "empty submit");
     const VkResult r = dc->vkQueueSubmit(queue, submitCount, pSubmits, fence);
+    if (r != VK_SUCCESS) TrackFailed(fence, "vkQueueSubmit", r);
     Stage(g_stSubmit, nullptr);
     return r;
 }
@@ -4919,7 +4968,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit(VkQueue queue, uint32_t s
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t submitCount,
                                                          const VkSubmitInfo2* pSubmits, VkFence fence) {
     DeviceChain* dc = DeviceForQueue(queue);
-    if (!dc || !dc->vkQueueSubmit2) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!dc || !dc->vkQueueSubmit2) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 5) Log("[layer] a submit2 on queue %p the layer does not know: refused", (void*)queue);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     g_nSubmit.fetch_add(1, std::memory_order_relaxed);
     Stage(g_stSubmit, "waiting for the layer lock");
     std::lock_guard<std::mutex> lk(dc->lock);
@@ -4941,6 +4994,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_QueueSubmit2(VkQueue queue, uint32_t 
     }
     if (!submitCount && fence) TrackSubmit(queue, 0, nullptr, nullptr, 0, nullptr, nullptr, fence, "empty submit2");
     const VkResult r = dc->vkQueueSubmit2(queue, submitCount, pSubmits, fence);
+    if (r != VK_SUCCESS) TrackFailed(fence, "vkQueueSubmit2", r);
     Stage(g_stSubmit, nullptr);
     return r;
 }
@@ -4969,6 +5023,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_DeviceWaitIdle(VkDevice device) {
     const VkResult r = dc->vkDeviceWaitIdle(device);
     Stage(g_stWait, nullptr);
     return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL Hook_ResetFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
+    DeviceChain* dc = DeviceFor(device);
+    if (!dc || !dc->vkResetFences) return VK_ERROR_INITIALIZATION_FAILED;
+    TrackReset(fenceCount, pFences);
+    return dc->vkResetFences(device, fenceCount, pFences);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_WaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
@@ -5182,6 +5243,7 @@ static PFN_vkVoidFunction LookupHook(const char* n) {
     if (!std::strcmp(n, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)Hook_QueueWaitIdle;
     if (!std::strcmp(n, "vkDeviceWaitIdle")) return (PFN_vkVoidFunction)Hook_DeviceWaitIdle;
     if (!std::strcmp(n, "vkWaitForFences")) return (PFN_vkVoidFunction)Hook_WaitForFences;
+    if (!std::strcmp(n, "vkResetFences")) return (PFN_vkVoidFunction)Hook_ResetFences;
     if (!std::strcmp(n, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)Hook_QueuePresentKHR;
     return nullptr;
 }
@@ -5198,6 +5260,7 @@ static PFN_vkVoidFunction LookupDeviceHook(const char* n) {
     if (!std::strcmp(n, "vkQueueWaitIdle")) return (PFN_vkVoidFunction)Hook_QueueWaitIdle;
     if (!std::strcmp(n, "vkDeviceWaitIdle")) return (PFN_vkVoidFunction)Hook_DeviceWaitIdle;
     if (!std::strcmp(n, "vkWaitForFences")) return (PFN_vkVoidFunction)Hook_WaitForFences;
+    if (!std::strcmp(n, "vkResetFences")) return (PFN_vkVoidFunction)Hook_ResetFences;
     if (!std::strcmp(n, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)Hook_QueuePresentKHR;
     return nullptr;
 }
