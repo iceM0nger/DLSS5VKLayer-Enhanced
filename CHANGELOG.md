@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-17 — Frame Warp works during play
+
 ### Fixed
 - **Frame Warp paused during play** ("PAUSED CURSOR" on the OSD whenever the mouse moved, "ON 0 PX" only
   while it stood still). It took a moving pointer for a menu, but many games read raw mouse input while the
