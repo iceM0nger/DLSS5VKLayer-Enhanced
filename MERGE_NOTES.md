@@ -1430,3 +1430,9 @@ read without waiting) feed FrameWarpVk::GpuMs for the OSD and a 10 s log line wi
 avg/max, record CPU time and the mouse reader's events per second. Not measured yet whether the copies were
 the whole cause.
 
+Frame warp frozen (2026-12-17, user's call after 0.7.3): still costly and rough next to VODKA, which hands
+the frame to NVIDIA's latewarp runtime with the game's camera and depth. Layer: WarpUnfrozen() (env
+DLSSNR_WARP_TEST=1) gates WarpOn, the warp key and the OSD WARP line. GUI: FrozenRow greys every warp row
+and the key row with a FROZEN tag; ReloadOne shows the warpOn switch off. The shm fields and settings
+stay, so profiles keep their values and unfreezing needs no protocol change.
+

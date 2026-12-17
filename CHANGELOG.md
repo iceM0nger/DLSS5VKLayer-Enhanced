@@ -7,6 +7,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Changed
+- **Frame Warp is frozen for now.** Its rows (Rendering, EXPERIMENTAL) and the Frame warp key are greyed
+  with a FROZEN tag, and the layer ignores the setting, so a game profile saved with it on does not warp.
+  The code stays; `DLSSNR_WARP_TEST=1` in a game's environment brings it back for testing.
+
 ## [0.7.3] — 2026-12-17 — OSD with NR off, faster Frame Warp
 
 ### Fixed

@@ -1319,6 +1319,16 @@ static void InjectSleep(ShmHeader* h, const char* why) {
     g_asleepLabelUntilMs = NowMs() + 3300.0;
 }
 
+// Frame warp is frozen (2026-12-17): the window greys it out and the layer ignores the saved switch, so a
+// profile saved with it on does not warp. DLSSNR_WARP_TEST=1 lets it run again, for working on it.
+static bool WarpUnfrozen() {
+    static const bool v = [] {
+        const char* e = getenv("DLSSNR_WARP_TEST");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
 static void PollHotkeys(DeviceChain* dc) {
     if (!ShmOpen(dc->shm) || !dc->shm.hdr) return;
     ShmHeader* h = dc->shm.hdr;
@@ -1460,7 +1470,7 @@ static void PollHotkeys(DeviceChain* dc) {
     }
 
     // Frame warp: on <-> off, as the window's switch, with a FRAME WARP label.
-    const uint32_t wkey = WarpKey(h);
+    const uint32_t wkey = WarpUnfrozen() ? WarpKey(h) : 0u;
     if (wkey && wkey != key && wkey != ckey && wkey != okey && wkey != fkey && g_hotkeys.Pressed(wkey)) {
         const bool on = h->warpOn.load() != 0;
         h->warpOn.store(on ? 0u : 1u);
@@ -2919,7 +2929,9 @@ static void StreamCap(DeviceChain* dc, SwapchainState& sc, double now) {
 }
 
 // ── Frame warp (warp/framewarp.h) ──
-static bool WarpOn(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->warpOn.load() != 0; }
+static bool WarpOn(DeviceChain* dc) {
+    return WarpUnfrozen() && dc->shm.hdr && dc->shm.hdr->warpOn.load() != 0;
+}
 
 // How far back from its present a frame's picture was made, in frames: the game read the mouse for it
 // about one frame before it presented it. DLSSNR_WARP_LEAD (0 to 3) changes it.
@@ -2952,8 +2964,8 @@ static bool WarpShiftFor(DeviceChain* dc, SwapchainState& sc, double madeMs, int
     *dx = *dy = 0;
     ShmHeader* h = dc->shm.hdr;
     if (!h) return false;
-    if (!h->warpOn.load() || sc.warpOff || madeMs <= 0.0) {
-        if (!h->warpOn.load() && h->layerWarpState.load() != 0) h->layerWarpState.store(0);
+    if (!WarpOn(dc) || sc.warpOff || madeMs <= 0.0) {
+        if (!WarpOn(dc) && h->layerWarpState.load() != 0) h->layerWarpState.store(0);
         return false;
     }
     dlssnr::MouseInput& mouse = dlssnr::MouseInput::Get();
@@ -3188,7 +3200,7 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"HOOK", dc->instance ? dc->instance->api : "VULKAN"});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
-        if (h->warpOn.load()) {
+        if (WarpOn(dc)) {
             const uint32_t st = h->layerWarpState.load();
             lines.push_back({"WARP", st == 2   ? std::string("NO MOUSE")
                                      : st == 3 ? std::string("PAUSED  CURSOR")
