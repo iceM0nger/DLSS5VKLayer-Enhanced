@@ -1454,4 +1454,6 @@ and its inverse (checked numerically: +2 deg yaw at 3440 wide maps the target ce
 drawn frame). Flat R32 depth cleared to 1.0, DepthInverted 0; R8 no-warp mask from warpHud* (host buffer,
 rebuilt on change). Output image same format, copied back. Skips: no stamp, cursor, no turn, > 0.6 rad;
 three refused evaluates turn it off. Not with FG. Not compiled locally (no MinGW).
+Latewarp HUD mask off by default (user saw the kept corners as still patches in the test): DLSSNR_LATEWARP_HUD
+now defaults to 0. The window shows the frozen HUD-corner switches off too (ReloadOne); stored values stay.
 

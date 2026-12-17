@@ -863,7 +863,11 @@ void ReloadOne(Bound& b) {
     switch (b.kind) {
         case Bound::Bool: {
             bool v = b.invert ? raw == 0 : raw != 0;
-            if (b.field == &ShmHeader::warpOn) v = false;  // frozen: the layer ignores it, so it shows off
+            // Frozen Frame Warp switches show off: nothing uses them.
+            if (b.field == &ShmHeader::warpOn || b.field == &ShmHeader::warpHudTopLeft ||
+                b.field == &ShmHeader::warpHudTopRight || b.field == &ShmHeader::warpHudBottomLeft ||
+                b.field == &ShmHeader::warpHudBottomRight)
+                v = false;
             if (bool(adw_switch_row_get_active(ADW_SWITCH_ROW(b.row))) != v)
                 adw_switch_row_set_active(ADW_SWITCH_ROW(b.row), v);
             break;

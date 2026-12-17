@@ -19,9 +19,10 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - **Latewarp test, stage 2.** `DLSSNR_LATEWARP=1 dlssnr-helper start` makes the helper warp every
   neural-rendering answer with NVIDIA Latewarp by the mouse turn since the game read the mouse for that
   frame. Turns only (the game's camera and depth are not known: an assumed field of view, flat depth);
-  the HUD corners of Frame Warp are kept still through NVIDIA's no-warp mask. NR on, frame generation off.
+  the whole frame is warped (`DLSSNR_LATEWARP_HUD=1` keeps Frame Warp's HUD corners still through NVIDIA's
+  no-warp mask; off by default, the still corners showed as patches). NR on, frame generation off.
   Tuning: `DLSSNR_LATEWARP_FOV` (degrees across, default 90), `DLSSNR_LATEWARP_GAIN` (pixels per mouse
-  count at 1920 wide, default 1), `DLSSNR_LATEWARP_HUD=0`, `DLSSNR_WARP_INVERT_Y=1`. The OSD shows a
+  count at 1920 wide, default 1), `DLSSNR_WARP_INVERT_Y=1`. The OSD shows a
   LATEWARP line; the helper log a `[latewarp] last 5 s` line. Shared memory protocol 37.
 
 ## [0.7.3] — 2026-12-17 — OSD with NR off, faster Frame Warp

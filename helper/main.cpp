@@ -2711,7 +2711,8 @@ static void FillResource(NVSDK_NGX_Resource_VK& r, GpuImage& img, bool rw) {
 // (DLSSNR_LATEWARP_FOV, default 90 degrees across), and the depth is flat (far): a pure turn moves every pixel
 // the same way whatever its depth, so for turns that is exact. Moving sideways is not corrected.
 // The turn per mouse count comes from Frame Warp's "pixels per mouse count" (at 1920 wide), or
-// DLSSNR_LATEWARP_GAIN. The HUD corners Frame Warp keeps still go in as the no-warp mask.
+// DLSSNR_LATEWARP_GAIN. DLSSNR_LATEWARP_HUD=1 puts the HUD corners Frame Warp keeps still in as the
+// no-warp mask; off by default, because the still corners show as patches when the picture turns.
 struct LatewarpRun {
     NgxSnippet s;
     GpuImage out, depth, mask;
@@ -2780,7 +2781,7 @@ static bool LwInvert(const float m[16], float o[16]) {
 // The no-warp mask from Frame Warp's HUD corners: R8, 255 inside a kept corner. Rebuilt when they change.
 static void LatewarpMask(NeuralState& ns, ShmHeader* hdr, VkCommandBuffer cb) {
     LatewarpRun& L = g_lw;
-    const bool on = LwEnv("DLSSNR_LATEWARP_HUD", 1.0, 0.0, 1.0) != 0.0;
+    const bool on = LwEnv("DLSSNR_LATEWARP_HUD", 0.0, 0.0, 1.0) != 0.0;  // off unless asked: the kept corners show
     const uint32_t tl = hdr->warpHudTopLeft.load(), tr = hdr->warpHudTopRight.load();
     const uint32_t bl = hdr->warpHudBottomLeft.load(), br = hdr->warpHudBottomRight.load();
     const uint32_t wp = std::min(50u, std::max(1u, hdr->warpHudWidthPct.load()));
