@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-12-17 — OSD shows the hook
+
 ### Added
 - **OSD: a HOOK line** says what the game draws with: `VULKAN`, `DX12 (VKD3D-PROTON)`, or for DXVK
   games `DX11 (DXVK)`, `DX10 (DXVK)` or `DX9 (DXVK)`. vkd3d-proton and DXVK are told apart by the engine
