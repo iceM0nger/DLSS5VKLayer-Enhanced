@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-17 — Frame Warp with NVIDIA Reflex 2 latewarp
+
 ### Changed
 - **Frame Warp is now NVIDIA Reflex 2 Frame Warp (latewarp).** Just before a frame is shown, NVIDIA's
   latewarp turns it by the mouse movement since the game read the mouse for it and fills the edges the
