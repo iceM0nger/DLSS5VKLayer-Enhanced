@@ -914,6 +914,68 @@ bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd)
     return true;
 }
 
+bool NgxLatewarpEvaluate(NgxSnippet& s, VkCommandBuffer recordingCmd, const NVSDK_NGX_Resource_VK& color,
+                         const NVSDK_NGX_Resource_VK& depth, const NVSDK_NGX_Resource_VK& out,
+                         const NVSDK_NGX_Resource_VK* mask, const float drawnView[16], const float drawnProj[16],
+                         const float targetView[16], const float targetProj[16], const float block[32],
+                         bool depthInverted, uint32_t width, uint32_t height, uint32_t frameId) {
+    if (s.disabled || !s.ready || !s.features[0] || !s.params) return false;
+    s.resColor = color;
+    s.resDepth = depth;
+    s.resOut = out;
+    if (mask) s.resMask = *mask;
+    std::memcpy(s.lwMatrices[0], targetView, sizeof(float) * 16);
+    std::memcpy(s.lwMatrices[1], targetProj, sizeof(float) * 16);
+    std::memcpy(s.lwMatrices[2], drawnView, sizeof(float) * 16);
+    std::memcpy(s.lwMatrices[3], drawnProj, sizeof(float) * 16);
+    std::memcpy(s.lwBuffer, block, sizeof(float) * 32);
+    DWORD seh = 0;
+    Guarded([&] {
+        s.params->Set("Latewarp.HudlessColor", &s.resColor);
+        s.params->Set("Depth", &s.resDepth);
+        s.params->Set("Output", &s.resOut);
+        s.params->Set("Latewarp.Backbuffer", (const NVSDK_NGX_Resource_VK*)nullptr);
+        s.params->Set("Latewarp.UIColorAlpha", (const NVSDK_NGX_Resource_VK*)nullptr);
+        s.params->Set("Latewarp.NoWarpMask", mask ? &s.resMask : (const NVSDK_NGX_Resource_VK*)nullptr);
+        s.params->Set("MotionVectors", (const NVSDK_NGX_Resource_VK*)nullptr);
+        return true;
+    }, false, &seh);
+    bool ok = seh == 0;
+    ok &= ParamSetPtr(s.params, "Latewarp.MatrixBuffer", s.lwBuffer, &seh);
+    ok &= ParamSetPtr(s.params, "Latewarp.WorldToViewMatrix", s.lwMatrices[0], &seh);
+    ok &= ParamSetPtr(s.params, "Latewarp.ViewToClipMatrix", s.lwMatrices[1], &seh);
+    ok &= ParamSetPtr(s.params, "Latewarp.PrevRenderedWorldToViewMatrix", s.lwMatrices[2], &seh);
+    ok &= ParamSetPtr(s.params, "Latewarp.PrevRenderedViewToClipMatrix", s.lwMatrices[3], &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.DepthInverted", depthInverted ? 1u : 0u, &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.EvalFlags", 0u, &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.UsePremultiplyUIAlpha", 0u, &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.IsRenderedFrame", 0u, &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.FrameID", frameId, &seh);
+    // Each input's part in use: all of it. "Depth" too, beside the add-on's "Latewarp.Depth" key.
+    for (const char* key : {"Latewarp.HudlessColor", "Latewarp.Depth", "Depth", "Latewarp.Output", "Output",
+                            "Latewarp.NoWarpMask"}) {
+        char n[96];
+        std::snprintf(n, sizeof(n), "%s.Subrect.Base.X", key);
+        ok &= ParamSetUI(s.params, n, 0u, &seh);
+        std::snprintf(n, sizeof(n), "%s.Subrect.Base.Y", key);
+        ok &= ParamSetUI(s.params, n, 0u, &seh);
+        std::snprintf(n, sizeof(n), "%s.Subrect.Width", key);
+        ok &= ParamSetUI(s.params, n, width, &seh);
+        std::snprintf(n, sizeof(n), "%s.Subrect.Height", key);
+        ok &= ParamSetUI(s.params, n, height, &seh);
+    }
+    if (!ok) {
+        Log("[latewarp] writing the evaluate block failed (seh=%#x)", seh);
+        return false;
+    }
+    NVSDK_NGX_Result r = CallEvaluateSafely(s.evaluateFeature, recordingCmd, s.features[0], s.params, &seh);
+    if (!NVSDK_NGX_SUCCEED(r)) {
+        Log("[latewarp] EvaluateFeature -> %#x seh=%#x", (uint32_t)r, seh);
+        return false;
+    }
+    return true;
+}
+
 // Teardown order per verified runner: Release -> Shutdown1 -> DestroyParameters
 // -> restore IAT -> FreeLibrary.
 void NgxTeardown(NgxSnippet& s, VkDevice device) {

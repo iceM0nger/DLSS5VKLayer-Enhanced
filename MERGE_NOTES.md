@@ -1444,3 +1444,14 @@ LatewarpProbe runs once after CreateContext when DLSSNR_LATEWARP_PROBE=1, 1920x1
 releases the feature and keeps the module loaded. Core log lines still say [mfg]. Not compiled locally (no
 MinGW). Stage 2 (evaluate with flat depth and mouse-rotated matrices) only if the probe says it works.
 
+Latewarp stage 2 (2026-12-17, after the probe said WORKS on Vulkan): shm v37 appends latewarpWant,
+mouseX16/Y16 (layer mouse thread, MouseInput::Publish, totals x16 wrapping), frameMouseX16/Y16 +
+frameMouseValid (LatewarpStamp after CountPresent on the NR path: TotalsAt(present - lead x interval)),
+mouseCursorShown, latewarpState/YawBits/MsBits. Helper: LatewarpStep after the format blit and before FG,
+on *last: yaw/pitch = atan(counts x gain / focal), focal = 960/tan(fov/2); P = LH D3D perspective (row
+vectors, row-major), drawn view = identity, target view = turned axes as columns, block = inv(P) inv(Vt) P
+and its inverse (checked numerically: +2 deg yaw at 3440 wide maps the target centre 60 px right in the
+drawn frame). Flat R32 depth cleared to 1.0, DepthInverted 0; R8 no-warp mask from warpHud* (host buffer,
+rebuilt on change). Output image same format, copied back. Skips: no stamp, cursor, no turn, > 0.6 rad;
+three refused evaluates turn it off. Not with FG. Not compiled locally (no MinGW).
+

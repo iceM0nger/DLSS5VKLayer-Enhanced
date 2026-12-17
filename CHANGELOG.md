@@ -16,6 +16,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 - **Latewarp test, stage 1.** `DLSSNR_LATEWARP_PROBE=1 dlssnr-helper start` makes the helper load your own
   `nvngx_latewarp.dll` (NVIDIA Reflex 2 Frame Warp) from the binaries folder, build it on Vulkan through
   NVIDIA's NGX core, and log `[latewarp] probe RESULT: ...`. Nothing is warped yet. The DLL is not shipped.
+- **Latewarp test, stage 2.** `DLSSNR_LATEWARP=1 dlssnr-helper start` makes the helper warp every
+  neural-rendering answer with NVIDIA Latewarp by the mouse turn since the game read the mouse for that
+  frame. Turns only (the game's camera and depth are not known: an assumed field of view, flat depth);
+  the HUD corners of Frame Warp are kept still through NVIDIA's no-warp mask. NR on, frame generation off.
+  Tuning: `DLSSNR_LATEWARP_FOV` (degrees across, default 90), `DLSSNR_LATEWARP_GAIN` (pixels per mouse
+  count at 1920 wide, default 1), `DLSSNR_LATEWARP_HUD=0`, `DLSSNR_WARP_INVERT_Y=1`. The OSD shows a
+  LATEWARP line; the helper log a `[latewarp] last 5 s` line. Shared memory protocol 37.
 
 ## [0.7.3] — 2026-12-17 — OSD with NR off, faster Frame Warp
 

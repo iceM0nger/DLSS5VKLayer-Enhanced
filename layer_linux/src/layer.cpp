@@ -2957,6 +2957,38 @@ static bool WarpCursorPause() {
     return !off && dlssnr::MouseInput::Get().CursorShown() == 1;
 }
 
+// The NVIDIA Latewarp test (stage 2): the helper warps each answer by the mouse turn since the frame's camera
+// was sampled. The helper asks for it (latewarpWant, from DLSSNR_LATEWARP=1 at its start); the layer then reads
+// the mouse, its thread keeps the running totals in the header, and every frame sent carries the totals as they
+// stood when the game read the mouse for it: this frame's present minus DLSSNR_WARP_LEAD frames.
+static void LatewarpStamp(DeviceChain* dc, SwapchainState& sc) {
+    ShmHeader* h = dc->shm.hdr;
+    if (!h) return;
+    if (h->latewarpWant.load() != 1) {
+        if (h->frameMouseValid.load()) h->frameMouseValid.store(0);
+        return;
+    }
+    dlssnr::MouseInput& mouse = dlssnr::MouseInput::Get();
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        mouse.Open();
+        // The header stays mapped for the life of the process, so the reader may write into it.
+        mouse.Publish(&h->mouseX16, &h->mouseY16);
+        Log("[latewarp] the helper asks for the mouse: %s, lead %.2f frame", mouse.Backend(), WarpLead());
+    });
+    h->mouseCursorShown.store(WarpCursorPause() ? 1u : 0u);
+    const double made = sc.warpCurMs;
+    const double frame = sc.intervalMs > 0.0 ? std::min(sc.intervalMs, 50.0) : 16.7;
+    double x = 0.0, y = 0.0;
+    if (!mouse.Usable() || made <= 0.0 || !mouse.TotalsAt(made - frame * WarpLead(), &x, &y)) {
+        h->frameMouseValid.store(0);
+        return;
+    }
+    h->frameMouseX16.store(uint32_t(int64_t(std::llround(x * 16.0))));
+    h->frameMouseY16.store(uint32_t(int64_t(std::llround(y * 16.0))));
+    h->frameMouseValid.store(1);
+}
+
 // The shift, in pixels, for a frame whose picture is that of `madeMs` (when the application presented it),
 // shown now: the mouse movement from when the game read the mouse for it until now, times the gain. False
 // when frame warp is off or cannot run; the header says why (layerWarpState).
@@ -3200,6 +3232,15 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"HOOK", dc->instance ? dc->instance->api : "VULKAN"});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
+        if (h->latewarpWant.load() == 1) {
+            const uint32_t st = h->latewarpState.load();
+            lines.push_back({"LATEWARP", st == 1   ? OsdFmt("ON  %.2f DEG  %.2f MS", double(BitsToFloat(h->latewarpYawBits.load())),
+                                                            double(BitsToFloat(h->latewarpMsBits.load())))
+                                         : st == 2 ? std::string("FAILED")
+                                         : st == 3 ? std::string("PAUSED  CURSOR")
+                                         : st == 4 ? std::string("NO MOUSE")
+                                                   : std::string("WAITING")});
+        }
         if (WarpOn(dc)) {
             const uint32_t st = h->layerWarpState.load();
             lines.push_back({"WARP", st == 2   ? std::string("NO MOUSE")
@@ -4998,6 +5039,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             const uint32_t waitCount = waitsConsumed ? 0u : pPresentInfo->waitSemaphoreCount;
             bool submittedWaits = false;
             CountPresent(dc, sc);
+            LatewarpStamp(dc, sc);  // before the frame goes to the helper
             const double tCompose = NowMs();
             sc.deferGen = mayDefer;
             sc.genLaterReq = 0;

@@ -2701,6 +2701,334 @@ static void FillResource(NVSDK_NGX_Resource_VK& r, GpuImage& img, bool rw) {
     r.Resource.ImageViewInfo.Height = img.height;
 }
 
+// ---------------------------------------------------------------------------
+// NVIDIA Latewarp test, stage 2 (DLSSNR_LATEWARP=1 at the helper's start)
+// ---------------------------------------------------------------------------
+// Each answer is warped with the user's own nvngx_latewarp.dll by the mouse turn since the game read the mouse
+// for that frame: the layer stamps the mouse totals of that moment with the frame, its mouse thread keeps the
+// newest totals in the header, and the difference is a yaw and a pitch. The game's camera is not known, so the
+// drawn camera is the identity, the target is it turned, the projection comes from an assumed field of view
+// (DLSSNR_LATEWARP_FOV, default 90 degrees across), and the depth is flat (far): a pure turn moves every pixel
+// the same way whatever its depth, so for turns that is exact. Moving sideways is not corrected.
+// The turn per mouse count comes from Frame Warp's "pixels per mouse count" (at 1920 wide), or
+// DLSSNR_LATEWARP_GAIN. The HUD corners Frame Warp keeps still go in as the no-warp mask.
+struct LatewarpRun {
+    NgxSnippet s;
+    GpuImage out, depth, mask;
+    VkBuffer maskBuf = VK_NULL_HANDLE;
+    VkDeviceMemory maskMem = VK_NULL_HANDLE;
+    void* maskMap = nullptr;
+    uint32_t w = 0, h = 0, maskKey = 0xFFFFFFFFu, frameId = 0, fails = 0;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    bool built = false, failed = false, hasMask = false;
+    double logMs = 0.0, msSum = 0.0, degMax = 0.0;
+    uint32_t n = 0, still = 0, cut = 0, paused = 0;
+};
+static LatewarpRun g_lw;
+
+static bool LatewarpWanted() {
+    static const bool v = [] {
+        const char* e = getenv("DLSSNR_LATEWARP");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
+static double LwEnv(const char* name, double def, double lo, double hi) {
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    const double v = atof(e);
+    return v >= lo && v <= hi ? v : def;
+}
+
+// Row-major 4x4, row vectors (p' = p * M), as the add-on passes them.
+static void LwMul(const float a[16], const float b[16], float o[16]) {
+    float t[16];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            float v = 0.0f;
+            for (int k = 0; k < 4; ++k) v += a[r * 4 + k] * b[k * 4 + c];
+            t[r * 4 + c] = v;
+        }
+    std::memcpy(o, t, sizeof(t));
+}
+
+static bool LwInvert(const float m[16], float o[16]) {
+    double a[4][8];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 8; ++c) a[r][c] = c < 4 ? m[r * 4 + c] : (c - 4 == r ? 1.0 : 0.0);
+    for (int c = 0; c < 4; ++c) {
+        int p = c;
+        for (int r = c + 1; r < 4; ++r)
+            if (std::fabs(a[r][c]) > std::fabs(a[p][c])) p = r;
+        if (std::fabs(a[p][c]) < 1e-12) return false;
+        if (p != c)
+            for (int k = 0; k < 8; ++k) std::swap(a[p][k], a[c][k]);
+        const double d = a[c][c];
+        for (int k = 0; k < 8; ++k) a[c][k] /= d;
+        for (int r = 0; r < 4; ++r) {
+            if (r == c) continue;
+            const double f = a[r][c];
+            for (int k = 0; k < 8; ++k) a[r][k] -= f * a[c][k];
+        }
+    }
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) o[r * 4 + c] = float(a[r][c + 4]);
+    return true;
+}
+
+// The no-warp mask from Frame Warp's HUD corners: R8, 255 inside a kept corner. Rebuilt when they change.
+static void LatewarpMask(NeuralState& ns, ShmHeader* hdr, VkCommandBuffer cb) {
+    LatewarpRun& L = g_lw;
+    const bool on = LwEnv("DLSSNR_LATEWARP_HUD", 1.0, 0.0, 1.0) != 0.0;
+    const uint32_t tl = hdr->warpHudTopLeft.load(), tr = hdr->warpHudTopRight.load();
+    const uint32_t bl = hdr->warpHudBottomLeft.load(), br = hdr->warpHudBottomRight.load();
+    const uint32_t wp = std::min(50u, std::max(1u, hdr->warpHudWidthPct.load()));
+    const uint32_t hp = std::min(50u, std::max(1u, hdr->warpHudHeightPct.load()));
+    const uint32_t key = on ? (tl | tr << 1 | bl << 2 | br << 3 | wp << 4 | hp << 12) : 0u;
+    if (key == L.maskKey) return;
+    L.maskKey = key;
+    L.hasMask = key != 0 && (tl | tr | bl | br) != 0 && L.maskMap && L.mask.image;
+    if (!L.hasMask) return;
+    auto* px = static_cast<uint8_t*>(L.maskMap);
+    std::memset(px, 0, size_t(L.w) * L.h);
+    const uint32_t cw = L.w * wp / 100, ch = L.h * hp / 100;
+    auto fill = [&](bool want, uint32_t x0, uint32_t y0) {
+        if (!want) return;
+        for (uint32_t y = y0; y < y0 + ch && y < L.h; ++y) std::memset(px + size_t(y) * L.w + x0, 255, cw);
+    };
+    fill(tl, 0, 0);
+    fill(tr, L.w - cw, 0);
+    fill(bl, 0, L.h - ch);
+    fill(br, L.w - cw, L.h - ch);
+    TransitionImage(ns.vk, cb, L.mask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {L.w, L.h, 1};
+    vkCmdCopyBufferToImage(cb, L.maskBuf, L.mask.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    Log("[latewarp] HUD mask: corners %s%s%s%s, %u%% x %u%%", tl ? "TL " : "", tr ? "TR " : "", bl ? "BL " : "",
+        br ? "BR " : "", wp, hp);
+}
+
+static void LatewarpFree(NeuralState& ns) {
+    LatewarpRun& L = g_lw;
+    for (GpuImage* img : {&L.out, &L.depth, &L.mask})
+        if (img->image) DestroyImage2D(ns.vk, *img);
+    if (L.maskBuf) vkDestroyBuffer(ns.vk.device, L.maskBuf, nullptr);
+    if (L.maskMem) vkFreeMemory(ns.vk.device, L.maskMem, nullptr);
+    L.maskBuf = VK_NULL_HANDLE;
+    L.maskMem = VK_NULL_HANDLE;
+    L.maskMap = nullptr;
+}
+
+// Builds (or rebuilds at a new size) the feature and its images. False = latewarp is off for this run.
+static bool LatewarpBuild(NeuralState& ns, uint32_t w, uint32_t h, VkFormat fmt) {
+    LatewarpRun& L = g_lw;
+    if (L.built && L.w == w && L.h == h && L.fmt == fmt) return true;
+    vkDeviceWaitIdle(ns.vk.device);
+    LatewarpFree(ns);
+    L.w = w;
+    L.h = h;
+    L.fmt = fmt;
+    L.maskKey = 0xFFFFFFFFu;
+    bool ok = CreateImage2D(ns.vk, fmt, w, h, L.out) && CreateImage2D(ns.vk, VK_FORMAT_R32_SFLOAT, w, h, L.depth);
+    if (ok && CreateImage2DUsage(ns.vk, VK_FORMAT_R8_UNORM, w, h,
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                     VK_IMAGE_USAGE_STORAGE_BIT,
+                                 L.mask)) {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = VkDeviceSize(w) * h;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        VkMemoryRequirements req{};
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        if (vkCreateBuffer(ns.vk.device, &bci, nullptr, &L.maskBuf) == VK_SUCCESS) {
+            vkGetBufferMemoryRequirements(ns.vk.device, L.maskBuf, &req);
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = FindHostMemoryType(ns.vk, req.memoryTypeBits, true);
+            if (mai.memoryTypeIndex == UINT32_MAX ||
+                vkAllocateMemory(ns.vk.device, &mai, nullptr, &L.maskMem) != VK_SUCCESS ||
+                vkBindBufferMemory(ns.vk.device, L.maskBuf, L.maskMem, 0) != VK_SUCCESS ||
+                vkMapMemory(ns.vk.device, L.maskMem, 0, VK_WHOLE_SIZE, 0, &L.maskMap) != VK_SUCCESS)
+                L.maskMap = nullptr;
+        }
+    }
+    if (!ok || !BeginCmd(ns.vk.cmdCreate)) {
+        Log("[latewarp] could not make its images at %ux%u; off for this run", w, h);
+        L.failed = true;
+        return false;
+    }
+    // The flat depth: the far plane (1.0, not inverted).
+    const VkClearColorValue farDepth{{1.0f, 0.0f, 0.0f, 0.0f}};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    TransitionImage(ns.vk, ns.vk.cmdCreate, L.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdClearColorImage(ns.vk.cmdCreate, L.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &farDepth, 1, &range);
+    TransitionImage(ns.vk, ns.vk.cmdCreate, L.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    if (L.mask.image) {
+        const VkClearColorValue zero{};
+        TransitionImage(ns.vk, ns.vk.cmdCreate, L.mask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdClearColorImage(ns.vk.cmdCreate, L.mask.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    }
+    bool made;
+    if (!L.s.snippet) {
+        L.s.snippetName = L"nvngx_latewarp.dll";
+        L.s.featureId = 15;
+        NgxTuning t{};
+        made = NgxLoadAndInit(L.s, ns.vk.instance, ns.vk.physical, ns.vk.device, w, h, ns.vk.cmdCreate, t);
+    } else {
+        NgxReleasePass(L.s, 0, ns.vk.device);
+        L.s.disabled = false;
+        made = NgxCreatePass(L.s, 0, w, h, ns.vk.cmdCreate);
+    }
+    const bool submitted = SubmitAndWait(ns.vk, ns.vk.cmdCreate);
+    L.built = made && submitted && L.s.features[0];
+    Log("[latewarp] %s at %ux%u (format %d, field of view %.0f deg, gain from %s)",
+        L.built ? "ready" : "could not be built; off for this run", w, h, int(fmt),
+        LwEnv("DLSSNR_LATEWARP_FOV", 90.0, 20.0, 170.0),
+        getenv("DLSSNR_LATEWARP_GAIN") ? "DLSSNR_LATEWARP_GAIN" : "Frame Warp's pixels per mouse count");
+    if (!L.built) L.failed = true;
+    return L.built;
+}
+
+// Warps `frame` (the finished answer, w x h) in place. Never fails the frame: anything wrong leaves it as it is.
+static void LatewarpStep(NeuralState& ns, ShmHeader* hdr, GpuImage& frame, uint32_t w, uint32_t h) {
+    LatewarpRun& L = g_lw;
+    if (L.failed) {
+        hdr->latewarpState.store(2);
+        return;
+    }
+    if (hdr->frameMouseValid.load() != 1) {
+        hdr->latewarpState.store(4);
+        return;
+    }
+    if (hdr->mouseCursorShown.load() == 1) {
+        hdr->latewarpState.store(3);
+        ++L.paused;
+        return;
+    }
+    if (!LatewarpBuild(ns, w, h, frame.format)) {
+        hdr->latewarpState.store(2);
+        return;
+    }
+    const double t0 = NowMs();
+    // The turn since the game read the mouse for this frame, in counts (the totals are x16 and wrap).
+    const double cx = double(int32_t(hdr->mouseX16.load() - hdr->frameMouseX16.load())) / 16.0;
+    const double cy = double(int32_t(hdr->mouseY16.load() - hdr->frameMouseY16.load())) / 16.0;
+    float gainBits = BitsToFloat(hdr->warpGainBits.load());
+    const double gain = LwEnv("DLSSNR_LATEWARP_GAIN", gainBits > 0.0f && gainBits <= 100.0f ? gainBits : 1.0, 0.001, 100.0);
+    const double fov = LwEnv("DLSSNR_LATEWARP_FOV", 90.0, 20.0, 170.0) * 3.14159265358979 / 180.0;
+    const double invY = LwEnv("DLSSNR_WARP_INVERT_Y", 0.0, 0.0, 1.0) != 0.0 ? -1.0 : 1.0;
+    const double focal = 960.0 / std::tan(fov * 0.5);  // pixels, at 1920 wide
+    const double yaw = std::atan(cx * gain / focal);   // right: positive
+    const double pitch = std::atan(cy * gain * invY / focal);  // down: positive
+    hdr->latewarpState.store(1);
+    hdr->latewarpYawBits.store(FloatToBits(float(yaw * 180.0 / 3.14159265358979)));
+    if (std::fabs(yaw) < 1e-5 && std::fabs(pitch) < 1e-5) {
+        ++L.still;
+        hdr->latewarpMsBits.store(FloatToBits(0.0f));
+        return;
+    }
+    if (std::hypot(yaw, pitch) > 0.6) {  // a cut or a flick: not something to warp
+        ++L.cut;
+        return;
+    }
+
+    // The camera. Left-handed view space (x right, y up, z ahead), row vectors.
+    const float xs = float(1.0 / std::tan(fov * 0.5)), ys = xs * float(w) / float(h);
+    const float zn = 0.1f, zf = 1000.0f;
+    const float proj[16] = {xs, 0, 0, 0, 0, ys, 0, 0, 0, 0, zf / (zf - zn), 1, 0, 0, -zn * zf / (zf - zn), 0};
+    const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    // The turned camera's axes in world space: yaw about up, then pitch about its right.
+    const double sy = std::sin(yaw), cyw = std::cos(yaw), sp = std::sin(pitch), cp = std::cos(pitch);
+    const double r[3] = {cyw, 0.0, -sy};
+    const double f0[3] = {sy, 0.0, cyw};
+    const double u0[3] = {0.0, 1.0, 0.0};
+    double f[3], u[3];
+    for (int i = 0; i < 3; ++i) {
+        f[i] = f0[i] * cp - u0[i] * sp;
+        u[i] = u0[i] * cp + f0[i] * sp;
+    }
+    // World to view: the axes as columns.
+    float view[16] = {};
+    for (int i = 0; i < 3; ++i) {
+        view[i * 4 + 0] = float(r[i]);
+        view[i * 4 + 1] = float(u[i]);
+        view[i * 4 + 2] = float(f[i]);
+    }
+    view[15] = 1.0f;
+    // Target clip -> drawn clip: inverse(P) * inverse(target view) * drawn view (identity) * P; and its inverse.
+    float block[32], invP[16], invV[16], m[16];
+    if (!LwInvert(proj, invP) || !LwInvert(view, invV)) return;
+    LwMul(invP, invV, m);
+    LwMul(m, proj, block);
+    if (!LwInvert(block, block + 16)) return;
+
+    VkCommandBuffer cb = ns.vk.cmdEval;
+    if (!BeginCmd(cb)) return;
+    LatewarpMask(ns, hdr, cb);
+    VkAccessFlags srcA;
+    VkPipelineStageFlags srcS;
+    SrcAccessForLayout(frame.layout, &srcA, &srcS);
+    TransitionImage(ns.vk, cb, frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srcA, VK_ACCESS_SHADER_READ_BIT, srcS,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    TransitionImage(ns.vk, cb, L.out, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    if (L.hasMask)
+        TransitionImage(ns.vk, cb, L.mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    NVSDK_NGX_Resource_VK rc{}, rd{}, ro{}, rm{};
+    FillResource(rc, frame, false);
+    FillResource(rd, L.depth, false);
+    FillResource(ro, L.out, true);
+    if (L.hasMask) FillResource(rm, L.mask, false);
+    const bool ok = NgxLatewarpEvaluate(L.s, cb, rc, rd, ro, L.hasMask ? &rm : nullptr, ident, proj, view, proj, block,
+                                        false, w, h, ++L.frameId);
+    if (ok) {
+        // The warped picture back into the answer.
+        TransitionImage(ns.vk, cb, L.out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        TransitionImage(ns.vk, cb, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkImageCopy c{};
+        c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.extent = {w, h, 1};
+        vkCmdCopyImage(cb, L.out.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frame.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    }
+    // Submitted either way: the layout changes above are recorded and must happen.
+    const bool done = SubmitAndWait(ns.vk, cb);
+    const double ms = NowMs() - t0;
+    if (!ok || !done) {
+        if (++L.fails >= 3) {
+            Log("[latewarp] evaluate refused %u times in a row; off for this run", L.fails);
+            L.failed = true;
+            hdr->latewarpState.store(2);
+        }
+        return;
+    }
+    L.fails = 0;
+    hdr->latewarpMsBits.store(FloatToBits(float(ms)));
+    ++L.n;
+    L.msSum += ms;
+    L.degMax = std::max(L.degMax, std::hypot(yaw, pitch) * 180.0 / 3.14159265358979);
+    const double now = NowMs();
+    if (L.logMs == 0.0) L.logMs = now;
+    if (now - L.logMs >= 5000.0) {
+        Log("[latewarp] last %.0f s: %u warped (avg %.2f ms, largest turn %.2f deg), %u still, %u cuts, %u paused",
+            (now - L.logMs) / 1000.0, L.n, L.n ? L.msSum / L.n : 0.0, L.degMax, L.still, L.cut, L.paused);
+        L.logMs = now;
+        L.n = L.still = L.cut = L.paused = 0;
+        L.msSum = L.degMax = 0.0;
+    }
+}
+
 // Bring the built features into line with what the header asks for.
 //
 // A retuned pass is replaced on its own -- retuning pass 2 no longer tears down passes 0 and 1 --
@@ -3691,6 +4019,22 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
         last = &ns.colorOut;
     }
 
+    // The NVIDIA Latewarp test: the finished answer turned by the mouse since its camera was sampled. Not with
+    // frame generation in this test (its history would be built from warped frames).
+    if (LatewarpWanted()) {
+        if (!MfgEnabled()) {
+            Stage("latewarp");
+            LatewarpStep(ns, shm.hdr, *last, w, h);
+        } else {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                Log("[latewarp] off while frame generation runs (this test warps NR answers without FG)");
+            }
+            shm.hdr->latewarpState.store(0);
+        }
+    }
+
     // Frame generation, between this answer and the previous one (DLSSNR_MFG=1 or fgMode 1).
     // v32: when the layer's present thread waits for them (genLater), the generated frames are made after
     // the answer has gone back (FinishLateGen), so the game is not held for them.
@@ -3971,7 +4315,13 @@ int main() {
         }
     }
     shm.hdr->helperState.store(kHelperRunning);
-    LatewarpProbe(ns);
+    if (LatewarpWanted()) {
+        Log("[latewarp] DLSSNR_LATEWARP=1: answers are warped by the mouse turn (NVIDIA Latewarp test, stage 2)");
+    } else {
+        LatewarpProbe(ns);
+    }
+    shm.hdr->latewarpState.store(0);
+    shm.hdr->latewarpWant.store(LatewarpWanted() ? 1u : 0u);
     Log("[helper] context ready, waiting for frames");
 
     uint32_t lastReq = shm.hdr->seq_resp.load();

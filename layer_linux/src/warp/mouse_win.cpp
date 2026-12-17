@@ -19,5 +19,7 @@ bool MouseInput::Between(double, double, double* dx, double* dy) const {
 double MouseInput::LastMoveMs() const { return 0.0; }
 int MouseInput::CursorShown() const { return -1; }
 uint64_t MouseInput::Events() const { return 0; }
+bool MouseInput::TotalsAt(double, double*, double*) const { return false; }
+void MouseInput::Publish(std::atomic<uint32_t>*, std::atomic<uint32_t>*) {}
 
 }  // namespace dlssnr

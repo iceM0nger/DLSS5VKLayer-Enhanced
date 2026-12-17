@@ -80,6 +80,10 @@ struct NgxSnippet {
 
     // Resource structs passed to the DLL (must outlive eval calls)
     NVSDK_NGX_Resource_VK resColor{}, resOut{}, resMV{}, resDepth{};
+    // Latewarp: the no-warp mask, and the camera block it reads at evaluate (must outlive it).
+    NVSDK_NGX_Resource_VK resMask{};
+    float lwMatrices[4][16] = {};
+    float lwBuffer[32] = {};
 
     std::wstring binDir;
 };
@@ -136,6 +140,16 @@ void NgxSetSharpness(NgxSnippet& s, float sharpness);
 // How the motion field's units are read. Written every evaluate, because it goes with the field.
 void NgxSetMotionScale(NgxSnippet& s, float scaleX, float scaleY);
 bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd);
+
+// NVIDIA Latewarp (nvngx_latewarp.dll, feature 15), the user's own copy. The camera, row-major for row
+// vectors: the drawn frame's world-to-view and view-to-clip, the target's (the turned camera), and the
+// 32-float block of target-clip-to-drawn-clip and its inverse. `mask` (may be null): red > 0 keeps the pixel.
+// Contract from the MIT reflex2-framewarp-reshade add-on. Records into recordingCmd; false = refused.
+bool NgxLatewarpEvaluate(NgxSnippet& s, VkCommandBuffer recordingCmd, const NVSDK_NGX_Resource_VK& color,
+                         const NVSDK_NGX_Resource_VK& depth, const NVSDK_NGX_Resource_VK& out,
+                         const NVSDK_NGX_Resource_VK* mask, const float drawnView[16], const float drawnProj[16],
+                         const float targetView[16], const float targetProj[16], const float block[32],
+                         bool depthInverted, uint32_t width, uint32_t height, uint32_t frameId);
 
 // Frame generation (nvngx_dlssg.dll, feature 11), driven directly: the evaluate-time block, the
 // resource block, and the snippet's own settings call made before each evaluate. From

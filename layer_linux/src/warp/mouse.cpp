@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <deque>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -49,6 +50,8 @@ struct State {
     std::deque<Sample> history;   // oldest first; about the last second
     double x = 0.0, y = 0.0;      // running totals
     double since = 0.0;           // when the reader started: the history is complete from here
+    std::atomic<uint32_t>* pubX = nullptr;  // Publish: the totals x16 also go here (under m)
+    std::atomic<uint32_t>* pubY = nullptr;
 
     void Add(double dx, double dy) {
         events.fetch_add(1, std::memory_order_relaxed);
@@ -58,6 +61,10 @@ struct State {
         history.push_back({t, x + dx, y + dy, x, y});
         x += dx;
         y += dy;
+        if (pubX && pubY) {
+            pubX->store(uint32_t(int64_t(std::llround(x * 16.0))), std::memory_order_release);
+            pubY->store(uint32_t(int64_t(std::llround(y * 16.0))), std::memory_order_release);
+        }
         // A second is plenty: no frame is shown later than that after it was made. The cap bounds a
         // 8000 Hz mouse too.
         while (!history.empty() && (history.front().t < t - 1000.0 || history.size() > 16384)) history.pop_front();
@@ -359,6 +366,24 @@ const char* MouseInput::Backend() const { return S().backend.load(); }
 double MouseInput::LastMoveMs() const { return S().lastMove.load(std::memory_order_relaxed); }
 int MouseInput::CursorShown() const { return S().cursor.load(std::memory_order_relaxed); }
 uint64_t MouseInput::Events() const { return S().events.load(std::memory_order_relaxed); }
+
+bool MouseInput::TotalsAt(double t, double* x, double* y) const {
+    const State& s = S();
+    std::lock_guard<std::mutex> lk(s.m);
+    s.At(t, x, y);
+    return t >= s.since;
+}
+
+void MouseInput::Publish(std::atomic<uint32_t>* x16, std::atomic<uint32_t>* y16) {
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.m);
+    s.pubX = x16;
+    s.pubY = y16;
+    if (x16 && y16) {
+        x16->store(uint32_t(int64_t(std::llround(s.x * 16.0))), std::memory_order_release);
+        y16->store(uint32_t(int64_t(std::llround(s.y * 16.0))), std::memory_order_release);
+    }
+}
 
 bool MouseInput::Between(double t0, double t1, double* dx, double* dy) const {
     const State& s = S();

@@ -17,6 +17,7 @@
 //
 // Native Windows has none: Raw Input is registered per process and device class, so registering it
 // here would take the mouse away from the game itself. Usable() is false there and the warp says so.
+#include <atomic>
 #include <cstdint>
 
 namespace dlssnr {
@@ -41,6 +42,11 @@ class MouseInput {
     int CursorShown() const;
     // Mouse events read so far (for the log's events per second).
     uint64_t Events() const;
+    // The running totals as they stood at t (ms, steady clock). False if the history does not reach back.
+    bool TotalsAt(double t, double* x, double* y) const;
+    // From now on every movement also writes the running totals x16 (wrapping) here, for the helper.
+    // nullptr stops it. The memory has to outlive the reader or be withdrawn first.
+    void Publish(std::atomic<uint32_t>* x16, std::atomic<uint32_t>* y16);
 
   private:
     MouseInput() = default;
