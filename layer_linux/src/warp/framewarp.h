@@ -49,6 +49,15 @@ class FrameWarpVk : public Shader_Vk {
     // (up to 8) back from the unmoved frame.
     void Record(VkCommandBuffer cb, VkImage image, int dx, int dy, const Keep* keep = nullptr, uint32_t keepCount = 0);
 
+    // The warp's GPU time, from timestamps: smoothed, and the largest since TakeMaxMs. 0 before the first
+    // finished warp, or where the device has no timestamps.
+    double GpuMs() const { return _gpuMs; }
+    double TakeMaxMs() {
+        const double m = _gpuMaxMs;
+        _gpuMaxMs = 0.0;
+        return m;
+    }
+
   private:
     bool _ready = false;
     const char* _reason = "not built";
@@ -56,7 +65,13 @@ class FrameWarpVk : public Shader_Vk {
     uint32_t _w = 0, _h = 0;
     VkImage _scratch = VK_NULL_HANDLE;
     VkDeviceMemory _scratchMem = VK_NULL_HANDLE;
-    std::vector<VkImageCopy> _regions;
+    static constexpr uint32_t kSlots = 8;
+    VkQueryPool _queries = VK_NULL_HANDLE;
+    double _tickNs = 0.0;
+    uint32_t _slot = 0;
+    bool _pending[kSlots] = {};
+    double _gpuMs = 0.0, _gpuMaxMs = 0.0;
+    void ReadTimes();
 };
 
 }  // namespace dlssnr

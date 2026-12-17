@@ -39,6 +39,8 @@ class MouseInput {
     // Whether the X cursor shows now: 1 shown (a menu), 0 hidden (the game holds the mouse for its camera),
     // -1 unknown (no X server, or no XFixes). Checked ten times a second by the reader thread.
     int CursorShown() const;
+    // Mouse events read so far (for the log's events per second).
+    uint64_t Events() const;
 
   private:
     MouseInput() = default;

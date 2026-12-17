@@ -895,6 +895,10 @@ struct SwapchainState {
     // set by whoever shows them (the present thread may still be on the last pair when the game presents).
     double warpCurMs = 0.0, warpPrevMs = 0.0;
     double warpGenPrevMs = 0.0, warpGenCurMs = 0.0;
+    // Frame warp's figures for the log, every 10 s (RecordWarp).
+    double warpLogMs = 0.0, warpCpuMs = 0.0, warpShiftSum = 0.0;
+    uint32_t warpN = 0, warpShiftMax = 0;
+    uint64_t warpEvents = 0;
 };
 
 struct DeviceChain {
@@ -3020,7 +3024,29 @@ static void RecordWarp(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, 
             if (h->warpHudBottomRight.load()) keep[nk++] = {W - kw, H - kh, kw, kh};
         }
     }
+    const double t0 = NowMs();
     sc.warp->Record(cb, image, dx, dy, keep, nk);
+    // The cost, logged every 10 seconds: how far, how long on the GPU and the CPU, and how busy the mouse is.
+    const uint32_t shift = uint32_t(std::abs(dx) + std::abs(dy));
+    sc.warpCpuMs += NowMs() - t0;
+    sc.warpShiftSum += shift;
+    sc.warpShiftMax = std::max(sc.warpShiftMax, shift);
+    ++sc.warpN;
+    const double now = NowMs();
+    if (sc.warpLogMs == 0.0) {
+        sc.warpLogMs = now;
+        sc.warpEvents = dlssnr::MouseInput::Get().Events();
+    } else if (now - sc.warpLogMs >= 10000.0) {
+        const uint64_t ev = dlssnr::MouseInput::Get().Events();
+        Log("[warp] last %.0f s: %u warps, shift avg %.0f max %u px, GPU %.2f ms (max %.2f), record %.3f ms, "
+            "mouse %.0f events/s",
+            (now - sc.warpLogMs) / 1000.0, sc.warpN, sc.warpShiftSum / sc.warpN, sc.warpShiftMax, sc.warp->GpuMs(),
+            sc.warp->TakeMaxMs(), sc.warpCpuMs / sc.warpN, double(ev - sc.warpEvents) * 1000.0 / (now - sc.warpLogMs));
+        sc.warpLogMs = now;
+        sc.warpEvents = ev;
+        sc.warpCpuMs = sc.warpShiftSum = 0.0;
+        sc.warpN = sc.warpShiftMax = 0;
+    }
 }
 
 static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
@@ -3166,8 +3192,10 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
             const uint32_t st = h->layerWarpState.load();
             lines.push_back({"WARP", st == 2   ? std::string("NO MOUSE")
                                      : st == 3 ? std::string("PAUSED  CURSOR")
-                                               : OsdFmt("ON  %.0f PX  GAIN %.2f", double(BitsToFloat(h->layerWarpPxBits.load())),
-                                                        double(BitsToFloat(h->warpGainBits.load())))});
+                                               : OsdFmt("ON  %.0f PX  GAIN %.2f  GPU %.2f MS",
+                                                        double(BitsToFloat(h->layerWarpPxBits.load())),
+                                                        double(BitsToFloat(h->warpGainBits.load())),
+                                                        sc.warp ? sc.warp->GpuMs() : 0.0)});
         }
     }
     // The hardware, in grey at the bottom: what these numbers are about.

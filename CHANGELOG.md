@@ -8,11 +8,18 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 ## [Unreleased]
 
 ### Fixed
+- **Frame Warp could drop the frame rate to 20 during fast turns.** The strip a shift uncovers was filled
+  with one copy per pixel column or row, up to about 300 small copies a frame on a fast turn. It is now
+  filled by doubling (1, 2, 4 ... lines at a time), about eight copies whatever the shift.
 - **No OSD, labels or Frame Warp on a swapchain made while neural rendering was off.** The layer set a
   new swapchain up only on the neural rendering path, so when the game made one with NR off (switching
   frame generation on does that, so does a resolution change, and a game started with NR off) the OSD
   could not be switched back on until NR was. Swapchains are now set up with NR off too. This is also the
   likely cause of games starting without the OSD and logos until NR was toggled.
+
+### Added
+- Frame Warp's cost on screen and in the log: the OSD's WARP line shows the warp's GPU time, and the layer
+  log gets a `[warp] last 10 s: ...` line with the shifts, GPU and CPU time and mouse events per second.
 
 ## [0.7.2] — 2026-12-17 — Frame Warp keeps the HUD still
 

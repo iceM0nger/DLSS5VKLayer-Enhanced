@@ -43,13 +43,15 @@ struct State {
     std::atomic<const char*> backend{"none"};
     std::atomic<bool> usable{false};
     std::atomic<double> lastMove{0.0};
-    std::atomic<int> cursor{-1};  // the X cursor: 1 visible, 0 hidden (blank), -1 unknown
+    std::atomic<int> cursor{-1};
+    std::atomic<uint64_t> events{0};  // the X cursor: 1 visible, 0 hidden (blank), -1 unknown
     mutable std::mutex m;
     std::deque<Sample> history;   // oldest first; about the last second
     double x = 0.0, y = 0.0;      // running totals
     double since = 0.0;           // when the reader started: the history is complete from here
 
     void Add(double dx, double dy) {
+        events.fetch_add(1, std::memory_order_relaxed);
         if (dx == 0.0 && dy == 0.0) return;
         const double t = Now();
         std::lock_guard<std::mutex> lk(m);
@@ -356,6 +358,7 @@ bool MouseInput::Usable() const { return S().usable.load(); }
 const char* MouseInput::Backend() const { return S().backend.load(); }
 double MouseInput::LastMoveMs() const { return S().lastMove.load(std::memory_order_relaxed); }
 int MouseInput::CursorShown() const { return S().cursor.load(std::memory_order_relaxed); }
+uint64_t MouseInput::Events() const { return S().events.load(std::memory_order_relaxed); }
 
 bool MouseInput::Between(double t0, double t1, double* dx, double* dy) const {
     const State& s = S();

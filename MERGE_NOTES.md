@@ -1421,3 +1421,12 @@ sets up the swapchain the same way (CreateResources: pool, command buffers, fenc
 before CountPresent. The same gap explains a game started with NR off having no OSD/badges until the first
 NR toggle (the ENV_MOD session-key fix covered only the saved-profile half of that).
 
+Warp cost (user: NR off, drops to 20 fps only with warp on): the strip fill was one VkImageCopy region per
+uncovered column/row (up to ~215 + 90 at 3440x1440). Now: the frame goes to GENERAL after the copy out;
+the shifted copy plus one seed column and one seed row from the scratch image, then doubling copies inside
+the frame (image -> image, GENERAL, TRANSFER barrier between steps), log2(max shift) steps. HUD corners
+after one more barrier. GPU timestamps (8-slot pool, TRANSFER after the first barrier to BOTTOM_OF_PIPE,
+read without waiting) feed FrameWarpVk::GpuMs for the OSD and a 10 s log line with shift avg/max, GPU
+avg/max, record CPU time and the mouse reader's events per second. Not measured yet whether the copies were
+the whole cause.
+
