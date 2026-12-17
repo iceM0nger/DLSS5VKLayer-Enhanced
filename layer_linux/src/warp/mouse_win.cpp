@@ -17,5 +17,6 @@ bool MouseInput::Between(double, double, double* dx, double* dy) const {
     return false;
 }
 double MouseInput::LastMoveMs() const { return 0.0; }
+int MouseInput::CursorShown() const { return -1; }
 
 }  // namespace dlssnr

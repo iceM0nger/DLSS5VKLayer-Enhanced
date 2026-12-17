@@ -2083,7 +2083,7 @@ void UpdateWarpStatus() {
                 text = "On, but the game's layer cannot read the mouse (no X server, and not in the 'input' group).";
                 break;
             case 3:
-                text = "Paused: the mouse moves a cursor (a menu).";
+                text = "Paused: the cursor shows (a menu).";
                 break;
             default:
                 text = "On. Starts with the next frame of a running game.";
@@ -3175,7 +3175,7 @@ void BuildRendering(GtkWidget* stack) {
                               "The idea of NVIDIA Reflex 2 Frame Warp, done by the layer alone: a camera turn shows up "
                               "about a frame sooner, more with frame generation (its frames are shifted too). The strip "
                               "the shift uncovers takes the edge pixels; the HUD moves with the picture; near objects "
-                              "are not corrected. Mouse only, and it pauses while the mouse moves a cursor (menus).\n"
+                              "are not corrected. Mouse only, and it pauses while the cursor shows (menus).\n"
                               "Set Pixels per mouse count below so a turn neither lags nor overshoots.");
         adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(warp->row), TRUE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(warp->row), "<b>Frame Warp</b>");

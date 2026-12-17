@@ -36,6 +36,9 @@ class MouseInput {
     bool Between(double t0, double t1, double* dx, double* dy) const;
     // When the mouse last moved (steady-clock ms), 0 never.
     double LastMoveMs() const;
+    // Whether the X cursor shows now: 1 shown (a menu), 0 hidden (the game holds the mouse for its camera),
+    // -1 unknown (no X server, or no XFixes). Checked ten times a second by the reader thread.
+    int CursorShown() const;
 
   private:
     MouseInput() = default;

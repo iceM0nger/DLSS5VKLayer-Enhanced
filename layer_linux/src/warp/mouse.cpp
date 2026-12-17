@@ -43,6 +43,7 @@ struct State {
     std::atomic<const char*> backend{"none"};
     std::atomic<bool> usable{false};
     std::atomic<double> lastMove{0.0};
+    std::atomic<int> cursor{-1};  // the X cursor: 1 visible, 0 hidden (blank), -1 unknown
     mutable std::mutex m;
     std::deque<Sample> history;   // oldest first; about the last second
     double x = 0.0, y = 0.0;      // running totals
@@ -88,7 +89,23 @@ State& S() {
 }
 
 // ── XInput2 ──
+// XFixesCursorImage as libXfixes lays it out, up to the fields read here (declared here so the build does
+// not need the XFixes headers).
+struct CursorImage {
+    short x, y;
+    unsigned short width, height;
+    unsigned short xhot, yhot;
+    unsigned long cursor_serial;
+    unsigned long* pixels;  // one ARGB pixel in each long
+};
+
 struct Xi {
+    void* xfixes = nullptr;
+    int (*fixesQueryExtension)(Display*, int*, int*) = nullptr;
+    CursorImage* (*getCursorImage)(Display*) = nullptr;
+    int (*xFree)(void*) = nullptr;
+    unsigned long lastSerial = 0;
+    int lastVisible = -1;
     void* x11 = nullptr;
     void* xi = nullptr;
     Display* dpy = nullptr;
@@ -141,13 +158,54 @@ bool OpenXi(Xi& x) {
     em.mask = mask;
     x.selectEvents(x.dpy, x.defaultRootWindow(x.dpy), &em, 1);
     x.flush(x.dpy);
+    // XFixes, for whether the cursor shows (CheckCursor). Optional.
+    x.xfixes = dlopen("libXfixes.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (x.xfixes) {
+        x.fixesQueryExtension = (int (*)(Display*, int*, int*)) dlsym(x.xfixes, "XFixesQueryExtension");
+        x.getCursorImage = (CursorImage * (*)(Display*)) dlsym(x.xfixes, "XFixesGetCursorImage");
+        x.xFree = (int (*)(void*)) dlsym(x.x11, "XFree");
+        int fe = 0, ferr = 0;
+        if (!x.fixesQueryExtension || !x.getCursorImage || !x.xFree || !x.fixesQueryExtension(x.dpy, &fe, &ferr))
+            x.getCursorImage = nullptr;
+    }
+    if (!x.getCursorImage) Log("[warp] XFixes is not there: menus cannot be told from play, the warp never pauses");
     return true;
+}
+
+// Whether the X cursor shows: a game holding the mouse for its camera hides it (Wine sets a blank cursor),
+// a menu shows it. The cursor image is the one the server shows now, whichever window it is over; only a
+// new one (its serial) is looked at pixel by pixel.
+void CheckCursor(Xi& x) {
+    if (!x.getCursorImage) return;
+    CursorImage* img = x.getCursorImage(x.dpy);
+    if (!img) return;
+    if (img->cursor_serial != x.lastSerial || x.lastVisible < 0) {
+        x.lastSerial = img->cursor_serial;
+        int visible = 0;
+        const size_t n = size_t(img->width) * img->height;
+        for (size_t i = 0; i < n && img->pixels; ++i)
+            if ((img->pixels[i] >> 24) & 0xFF) {
+                visible = 1;
+                break;
+            }
+        if (visible != x.lastVisible) Log("[warp] the cursor is %s", visible ? "shown (a menu): warp paused" : "hidden");
+        x.lastVisible = visible;
+        S().cursor.store(visible);
+    }
+    x.xFree(img);
 }
 
 void RunXi(Xi& x) {
     State& s = S();
     pollfd p{x.connectionNumber(x.dpy), POLLIN, 0};
+    double nextCursor = 0.0;
     for (;;) {
+        // Ten times a second: a menu opened shows within a frame or two of play.
+        const double now = Now();
+        if (now >= nextCursor) {
+            nextCursor = now + 100.0;
+            CheckCursor(x);
+        }
         while (x.pending(x.dpy) > 0) {
             XEvent ev;
             x.nextEvent(x.dpy, &ev);
@@ -168,7 +226,7 @@ void RunXi(Xi& x) {
             x.freeEventData(x.dpy, c);
         }
         // Waits for the next event; the timeout only lets a closed connection be noticed.
-        const int n = poll(&p, 1, 1000);
+        const int n = poll(&p, 1, 100);
         if (n < 0 && errno != EINTR) break;
         if (p.revents & (POLLERR | POLLHUP)) break;
     }
@@ -297,6 +355,7 @@ void MouseInput::Open() {
 bool MouseInput::Usable() const { return S().usable.load(); }
 const char* MouseInput::Backend() const { return S().backend.load(); }
 double MouseInput::LastMoveMs() const { return S().lastMove.load(std::memory_order_relaxed); }
+int MouseInput::CursorShown() const { return S().cursor.load(std::memory_order_relaxed); }
 
 bool MouseInput::Between(double t0, double t1, double* dx, double* dy) const {
     const State& s = S();

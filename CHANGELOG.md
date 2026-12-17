@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **Frame Warp paused during play** ("PAUSED CURSOR" on the OSD whenever the mouse moved, "ON 0 PX" only
+  while it stood still). It took a moving pointer for a menu, but many games read raw mouse input while the
+  hidden pointer still moves inside the window. It now pauses only while the cursor is actually shown
+  (XFixes), which is what tells a menu from mouse look.
+
 ## [0.7.0] — 2026-12-17 — Frame Warp (experimental)
 
 ### Added

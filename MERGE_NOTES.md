@@ -1398,3 +1398,11 @@ MIT). The layer has none of that, so this is VR timewarp's simple form; no code 
 - Window: Rendering -> EXPERIMENTAL section (bold Frame Warp switch, gain, status), key row 9.
 - Checked here: g++ -fsyntax-only on layer.cpp, warp/*.cpp, gui_gtk/main.cpp, tools/shmctl.cpp. The Windows
   layer could not be checked (no MinGW in this shell); the release workflow builds it.
+
+Fix (same day, after the user's first test, FG off, NR on): the pointer-movement cursor check fired in
+mouse look -- games reading raw input with a hidden, merely clipped pointer let it roam the window under
+Wine. Replaced: the reader thread asks XFixesGetCursorImage ten times a second (poll timeout 100 ms; pixels
+scanned only for a new cursor_serial) and stores shown/hidden; the warp pauses while the cursor has any
+non-transparent pixel. libXfixes is dlopened and its struct declared locally (no header needed). The
+SwapchainState pointer fields and WarpCursorCheck are gone.
+

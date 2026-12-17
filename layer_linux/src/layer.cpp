@@ -895,10 +895,6 @@ struct SwapchainState {
     // set by whoever shows them (the present thread may still be on the last pair when the game presents).
     double warpCurMs = 0.0, warpPrevMs = 0.0;
     double warpGenPrevMs = 0.0, warpGenCurMs = 0.0;
-    // A cursor on screen (a menu) rather than a camera: the pointer over the window moves with the mouse.
-    double warpPtrMs = 0.0, warpPausedUntilMs = 0.0;
-    int warpPtrX = 0, warpPtrY = 0;
-    bool warpPtrValid = false;
 };
 
 struct DeviceChain {
@@ -2932,41 +2928,17 @@ static double WarpLead() {
     return v;
 }
 
-// A cursor on screen -- a menu, the map, an inventory -- rather than a camera turn: the mouse then moves the
-// pointer over the game's window, and shifting the picture would only shake the menu. A game that holds the
-// mouse for its camera keeps the pointer still (or puts it back in the middle every frame), so over a
-// sixth of a second the pointer has moved by about as much as the mouse in a menu and hardly at all in
-// play. Looked at on the game's thread, at most every 150 ms; paused for 400 ms when it says cursor.
-// DLSSNR_WARP_CURSOR=0 turns the check off. Not possible under winewayland (no window the layer can ask).
-static void WarpCursorCheck(DeviceChain* dc, SwapchainState& sc, double now) {
+// A cursor on screen -- a menu, the map, an inventory -- rather than a camera turn: shifting the picture would
+// only shake the menu. A game that holds the mouse for its camera hides the cursor (Wine gives it a blank one),
+// a menu shows it, so the warp pauses while the X cursor shows (MouseInput::CursorShown, XFixes). Whether the
+// pointer moves says nothing: games that read raw input often let the hidden pointer roam the window.
+// DLSSNR_WARP_CURSOR=0 turns the check off. Without X (evdev only, winewayland) it never pauses.
+static bool WarpCursorPause() {
     static const bool off = [] {
         const char* e = getenv("DLSSNR_WARP_CURSOR");
         return e && e[0] == '0';
     }();
-    if (off || !WarpOn(dc) || sc.window.kind == dlssnr::WindowKind::None) return;
-    if (now - sc.warpPtrMs < 150.0) return;
-    const dlssnr::MouseInput& mouse = dlssnr::MouseInput::Get();
-    if (!mouse.Usable()) return;
-    const dlssnr::PointerState p = dlssnr::QueryPointer(sc.window);
-    const double since = sc.warpPtrMs;
-    sc.warpPtrMs = now;
-    if (!p.valid || !p.inside) {
-        sc.warpPtrValid = false;
-        return;
-    }
-    if (sc.warpPtrValid && since > 0.0 && now - since < 1000.0) {
-        double mx = 0.0, my = 0.0;
-        mouse.Between(since, now, &mx, &my);
-        const double raw = std::fabs(mx) + std::fabs(my);
-        const double moved = double(std::abs(p.x - sc.warpPtrX) + std::abs(p.y - sc.warpPtrY));
-        if (raw >= 20.0 && moved >= 0.4 * raw) {
-            if (sc.warpPausedUntilMs < now) Log("[warp] the mouse moves a cursor: paused while it does");
-            sc.warpPausedUntilMs = now + 400.0;
-        }
-    }
-    sc.warpPtrX = p.x;
-    sc.warpPtrY = p.y;
-    sc.warpPtrValid = true;
+    return !off && dlssnr::MouseInput::Get().CursorShown() == 1;
 }
 
 // The shift, in pixels, for a frame whose picture is that of `madeMs` (when the application presented it),
@@ -2987,7 +2959,7 @@ static bool WarpShiftFor(DeviceChain* dc, SwapchainState& sc, double madeMs, int
         return false;
     }
     const double now = NowMs();
-    if (sc.warpPausedUntilMs > now) {
+    if (WarpCursorPause()) {
         h->layerWarpState.store(3);
         return false;
     }
@@ -3040,7 +3012,6 @@ static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
     const double now = NowMs();
     sc.warpPrevMs = sc.warpCurMs;
     sc.warpCurMs = now;
-    WarpCursorCheck(dc, sc, now);
     if (sc.lastRealMs > 0.0) {
         const double dt = now - sc.lastRealMs;
         // The pacing hold is half this interval; measured with the hold in it, the interval would grow
