@@ -58,7 +58,7 @@ FrameWarpVk::~FrameWarpVk() {
     if (_scratchMem) _vk->vkFreeMemory(_device, _scratchMem, nullptr);
 }
 
-void FrameWarpVk::Record(VkCommandBuffer cb, VkImage image, int dx, int dy) {
+void FrameWarpVk::Record(VkCommandBuffer cb, VkImage image, int dx, int dy, const Keep* keep, uint32_t keepCount) {
     if (!_ready || !cb || !image) return;
     dx = std::max(-MaxX(), std::min(MaxX(), dx));
     dy = std::max(-MaxY(), std::min(MaxY(), dy));
@@ -137,6 +137,31 @@ void FrameWarpVk::Record(VkCommandBuffer cb, VkImage image, int dx, int dy) {
                               nullptr, 2, b);
     _vk->vkCmdCopyImage(cb, _scratch, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         uint32_t(_regions.size()), _regions.data());
+
+    // The HUD corners, back from the unmoved frame. A copy of its own, after a barrier: these land on pixels
+    // the copy above wrote, and regions of one copy may not overlap.
+    VkImageCopy kept[8];
+    uint32_t nk = 0;
+    for (uint32_t i = 0; keep && i < keepCount && nk < 8; ++i) {
+        const int x0 = std::max(0, keep[i].x), y0 = std::max(0, keep[i].y);
+        const int x1 = std::min(W, keep[i].x + keep[i].w), y1 = std::min(H, keep[i].y + keep[i].h);
+        if (x1 <= x0 || y1 <= y0) continue;
+        VkImageCopy k{};
+        k.srcSubresource = k.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        k.srcOffset = k.dstOffset = {x0, y0, 0};
+        k.extent = {uint32_t(x1 - x0), uint32_t(y1 - y0), 1};
+        kept[nk++] = k;
+    }
+    if (nk) {
+        VkImageMemoryBarrier w = b[0];
+        w.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        w.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        w.oldLayout = w.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        _vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                  nullptr, 1, &w);
+        _vk->vkCmdCopyImage(cb, _scratch, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nk, kept);
+    }
 
     b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

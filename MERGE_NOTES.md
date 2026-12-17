@@ -1406,3 +1406,10 @@ scanned only for a new cursor_serial) and stores shown/hidden; the warp pauses w
 non-transparent pixel. libXfixes is dlopened and its struct declared locally (no header needed). The
 SwapchainState pointer fields and WarpCursorCheck are gone.
 
+Keep HUD still (after the user's Atomic Heart screenshots, 108 px shift at 39 fps with the HUD moving in
+every corner): SHM v36 appends warpHudTopLeft/TopRight/BottomLeft/BottomRight and warpHudWidthPct/HeightPct
+(defaults TR, BL, BR, 14 x 16). FrameWarpVk::Record takes up to 8 Keep rects and copies them from the
+unmoved scratch image in a second vkCmdCopyImage after a TRANSFER write->write barrier (regions of one copy
+may not overlap). RecordWarp builds the rects from the header. Window: four switches and two sizes in
+EXPERIMENTAL.
+

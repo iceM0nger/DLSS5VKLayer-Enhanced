@@ -91,6 +91,12 @@ inline const SettingEntry kSettings[] = {
     {"set_frame_warp", &ShmHeader::warpOn, false, false},
     {"set_frame_warp_key", &ShmHeader::warpKey, false, false},
     {"set_frame_warp_gain", &ShmHeader::warpGainBits, true, false},
+    {"set_frame_warp_hud_top_left", &ShmHeader::warpHudTopLeft, false, false},
+    {"set_frame_warp_hud_top_right", &ShmHeader::warpHudTopRight, false, false},
+    {"set_frame_warp_hud_bottom_left", &ShmHeader::warpHudBottomLeft, false, false},
+    {"set_frame_warp_hud_bottom_right", &ShmHeader::warpHudBottomRight, false, false},
+    {"set_frame_warp_hud_width", &ShmHeader::warpHudWidthPct, false, false},
+    {"set_frame_warp_hud_height", &ShmHeader::warpHudHeightPct, false, false},
 };
 
 struct PassSettingEntry {

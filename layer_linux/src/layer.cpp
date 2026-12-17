@@ -3005,7 +3005,22 @@ static void RecordWarp(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, 
         Log("[warp] frame warp on %ux%u, mouse through %s, lead %.2f frame", sc.width, sc.height,
             dlssnr::MouseInput::Get().Backend(), WarpLead());
     }
-    sc.warp->Record(cb, image, dx, dy);
+    // The game's HUD corners stay where they are (the window's Keep HUD still).
+    dlssnr::FrameWarpVk::Keep keep[4];
+    uint32_t nk = 0;
+    if (const ShmHeader* h = dc->shm.hdr) {
+        const uint32_t wp = std::min<uint32_t>(50, h->warpHudWidthPct.load());
+        const uint32_t hp = std::min<uint32_t>(50, h->warpHudHeightPct.load());
+        const int kw = int(sc.width * wp / 100), kh = int(sc.height * hp / 100);
+        const int W = int(sc.width), H = int(sc.height);
+        if (kw > 0 && kh > 0) {
+            if (h->warpHudTopLeft.load()) keep[nk++] = {0, 0, kw, kh};
+            if (h->warpHudTopRight.load()) keep[nk++] = {W - kw, 0, kw, kh};
+            if (h->warpHudBottomLeft.load()) keep[nk++] = {0, H - kh, kw, kh};
+            if (h->warpHudBottomRight.load()) keep[nk++] = {W - kw, H - kh, kw, kh};
+        }
+    }
+    sc.warp->Record(cb, image, dx, dy, keep, nk);
 }
 
 static void CountPresent(DeviceChain* dc, SwapchainState& sc) {

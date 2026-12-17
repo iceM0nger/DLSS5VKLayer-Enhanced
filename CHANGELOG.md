@@ -7,6 +7,15 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Frame Warp: Keep HUD still.** The warp shifts the finished frame, so the game's HUD moved with it.
+  Chosen corners of the frame are now put back unmoved after the shift: one switch per corner (top right,
+  bottom left and bottom right on by default) and the corners' width and height in percent (14% x 16%).
+  The scene inside a kept corner does not move either, so a turn shows a seam at its edge. The gun and hands
+  still move with the picture: the game draws them as part of the scene. Saved as
+  `set_frame_warp_hud_top_left` / `_top_right` / `_bottom_left` / `_bottom_right` / `_width` / `_height`.
+  The shared memory is now v36: restart the helper, window and games after updating.
+
 ## [0.7.1] — 2026-12-17 — Frame Warp works during play
 
 ### Fixed

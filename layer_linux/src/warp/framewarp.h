@@ -38,9 +38,16 @@ class FrameWarpVk : public Shader_Vk {
     int MaxX() const { return int(_w / 16); }
     int MaxY() const { return int(_h / 16); }
 
+    // A part of the frame put back unmoved after the shift: the game's HUD (it is in the frame, so the shift
+    // moves it too). Pixels of the frame; clipped to it.
+    struct Keep {
+        int x, y, w, h;
+    };
+
     // Moves the picture in `image` (PRESENT_SRC_KHR, left there) by (dx, dy) pixels: positive moves it
-    // right and down. Clamped to MaxX / MaxY. Nothing is recorded for (0, 0).
-    void Record(VkCommandBuffer cb, VkImage image, int dx, int dy);
+    // right and down. Clamped to MaxX / MaxY. Nothing is recorded for (0, 0). Then copies each of `keep`
+    // (up to 8) back from the unmoved frame.
+    void Record(VkCommandBuffer cb, VkImage image, int dx, int dy, const Keep* keep = nullptr, uint32_t keepCount = 0);
 
   private:
     bool _ready = false;

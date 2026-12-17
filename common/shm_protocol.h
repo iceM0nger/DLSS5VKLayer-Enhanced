@@ -65,7 +65,8 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // for streaming apps).
 // v35: frame warp (warpOn, warpKey, warpGainBits, layerWarp*): every frame shifted by the mouse movement
 // since it was made, just before it is shown.
-static constexpr uint32_t kShmVersion = 35;
+// v36: frame warp's HUD corners (warpHud*): corners put back unmoved, so the game's HUD stays still.
+static constexpr uint32_t kShmVersion = 36;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -738,6 +739,17 @@ struct ShmHeader {
     std::atomic<uint32_t> warpGainBits;
     std::atomic<uint32_t> layerWarpState;
     std::atomic<uint32_t> layerWarpPxBits;
+
+    // v36: frame warp moves the game's HUD with the picture (the layer only gets the finished frame), so
+    // these corners of the frame are copied back unmoved after the shift. One switch per corner (top left,
+    // top right, bottom left, bottom right; saved), and each corner's size in percent of the frame's
+    // width and height (saved). Defaults: top right, bottom left and bottom right on, 14% x 16%.
+    std::atomic<uint32_t> warpHudTopLeft;
+    std::atomic<uint32_t> warpHudTopRight;
+    std::atomic<uint32_t> warpHudBottomLeft;
+    std::atomic<uint32_t> warpHudBottomRight;
+    std::atomic<uint32_t> warpHudWidthPct;
+    std::atomic<uint32_t> warpHudHeightPct;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -753,7 +765,9 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2192, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2216, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, warpHudHeightPct) == 2212, "layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, warpHudTopLeft) == 2192, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerWarpPxBits) == 2188, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, warpOn) == 2172, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, layerStream) == 2168, "layout changed -- bump kShmVersion");
@@ -950,6 +964,11 @@ inline void ShmInitDefaults(ShmHeader* h) {
     h->passUpKey.store(103);       // KEY_UP
     h->passDownKey.store(108);     // KEY_DOWN
     h->warpGainBits.store(FloatToBits(1.0f));
+    h->warpHudTopRight.store(1);
+    h->warpHudBottomLeft.store(1);
+    h->warpHudBottomRight.store(1);
+    h->warpHudWidthPct.store(14);
+    h->warpHudHeightPct.store(16);
     h->autoMask.store(1);
     h->intensityBits.store(FloatToBits(1.0f));
     h->localToneBits.store(FloatToBits(1.0f));

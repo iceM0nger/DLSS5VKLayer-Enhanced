@@ -3186,6 +3186,21 @@ void BuildRendering(GtkWidget* stack) {
                                "if the picture jumps ahead and settles back when you stop, lower it; if it still "
                                "lags, raise it. Saved with the game's profile.");
         LinuxOnlyRow(gain->row);
+        // The game's HUD is in the frame, so the shift moves it too: these corners are put back unmoved.
+        static const char* kHudHelp =
+            "Keep HUD still: this corner of the frame is put back unmoved after the shift, so the game's HUD "
+            "there does not shake.\nThe scene inside the corner does not move either, so a turn shows a seam at "
+            "its edge. Size the corners with the two rows below.";
+        const std::pair<const char*, Field> corners[] = {
+            {"Keep HUD still: top left", &ShmHeader::warpHudTopLeft},
+            {"Keep HUD still: top right", &ShmHeader::warpHudTopRight},
+            {"Keep HUD still: bottom left", &ShmHeader::warpHudBottomLeft},
+            {"Keep HUD still: bottom right", &ShmHeader::warpHudBottomRight}};
+        for (const auto& c : corners) LinuxOnlyRow(AddBool(s, c.first, c.second, kHudHelp)->row);
+        LinuxOnlyRow(AddInt(s, "HUD corner width (%)", &ShmHeader::warpHudWidthPct, 1, 50,
+                            "How wide each kept corner is, in percent of the frame's width.")->row);
+        LinuxOnlyRow(AddInt(s, "HUD corner height (%)", &ShmHeader::warpHudHeightPct, 1, 50,
+                            "How tall each kept corner is, in percent of the frame's height.")->row);
         g_warpStatusRow = ActionRow(s, "Status");
         UpdateWarpStatus();
     }
