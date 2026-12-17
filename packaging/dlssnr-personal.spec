@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.6.2}
+%{!?dlssnr_version: %global dlssnr_version 0.7.0}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.7.0-1
+- Frame Warp (experimental): each frame shifted by the mouse movement since it was made.
+
 * Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.6.2-1
 - OSD: a HOOK line with the game's API (Vulkan, DX12, DX11, DX10, DX9).
 

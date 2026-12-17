@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-17 — Frame Warp (experimental)
+
 ### Added
 - **Frame Warp (EXPERIMENTAL)**, the idea of NVIDIA Reflex 2 Frame Warp done by the layer alone. Just before
   each frame is shown, real or generated, the layer shifts it by the mouse movement that came after the
