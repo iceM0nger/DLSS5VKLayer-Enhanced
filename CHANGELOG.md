@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-17 — Frame Warp keeps the HUD still
+
 ### Added
 - **Frame Warp: Keep HUD still.** The warp shifts the finished frame, so the game's HUD moved with it.
   Chosen corners of the frame are now put back unmoved after the shift: one switch per corner (top right,

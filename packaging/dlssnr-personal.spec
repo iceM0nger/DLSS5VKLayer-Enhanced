@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.7.1}
+%{!?dlssnr_version: %global dlssnr_version 0.7.2}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -87,6 +87,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.7.2-1
+- Frame Warp: Keep HUD still (chosen corners stay unmoved).
+
 * Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.7.1-1
 - Frame Warp no longer pauses during camera turns: it pauses only while the cursor shows.
 
