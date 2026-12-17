@@ -1365,3 +1365,10 @@ D3D proxy, all frame work in the helper (one Vulkan copy of the composition, no 
 - Bootstrapping: the first zip is the next release's; install it by hand once (unzip, run install.ps1),
   then updates come through the window.
 
+## OSD HOOK line (2026-12-17)
+
+`InstanceChain::api` set in vkCreateInstance next to `translator`: engine "vkd3d*" -> DX12, "DXVK*" ->
+`DxvkApi()` (d3d11.dll > d3d10core/d3d10_1 > d3d9 in /proc/self/maps or GetModuleHandleA; DX11 when none
+found), else VULKAN. OsdLines adds {"HOOK", dc->instance->api} before MODE. Native DX12 games on Windows
+(the dxgi.dll proxy) have no layer OSD yet, so they never reach this line.
+

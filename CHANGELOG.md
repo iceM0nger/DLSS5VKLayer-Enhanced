@@ -7,6 +7,12 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **OSD: a HOOK line** says what the game draws with: `VULKAN`, `DX12 (VKD3D-PROTON)`, or for DXVK
+  games `DX11 (DXVK)`, `DX10 (DXVK)` or `DX9 (DXVK)`. vkd3d-proton and DXVK are told apart by the engine
+  name of their Vulkan instance, and DXVK's DirectX version by the d3d DLL the game loaded
+  (`/proc/self/maps` under Wine, the loaded modules on Windows).
+
 ## [0.6.1] — 2026-12-16 — Updates on Windows
 
 ### Added

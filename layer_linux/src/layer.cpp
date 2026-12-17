@@ -736,6 +736,9 @@ struct InstanceChain {
     // On native Windows such a game crashed at start (GPU lost on its first frame) whenever an asleep
     // layer gave its swapchain the spare image for frame generation, so it gets one only once awake.
     bool translator = false;
+    // What the game draws with, for the OSD's HOOK line: VULKAN, or the DirectX version a translator turns
+    // into Vulkan (vkd3d-proton: DX12; DXVK: DX11, DX10 or DX9, by the d3d DLL the game loaded).
+    const char* api = "VULKAN";
 
     // The instance-level entry points the composition needs, resolved once. Kept here rather than on
     // the device chain because this is where the VkInstance handle is in scope.
@@ -1602,6 +1605,36 @@ static int strncasecmp_portable(const char* a, const char* b, size_t n) {
     return 0;
 }
 
+
+// DXVK makes the same Vulkan instance for D3D9, D3D10 and D3D11; the d3d DLL the game loaded tells which.
+// By then it is loaded: DXVK makes its instance when the game makes its D3D device.
+static const char* DxvkApi() {
+#ifdef _WIN32
+    if (GetModuleHandleA("d3d11.dll")) return "DX11 (DXVK)";
+    if (GetModuleHandleA("d3d10core.dll") || GetModuleHandleA("d3d10_1.dll")) return "DX10 (DXVK)";
+    if (GetModuleHandleA("d3d9.dll")) return "DX9 (DXVK)";
+#else
+    // Wine maps a game's PE DLLs from their files, so they show in /proc/self/maps.
+    bool d11 = false, d10 = false, d9 = false;
+    if (FILE* f = fopen("/proc/self/maps", "r")) {
+        char line[1024];
+        while (fgets(line, sizeof line, f)) {
+            const char* slash = strrchr(line, '/');
+            if (!slash) continue;
+            const char* n = slash + 1;
+            if (!strncasecmp(n, "d3d11.dll", 9)) d11 = true;
+            else if (!strncasecmp(n, "d3d10core.dll", 13) || !strncasecmp(n, "d3d10_1.dll", 11)) d10 = true;
+            else if (!strncasecmp(n, "d3d9.dll", 8)) d9 = true;
+        }
+        fclose(f);
+    }
+    if (d11) return "DX11 (DXVK)";
+    if (d10) return "DX10 (DXVK)";
+    if (d9) return "DX9 (DXVK)";
+#endif
+    return "DX11 (DXVK)";  // DXVK's usual case when the DLL could not be told
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator,
     VkInstance* pInstance) {
@@ -1630,6 +1663,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_CreateInstance(
     if (pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->pEngineName) {
         const char* e = pCreateInfo->pApplicationInfo->pEngineName;
         chain.translator = !strncasecmp_portable(e, "vkd3d", 5) || !strncasecmp_portable(e, "DXVK", 4);
+        if (!strncasecmp_portable(e, "vkd3d", 5)) chain.api = "DX12 (VKD3D-PROTON)";
+        else if (chain.translator) chain.api = DxvkApi();
         if (chain.translator) g_anyTranslator.store(true);
         if (chain.translator) dlssnr::LogAlways("[layer] instance from engine \"%s\": a vkd3d-proton/DXVK game", e);
     }
@@ -2977,6 +3012,7 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
                                    ? OsdFmt("ON  MODEL %.1f MS", double(BitsToFloat(h->helperEvalMsBits.load())))
                                    : std::string("OFF")});
         const uint32_t fgShown = h->fgCap.load() && h->fgMode.load() > h->fgCap.load() ? h->fgCap.load() : h->fgMode.load();
+        lines.push_back({"HOOK", dc->instance ? dc->instance->api : "VULKAN"});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
     }
