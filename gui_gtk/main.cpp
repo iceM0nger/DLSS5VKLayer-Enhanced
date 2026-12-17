@@ -317,6 +317,7 @@ struct App {
     GtkWidget* compareRightKeyRow = nullptr;
     GtkWidget* passUpKeyRow = nullptr;
     GtkWidget* passDownKeyRow = nullptr;
+    GtkWidget* warpKeyRow = nullptr;
     GtkWidget* autoInjectRow = nullptr;
     GtkWidget* autoInjectSettingsRow = nullptr;  // the same switch in Settings, beside the helper's autostart
     GtkWidget* injectStateRow = nullptr;
@@ -1607,7 +1608,7 @@ const char* SectionIcon(const std::string& title) {
         {"Save the current settings", "document-save"}, {"Saved profiles", "document-open"},
         {"Setup", "preferences-system"}, {"Streaming window", "video-display"},
         {"System tray and startup", "view-more"}, {"Updates", "software-update-available"},
-        {"Window Identity", "view-reveal"}};
+        {"Window Identity", "view-reveal"}, {"EXPERIMENTAL", "applications-science"}};
     const auto it = kIcons.find(title);
     return it == kIcons.end() ? nullptr : it->second;
 }
@@ -2066,6 +2067,30 @@ gboolean OnGraphFrame(GtkWidget* graph, GdkFrameClock*, gpointer) {
 
 // ── frame generation: what this card and this monitor can show ──
 GtkWidget* g_fgFitRow = nullptr;
+GtkWidget* g_warpStatusRow = nullptr;  // frame warp: what the layer says it is doing
+
+void UpdateWarpStatus() {
+    if (!g_warpStatusRow || !A.hdr) return;
+    std::string text;
+    if (!A.hdr->warpOn.load()) {
+        text = "Off.";
+    } else {
+        switch (A.hdr->layerWarpState.load()) {
+            case 1:
+                text = Fmt("Warping: the last frame moved %.0f px.", double(BitsToFloat(A.hdr->layerWarpPxBits.load())));
+                break;
+            case 2:
+                text = "On, but the game's layer cannot read the mouse (no X server, and not in the 'input' group).";
+                break;
+            case 3:
+                text = "Paused: the mouse moves a cursor (a menu).";
+                break;
+            default:
+                text = "On. Starts with the next frame of a running game.";
+        }
+    }
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(g_warpStatusRow), text.c_str());
+}
 
 // The most generated frames per real one the card's frame generation supports: RTX 50 (Blackwell,
 // device ids 0x2B00-0x2FFF) multi-frame generation goes to 6x, RTX 40 (Ada, 0x2600-0x2AFF) to 2x.
@@ -2267,6 +2292,7 @@ void SamplePerf() {
     SetText(P.statsLabel, count ? Fmt("min %.0f   avg %.0f   max %.0f", lo, sum / double(count), hi) : std::string("—"));
     gtk_widget_queue_draw(P.graph);
     UpdateFrameGenFit();
+    UpdateWarpStatus();
     UpdatePacing();
 }
 
@@ -3141,6 +3167,29 @@ void BuildRendering(GtkWidget* stack) {
         UpdateFrameGenFit();
     }
     {
+        Section s = AddSection(page, "EXPERIMENTAL", "red",
+                               "New features that are still being tried out. Off by default; expect rough edges.");
+        Bound* warp = AddBool(s, "Frame Warp",
+                              &ShmHeader::warpOn,
+                              "Shifts every frame by the mouse movement since it was made, just before it is shown.\n"
+                              "The idea of NVIDIA Reflex 2 Frame Warp, done by the layer alone: a camera turn shows up "
+                              "about a frame sooner, more with frame generation (its frames are shifted too). The strip "
+                              "the shift uncovers takes the edge pixels; the HUD moves with the picture; near objects "
+                              "are not corrected. Mouse only, and it pauses while the mouse moves a cursor (menus).\n"
+                              "Set Pixels per mouse count below so a turn neither lags nor overshoots.");
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(warp->row), TRUE);
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(warp->row), "<b>Frame Warp</b>");
+        LinuxOnlyRow(warp->row);
+        Bound* gain = AddFloat(s, "Pixels per mouse count", &ShmHeader::warpGainBits, 0.05, 20.0, 0.05,
+                               "How far the picture moves for one count of the mouse, at 1920 pixels wide.\n"
+                               "Depends on the game's mouse sensitivity and field of view. Turn slowly past an edge: "
+                               "if the picture jumps ahead and settles back when you stop, lower it; if it still "
+                               "lags, raise it. Saved with the game's profile.");
+        LinuxOnlyRow(gain->row);
+        g_warpStatusRow = ActionRow(s, "Status");
+        UpdateWarpStatus();
+    }
+    {
         Section s = AddSection(page, "Cost", "orange", "How much the model costs, and how its time is spent.");
         AddBool(s, "Run the model alongside the frame", &ShmHeader::pipeline,
                 "Experimental, and the biggest lever on frame rate: the game no longer waits for the model.\n"
@@ -3245,7 +3294,8 @@ void BuildComposition(GtkWidget* page) {
 GtkWidget* g_keyCapture = nullptr;  // the button waiting for a key, or nullptr
 
 Field KeyField(intptr_t which) {
-    return which == 8   ? &ShmHeader::passDownKey
+    return which == 9   ? &ShmHeader::warpKey
+           : which == 8 ? &ShmHeader::passDownKey
            : which == 7 ? &ShmHeader::passUpKey
            : which == 6 ? &ShmHeader::compareRightKey
            : which == 5 ? &ShmHeader::compareLeftKey
@@ -3277,6 +3327,7 @@ void ReloadToggleKey() {
     ReloadKeyRow(A.compareRightKeyRow, A.hdr->compareRightKey.load());
     ReloadKeyRow(A.passUpKeyRow, A.hdr->passUpKey.load());
     ReloadKeyRow(A.passDownKeyRow, A.hdr->passDownKey.load());
+    ReloadKeyRow(A.warpKeyRow, A.hdr->warpKey.load());
 }
 
 void StoreKey(GtkWidget* btn, uint32_t code) {
@@ -3782,6 +3833,11 @@ void BuildInspect(GtkWidget* stack) {
                                 7, A.hdr ? A.hdr->passUpKey.load() : 0u);
         A.passDownKeyRow = KeyRow(s, "Compare: one pass fewer", "The same, one pass fewer (not below 1).",
                                   8, A.hdr ? A.hdr->passDownKey.load() : 0u);
+        A.warpKeyRow = KeyRow(s, "Frame warp key",
+                              "Switches frame warp (Rendering, EXPERIMENTAL) on and off, with a FRAME WARP label.\n"
+                              "Same rules as the toggle key. Use a different key for each.",
+                              9, A.hdr ? A.hdr->warpKey.load() : 0u);
+        LinuxOnlyRow(A.warpKeyRow);
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());

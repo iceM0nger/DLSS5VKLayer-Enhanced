@@ -36,6 +36,8 @@
 #include "osd/sysstats.h"
 #include "hotkey.h"
 #include "pointer.h"
+#include "warp/framewarp.h"
+#include "warp/mouse.h"
 
 #include <cmath>
 #include "vk_table.h"
@@ -884,6 +886,19 @@ struct SwapchainState {
     double osdGameFps = 0.0, osdGenFps = 0.0;
     float p99Ms = 0.0f;   // the slowest 1% of the gaps, as last measured
     float p999Ms = 0.0f;  // the slowest 0.1%
+
+    // Frame warp (warp/framewarp.h), built when first used.
+    std::unique_ptr<dlssnr::FrameWarpVk> warp;
+    bool warpOff = false;
+    // When the application presented its last two frames: a frame's picture is that of its present,
+    // less the lead (WarpShiftFor). warpGen*: the pair the generated frames now being shown lie between,
+    // set by whoever shows them (the present thread may still be on the last pair when the game presents).
+    double warpCurMs = 0.0, warpPrevMs = 0.0;
+    double warpGenPrevMs = 0.0, warpGenCurMs = 0.0;
+    // A cursor on screen (a menu) rather than a camera: the pointer over the window moves with the mouse.
+    double warpPtrMs = 0.0, warpPausedUntilMs = 0.0;
+    int warpPtrX = 0, warpPtrY = 0;
+    bool warpPtrValid = false;
 };
 
 struct DeviceChain {
@@ -974,6 +989,7 @@ struct DeviceChain {
         VkImage real = VK_NULL_HANDLE;
         uint32_t total = 0;          // generated frames
         uint32_t genReq = 0;         // v32: the request whose generated frames the thread waits for
+        double warpCurMs = 0.0, warpPrevMs = 0.0;  // frame warp: this present's and the one before (CountPresent)
         // What the game's present carried, copied (see CopyPresentChain).
         VkStructureType idType{};
         uint64_t presentId = 0;
@@ -1233,6 +1249,16 @@ static uint32_t FgKey(const ShmHeader* hdr) {
     return hdr ? hdr->fgKey.load() : 0u;
 }
 
+// The frame warp key: DLSSNR_WARP_KEY, else the header.
+static uint32_t WarpKey(const ShmHeader* hdr) {
+    static const uint32_t fromEnv = [] {
+        const char* v = getenv("DLSSNR_WARP_KEY");
+        return v && *v ? dlssnr::KeyCodeFromName(v) : 0u;
+    }();
+    if (fromEnv) return fromEnv;
+    return hdr ? hdr->warpKey.load() : 0u;
+}
+
 // The auto-inject key (wake / sleep): DLSSNR_INJECT_KEY, else the header.
 static uint32_t InjectKey(const ShmHeader* hdr) {
     static const uint32_t fromEnv = [] {
@@ -1431,6 +1457,17 @@ static void PollHotkeys(DeviceChain* dc) {
         else
             Log("[hotkey] %s -> frame generation %ux", dlssnr::KeyNameFromCode(fkey), lastOn + 1);
         ShowLabel(on ? dlssnr::BadgeKind::FgOff : dlssnr::BadgeKind::FgOn);
+    }
+
+    // Frame warp: on <-> off, as the window's switch, with a FRAME WARP label.
+    const uint32_t wkey = WarpKey(h);
+    if (wkey && wkey != key && wkey != ckey && wkey != okey && wkey != fkey && g_hotkeys.Pressed(wkey)) {
+        const bool on = h->warpOn.load() != 0;
+        h->warpOn.store(on ? 0u : 1u);
+        h->controlSeq.fetch_add(1);
+        g_labelText = on ? "FRAME WARP OFF" : "FRAME WARP ON";
+        Log("[hotkey] %s -> frame warp %s", dlssnr::KeyNameFromCode(wkey), on ? "off" : "on");
+        ShowLabel(dlssnr::BadgeKind::Passes);
     }
 }
 
@@ -1724,8 +1761,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL Hook_EnumeratePhysicalDevices(
 // Device hooks
 // ---------------------------------------------------------------------------
 // The in-game keys' labels (and the OSD), declared here for the idle repaint too.
+// warpMadeMs: frame warp on the real frame too, whose picture is that of this time (0: the swapchain's last
+// present, CountPresent); below 0 none (the repaint).
 static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed,
-                            int only = 0);
+                            int only = 0, double warpMadeMs = -1.0);
 
 // Both declared here for the idle repaint, which draws a frame the application did not ask for.
 static bool ProcessPresent(DeviceChain* dc, SwapchainState& sc, VkQueue queue,
@@ -2474,6 +2513,7 @@ static VKAPI_ATTR void VKAPI_CALL Hook_DestroySwapchainKHR(VkDevice device,
         SwapchainState& sc = it->second;
         sc.badge.reset();
         sc.osd.reset();
+        sc.warp.reset();
         for (auto& label : sc.labels) label.reset();
         for (VkFence f : sc.labelFence)
             if (f) dc->vkDestroyFence(device, f, nullptr);
@@ -2878,8 +2918,129 @@ static void StreamCap(DeviceChain* dc, SwapchainState& sc, double now) {
     Log("[mfg] streaming at %.1f fps on a %.0f Hz display: frame generation up to %ux", base, hz, cap + 1);
 }
 
+// ── Frame warp (warp/framewarp.h) ──
+static bool WarpOn(DeviceChain* dc) { return dc->shm.hdr && dc->shm.hdr->warpOn.load() != 0; }
+
+// How far back from its present a frame's picture was made, in frames: the game read the mouse for it
+// about one frame before it presented it. DLSSNR_WARP_LEAD (0 to 3) changes it.
+static double WarpLead() {
+    static const double v = [] {
+        const char* e = getenv("DLSSNR_WARP_LEAD");
+        const double f = e && *e ? std::atof(e) : 1.0;
+        return f >= 0.0 && f <= 3.0 ? f : 1.0;
+    }();
+    return v;
+}
+
+// A cursor on screen -- a menu, the map, an inventory -- rather than a camera turn: the mouse then moves the
+// pointer over the game's window, and shifting the picture would only shake the menu. A game that holds the
+// mouse for its camera keeps the pointer still (or puts it back in the middle every frame), so over a
+// sixth of a second the pointer has moved by about as much as the mouse in a menu and hardly at all in
+// play. Looked at on the game's thread, at most every 150 ms; paused for 400 ms when it says cursor.
+// DLSSNR_WARP_CURSOR=0 turns the check off. Not possible under winewayland (no window the layer can ask).
+static void WarpCursorCheck(DeviceChain* dc, SwapchainState& sc, double now) {
+    static const bool off = [] {
+        const char* e = getenv("DLSSNR_WARP_CURSOR");
+        return e && e[0] == '0';
+    }();
+    if (off || !WarpOn(dc) || sc.window.kind == dlssnr::WindowKind::None) return;
+    if (now - sc.warpPtrMs < 150.0) return;
+    const dlssnr::MouseInput& mouse = dlssnr::MouseInput::Get();
+    if (!mouse.Usable()) return;
+    const dlssnr::PointerState p = dlssnr::QueryPointer(sc.window);
+    const double since = sc.warpPtrMs;
+    sc.warpPtrMs = now;
+    if (!p.valid || !p.inside) {
+        sc.warpPtrValid = false;
+        return;
+    }
+    if (sc.warpPtrValid && since > 0.0 && now - since < 1000.0) {
+        double mx = 0.0, my = 0.0;
+        mouse.Between(since, now, &mx, &my);
+        const double raw = std::fabs(mx) + std::fabs(my);
+        const double moved = double(std::abs(p.x - sc.warpPtrX) + std::abs(p.y - sc.warpPtrY));
+        if (raw >= 20.0 && moved >= 0.4 * raw) {
+            if (sc.warpPausedUntilMs < now) Log("[warp] the mouse moves a cursor: paused while it does");
+            sc.warpPausedUntilMs = now + 400.0;
+        }
+    }
+    sc.warpPtrX = p.x;
+    sc.warpPtrY = p.y;
+    sc.warpPtrValid = true;
+}
+
+// The shift, in pixels, for a frame whose picture is that of `madeMs` (when the application presented it),
+// shown now: the mouse movement from when the game read the mouse for it until now, times the gain. False
+// when frame warp is off or cannot run; the header says why (layerWarpState).
+static bool WarpShiftFor(DeviceChain* dc, SwapchainState& sc, double madeMs, int* dx, int* dy) {
+    *dx = *dy = 0;
+    ShmHeader* h = dc->shm.hdr;
+    if (!h) return false;
+    if (!h->warpOn.load() || sc.warpOff || madeMs <= 0.0) {
+        if (!h->warpOn.load() && h->layerWarpState.load() != 0) h->layerWarpState.store(0);
+        return false;
+    }
+    dlssnr::MouseInput& mouse = dlssnr::MouseInput::Get();
+    mouse.Open();
+    if (!mouse.Usable()) {
+        h->layerWarpState.store(2);
+        return false;
+    }
+    const double now = NowMs();
+    if (sc.warpPausedUntilMs > now) {
+        h->layerWarpState.store(3);
+        return false;
+    }
+    h->layerWarpState.store(1);
+    const double frame = sc.intervalMs > 0.0 ? std::min(sc.intervalMs, 50.0) : 16.7;
+    const double from = madeMs - frame * WarpLead();
+    if (now - from > 250.0) return false;  // a pause, a loading screen: not a frame of a turn
+    double mx = 0.0, my = 0.0;
+    mouse.Between(from, now, &mx, &my);
+    float gain = BitsToFloat(h->warpGainBits.load());
+    if (!(gain > 0.0f && gain <= 100.0f)) gain = 1.0f;
+    static const double invertY = [] {
+        const char* e = getenv("DLSSNR_WARP_INVERT_Y");
+        return e && e[0] == '1' ? -1.0 : 1.0;
+    }();
+    // The mouse to the right turns the camera right, and the picture moves left; down, and it moves up.
+    const double g = double(gain) * double(sc.width) / 1920.0;
+    const double fx = -mx * g, fy = -my * g * invertY;
+    *dx = int(std::lround(fx));
+    *dy = int(std::lround(fy));
+    h->layerWarpPxBits.store(FloatToBits(float(std::sqrt(fx * fx + fy * fy))));
+    return true;
+}
+
+// Frame warp on `image` (in PRESENT_SRC_KHR, left there), into `cb`, before the overlays: the OSD and the
+// labels stay where they are.
+static void RecordWarp(DeviceChain* dc, SwapchainState& sc, VkCommandBuffer cb, VkImage image, double madeMs) {
+    int dx = 0, dy = 0;
+    if (!WarpShiftFor(dc, sc, madeMs, &dx, &dy)) return;
+    if (!sc.warp) {
+        if (!dc->instance) {
+            sc.warpOff = true;
+            return;
+        }
+        sc.warp = std::make_unique<dlssnr::FrameWarpVk>(&dc->table, &dc->instance->table, dc->self, dc->physical,
+                                                        sc.format, sc.width, sc.height);
+        if (!sc.warp->Usable()) {
+            Log("[warp] unavailable on this swapchain: %s", sc.warp->Reason());
+            sc.warp.reset();
+            sc.warpOff = true;
+            return;
+        }
+        Log("[warp] frame warp on %ux%u, mouse through %s, lead %.2f frame", sc.width, sc.height,
+            dlssnr::MouseInput::Get().Backend(), WarpLead());
+    }
+    sc.warp->Record(cb, image, dx, dy);
+}
+
 static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
     const double now = NowMs();
+    sc.warpPrevMs = sc.warpCurMs;
+    sc.warpCurMs = now;
+    WarpCursorCheck(dc, sc, now);
     if (sc.lastRealMs > 0.0) {
         const double dt = now - sc.lastRealMs;
         // The pacing hold is half this interval; measured with the hold in it, the interval would grow
@@ -3015,6 +3176,13 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"HOOK", dc->instance ? dc->instance->api : "VULKAN"});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
+        if (h->warpOn.load()) {
+            const uint32_t st = h->layerWarpState.load();
+            lines.push_back({"WARP", st == 2   ? std::string("NO MOUSE")
+                                     : st == 3 ? std::string("PAUSED  CURSOR")
+                                               : OsdFmt("ON  %.0f PX  GAIN %.2f", double(BitsToFloat(h->layerWarpPxBits.load())),
+                                                        double(BitsToFloat(h->warpGainBits.load())))});
+        }
     }
     // The hardware, in grey at the bottom: what these numbers are about.
     if (r.namesReady.load(std::memory_order_acquire)) {
@@ -3103,11 +3271,13 @@ static float ToggleFade(double now) {
 // it came out newer than on the generated frames shown before it, and the OSD swapped between the two
 // every frame.
 static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoKHR* pi, bool* waitsConsumed,
-                            int only) {
+                            int only, double warpMadeMs) {
     const float fade = only == 2 ? 0.0f : ToggleFade(NowMs());
-    // The OSD rides this submit too: it goes on every presented frame, composed or not.
+    // The OSD rides this submit too: it goes on every presented frame, composed or not. So does frame warp,
+    // first, so the OSD and the labels stay put.
     const bool osd = only != 1 && OsdShown(dc);
-    if (fade <= 0.0f && !osd) return;
+    const bool warp = only != 1 && warpMadeMs >= 0.0 && WarpOn(dc);
+    if (fade <= 0.0f && !osd && !warp) return;
     VkDevice d = dc->self;
     for (uint32_t i = 0; i < pi->swapchainCount; ++i) {
         auto sit = dc->swapchains.find(pi->pSwapchains[i]);
@@ -3115,10 +3285,11 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         SwapchainState& sc = sit->second;
         if (!sc.ready || sc.passThrough || !sc.pool || pi->pImageIndices[i] >= sc.images.size()) continue;
         if (!IsPrimary(d, pi->pSwapchains[i])) continue;
-        if (HdrOverlaySkipped(sc)) return;
+        const bool noOverlay = HdrOverlaySkipped(sc);
+        if (noOverlay && !warp) return;
 
         dlssnr::BadgeVk* labelToDraw = nullptr;
-        if (fade > 0.0f && !sc.labelsOff) {
+        if (fade > 0.0f && !sc.labelsOff && !noOverlay) {
             std::unique_ptr<dlssnr::BadgeVk>& label = sc.labels[uint32_t(g_labelKind)];
             // The Passes label says a number, so it is rebuilt when the number changes.
             if (label && g_labelKind == dlssnr::BadgeKind::Passes && label->Hint() != g_labelText) label.reset();
@@ -3135,7 +3306,7 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
             }
             labelToDraw = label.get();
         }
-        if (!labelToDraw && !(osd && !sc.osdOff)) return;
+        if (!labelToDraw && !(osd && !sc.osdOff) && !warp) return;
         if (!sc.labelCb[0]) {
             VkCommandBufferAllocateInfo ai{};
             ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -3169,6 +3340,7 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (dc->vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return;
         dlssnr::GpuMark(cb, "overlay submit: start");
+        if (warp) RecordWarp(dc, sc, cb, sc.images[pi->pImageIndices[i]], warpMadeMs > 0.0 ? warpMadeMs : sc.warpCurMs);
         if (labelToDraw) {
             labelToDraw->SetHdrMode(OverlayHdrMode(sc));
             labelToDraw->Record(cb, sc.images[pi->pImageIndices[i]], fade);
@@ -3997,6 +4169,12 @@ static double PresentGenerated(DeviceChain* dc, SwapchainState& sc, VkQueue queu
     }
     // The same overlays the real frame carries, or they blink at the real frame rate: the "active"
     // badge while it shows, and an in-game key's label while it fades.
+    // Frame warp: the generated frame's picture lies between the two real ones, at its share of the way.
+    if (sc.warpGenCurMs > 0.0 && sc.warpGenPrevMs > 0.0 && sc.warpGenCurMs > sc.warpGenPrevMs) {
+        const double share = double(slot + 1) / double(std::max<uint32_t>(parts, slot + 2));
+        RecordWarp(dc, sc, sc.genCb, sc.images[index],
+                   sc.warpGenPrevMs + share * (sc.warpGenCurMs - sc.warpGenPrevMs));
+    }
     RecordBadge(dc, sc, sc.genCb, sc.images[index]);
     {
         const float fade = ToggleFade(NowMs());
@@ -4252,6 +4430,8 @@ static void PresentThreadMain(DeviceChain* dc) {
         {
             std::lock_guard<std::mutex> lk(dc->lock);
             sc.genPrepared = 0;  // nothing left from a set that ended early
+            sc.warpGenPrevMs = job.warpPrevMs;
+            sc.warpGenCurMs = job.warpCurMs;
         }
         for (uint32_t k = 0; k < job.total; ++k) {
             if (k > 0 && next > 0.0) SleepUntilMs(next);
@@ -4296,7 +4476,7 @@ static void PresentThreadMain(DeviceChain* dc) {
             opi.pSwapchains = &job.swapchain;
             opi.pImageIndices = &job.imageIndex;
             bool noWaits = true;
-            DrawToggleLabel(dc, job.queue, &opi, &noWaits, 2);
+            DrawToggleLabel(dc, job.queue, &opi, &noWaits, 2, job.warpCurMs);
         }
         const double holdFrom = NowMs();
         if (next > 0.0) SleepUntilMs(next);
@@ -4668,6 +4848,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
     // the thread has, so it waits for all of it. Left out of the measured frame interval, like the old hold.
     DeviceChain::PresentJob asyncJob;
     bool asyncQueued = false;
+    bool labelAtPresent = false;  // the labels, the OSD and frame warp go on just before the real present
     const bool mayDefer = AsyncPresentEnabled() && pPresentInfo->swapchainCount == 1 && LayerEnabled() &&
                           !dc->inert && FrameGenWanted(dc) && CopyPresentChain(pPresentInfo, asyncJob);
     VkResult asyncPrev = VK_SUCCESS;
@@ -4725,7 +4906,7 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                 if (sit != dc->swapchains.end() && !sit->second.passThrough) CountPresent(dc, sit->second);
             }
             // The toggle key's "OFF" label may still be fading out, and the OSD may be shown.
-            DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed);
+            DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, 0, 0.0);
             if (!waitsConsumed) return dc->vkQueuePresentKHR(queue, pPresentInfo);
             VkPresentInfoKHR pi = *pPresentInfo;
             pi.waitSemaphoreCount = 0;
@@ -4788,6 +4969,8 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                 asyncJob.real = sc.images[pPresentInfo->pImageIndices[i]];
                 asyncJob.total = 0;  // the thread learns it with the frames
                 asyncJob.genReq = sc.genLaterReq;
+                asyncJob.warpCurMs = sc.warpCurMs;
+                asyncJob.warpPrevMs = sc.warpPrevMs;
                 asyncQueued = true;
                 static std::once_flag said;
                 std::call_once(said, [&] {
@@ -4801,6 +4984,8 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                 extraFromMs = NowMs();
                 bool shown = false;
                 const uint32_t total = sc.genCount;
+                sc.warpGenPrevMs = sc.warpPrevMs;
+                sc.warpGenCurMs = sc.warpCurMs;
                 holdUntilMs = PresentGenerated(dc, sc, queue, pPresentInfo->pSwapchains[i],
                                                sc.images[pPresentInfo->pImageIndices[i]], 0, total + 1, &shown);
                 // 3x-6x: the rest go out from the pacing wait below, each after its step.
@@ -4842,7 +5027,8 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
                     (unsigned long long)dc->framesPassedThrough);
             }
         }
-        DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, asyncQueued ? 1 : 0);
+        if (asyncQueued) DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, 1);
+        else labelAtPresent = true;
     }
 
     if (asyncQueued) {
@@ -4909,6 +5095,9 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
         dc->lastExtraMs += WaitPresentJob(dc, true);
         if (had) lk.lock();
     }
+    // The labels, the OSD and frame warp on the real frame: last, after any generated frames and the hold,
+    // so frame warp takes the newest mouse movement and never goes back behind a generated frame's.
+    if (labelAtPresent && lk.owns_lock()) DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, 0, 0.0);
     Stage(g_stPresent, "driver present of the real frame");
     // pNext is carried through untouched: present ids, present timing and the rest belong to the
     // caller and none of them are about semaphores.

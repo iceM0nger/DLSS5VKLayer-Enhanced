@@ -1372,3 +1372,29 @@ D3D proxy, all frame work in the helper (one Vulkan copy of the composition, no 
 found), else VULKAN. OsdLines adds {"HOOK", dc->instance->api} before MODE. Native DX12 games on Windows
 (the dxgi.dll proxy) have no layer OSD yet, so they never reach this line.
 
+## Frame warp, experimental (2026-12-17, written, not built or run yet)
+
+Reflex 2 Frame Warp needs NVIDIA's `nvngx_latewarp.dll` (D3D12 only, not redistributable) plus the game's
+camera and depth, as the open-source references show (skuza-oss/vodka, GPL-3.0; chasmlol's ReShade add-on,
+MIT). The layer has none of that, so this is VR timewarp's simple form; no code was taken from either.
+
+- `warp/mouse.{h,cpp}`: a detached reader thread on its own X connection, XI_RawMotion on the root window
+  (raw_values axes 0/1), else evdev mice (REL_X/REL_Y, rescanned every 5 s). Running totals with a 1 s
+  history stamped with steady_clock ms; `Between(t0, t1)`. Pins the layer (RTLD_NODELETE) while it runs.
+  `mouse_win.cpp` is a stub: Raw Input registration is per process and would take the game's mouse.
+- `warp/framewarp.{h,cpp}`: copies only. Frame -> scratch image (same format), back with an offset; the
+  uncovered columns/rows each copy the edge column/row (one region per pixel line, at most 1/16 of the size
+  each way). PRESENT_SRC before and after.
+- `layer.cpp`: CountPresent stamps warpCurMs/warpPrevMs (and runs the cursor check). A frame's picture is
+  taken as of its present minus `DLSSNR_WARP_LEAD` (default 1) frame intervals; the shift is
+  -(mouse counts since then) x gain x width/1920 (`DLSSNR_WARP_INVERT_Y=1` flips y). Generated frame `slot`
+  of `parts` sits at (slot+1)/parts between the two real presents (`warpGen*`, carried in PresentJob for
+  the present thread). The real frame is warped in DrawToggleLabel's overlay submit, before the labels and
+  OSD; on the in-sync path that submit now runs just before the real present (after the generated frames
+  and the hold), so a warp never goes back behind a generated frame's. Cursor check: QueryPointer on the
+  game's window every 150 ms; pointer moved >= 40% of >= 20 raw counts -> paused 400 ms
+  (`DLSSNR_WARP_CURSOR=0` off). Key `DLSSNR_WARP_KEY` / warpKey, label via the Passes badge text.
+- SHM v35 appends warpOn, warpKey, warpGainBits (default 1.0), layerWarpState, layerWarpPxBits.
+- Window: Rendering -> EXPERIMENTAL section (bold Frame Warp switch, gain, status), key row 9.
+- Checked here: g++ -fsyntax-only on layer.cpp, warp/*.cpp, gui_gtk/main.cpp, tools/shmctl.cpp. The Windows
+  layer could not be checked (no MinGW in this shell); the release workflow builds it.

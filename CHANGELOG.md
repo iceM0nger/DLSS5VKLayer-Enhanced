@@ -7,6 +7,19 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Added
+- **Frame Warp (EXPERIMENTAL)**, the idea of NVIDIA Reflex 2 Frame Warp done by the layer alone. Just before
+  each frame is shown, real or generated, the layer shifts it by the mouse movement that came after the
+  game read the mouse for it, so a camera turn shows up sooner (about a frame, more with frame generation).
+  The strip the shift uncovers takes the edge pixels; the HUD moves with the picture; near objects, roll and
+  walking are not corrected. Mouse only (XInput2 raw motion, or evdev with the 'input' group); it pauses
+  while the mouse moves a cursor (menus). Linux and Proton games; not native Windows games.
+  Rendering page → new **EXPERIMENTAL** section: the bold **Frame Warp** switch (off by default),
+  **Pixels per mouse count** (tune it per game so a turn neither lags nor overshoots) and a status line.
+  In-game: an optional **Frame warp key** (In-game key section) with a FRAME WARP ON / OFF label, and an
+  OSD **WARP** line while it is on. Saved as `set_frame_warp`, `set_frame_warp_gain`, `set_frame_warp_key`.
+  The shared memory is now v35: restart the helper, window and games after updating.
+
 ## [0.6.2] — 2026-12-17 — OSD shows the hook
 
 ### Added

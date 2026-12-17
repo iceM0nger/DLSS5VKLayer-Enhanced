@@ -10,6 +10,8 @@ layer_sources = files(
   'src/motion/globalmotion_vk.cpp',
   'src/badge/badge_vk.cpp',
   'src/osd/osd_vk.cpp',
+  'src/warp/framewarp.cpp',
+  'src/warp/mouse.cpp',
 )
 
 layer_inc = include_directories('src', '../standalone_runner/third_party')

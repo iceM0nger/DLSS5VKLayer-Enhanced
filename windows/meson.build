@@ -61,6 +61,8 @@ if get_option('windows_layer')
     '../layer_linux/src/motion/globalmotion_vk.cpp',
     '../layer_linux/src/badge/badge_vk.cpp',
     '../layer_linux/src/osd/osd_vk.cpp',
+    '../layer_linux/src/warp/framewarp.cpp',
+    '../layer_linux/src/warp/mouse_win.cpp',
   )
 
   shared_library('VkLayer_NV_dlssnr', layer_win_sources,
