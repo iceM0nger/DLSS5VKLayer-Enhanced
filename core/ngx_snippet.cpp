@@ -201,6 +201,22 @@ static void RegisterPeRange(const char* name, HMODULE mod) {
     RegisterModuleRange(name, (uintptr_t)mod, nt->OptionalHeader.SizeOfImage);
 }
 
+// NVIDIA Latewarp (Reflex 2 Frame Warp), nvngx_latewarp.dll: NGX feature 15. Not shipped; only the user's
+// own copy in the binaries folder is used. Its create contract, from the MIT reflex2-framewarp-reshade
+// add-on (which calls it on D3D12): the output size, nothing else.
+static constexpr unsigned int kFeatureLatewarp = 15;
+
+// Built through NGX's real core (_nvngx.dll), like frame generation, rather than by the snippet alone.
+static bool ViaCore(const NgxSnippet& s) { return s.featureId == 11 || s.featureId == kFeatureLatewarp; }
+
+static void ApplyLatewarpContract(NgxSnippet& s, uint32_t width, uint32_t height) {
+    if (!s.params) return;
+    DWORD seh = 0;
+    bool ok = ParamSetUI(s.params, "Latewarp.Output.Width", width, &seh);
+    ok &= ParamSetUI(s.params, "Latewarp.Output.Height", height, &seh);
+    Log("[latewarp] create contract %ux%u %s (seh=%#x)", width, height, ok ? "written" : "FAILED", seh);
+}
+
 // ---------------------------------------------------------------------------
 // Load + init (everything up to and including CreateFeature(18))
 // ---------------------------------------------------------------------------
@@ -264,7 +280,7 @@ bool NgxLoadAndInit(NgxSnippet& s, VkInstance instance, VkPhysicalDevice pd, VkD
     // Frame generation: the driver's real core, not the loader stub. binaries\nvngx.dll is the small stub
     // whose job is to find _nvngx.dll, and there is none beside it there; Proton puts the driver's
     // _nvngx.dll in the prefix's system32, which is the copy DLSS in games runs on.
-    if (s.featureId == 11) {
+    if (ViaCore(s)) {
         wchar_t sys[MAX_PATH] = {};
         GetSystemDirectoryW(sys, MAX_PATH);
         const std::wstring real = std::wstring(sys) + L"\\_nvngx.dll";
@@ -313,7 +329,7 @@ bool NgxLoadAndInit(NgxSnippet& s, VkInstance instance, VkPhysicalDevice pd, VkD
         // the device come vkGetInstanceProcAddr, vkGetDeviceProcAddr, the feature info (search paths and
         // a log callback) and the API version. Missing, they are whatever the registers held, and the
         // core answered PlatformError every time. The denoiser never needed the core and keeps its path.
-        if (s.featureId == 11) {
+        if (ViaCore(s)) {
             // The shapes, read off _nvngx.dll's own entry code (which stack slots each export reads, and
             // the feature-info pointer -- always last -- read first):
             //   Init_ProjectID_Ext: projectId, engine, engineVer, path, instance, pd, device,
@@ -453,6 +469,7 @@ bool NgxLoadAndInit(NgxSnippet& s, VkInstance instance, VkPhysicalDevice pd, VkD
         NgxSetDlssgEval(s, true, 1);
         Log("[mfg] contract written at init for %ux%u", width, height);
     }
+    if (s.featureId == kFeatureLatewarp) ApplyLatewarpContract(s, width, height);
 
     // Create parameters (extracted_pipeline_notes.md section 4).
     DWORD seh = 0;
@@ -535,7 +552,7 @@ bool NgxLoadAndInit(NgxSnippet& s, VkInstance instance, VkPhysicalDevice pd, VkD
     // NGX's core normally does this right after init (PopulateParameters), and under Proton the core
     // does not come up (PlatformError), so nobody did -- a likely reason frame generation refused to be
     // created before reading a single key. The denoiser has never needed it.
-    if (s.featureId == 11) {
+    if (ViaCore(s)) {
         auto populate = reinterpret_cast<NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter*)>(
             GetProcAddress(s.snippet, "NVSDK_NGX_VULKAN_PopulateParameters_Impl"));
         const size_t before = s.ownParams ? static_cast<OwnParam*>(s.params)->m.size() : 0;
@@ -686,11 +703,12 @@ bool NgxCreatePass(NgxSnippet& s, uint32_t pass, uint32_t width, uint32_t height
         ApplyDlssgContract(s, width, height);
         NgxSetDlssgEval(s, true, 1);
     }
+    if (s.featureId == kFeatureLatewarp) ApplyLatewarpContract(s, width, height);
 
     DWORD seh = 0;
     const auto t0 = std::chrono::steady_clock::now();
     NVSDK_NGX_Result createResult = NVSDK_NGX_Result_Fail;
-    if (s.featureId == 11) {
+    if (ViaCore(s)) {
         // Frame generation: try each way of creating it and log every answer, so one run says which
         // the snippet accepts. CreateFeature1 (with the device) is what the SDK's helper uses.
         Log("[mfg] create: CreateFeature1=%p CreateFeature=%p device=%p cmd=%p", (void*)s.createFeature1,

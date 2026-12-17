@@ -12,6 +12,11 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   with a FROZEN tag, and the layer ignores the setting, so a game profile saved with it on does not warp.
   The code stays; `DLSSNR_WARP_TEST=1` in a game's environment brings it back for testing.
 
+### Added
+- **Latewarp test, stage 1.** `DLSSNR_LATEWARP_PROBE=1 dlssnr-helper start` makes the helper load your own
+  `nvngx_latewarp.dll` (NVIDIA Reflex 2 Frame Warp) from the binaries folder, build it on Vulkan through
+  NVIDIA's NGX core, and log `[latewarp] probe RESULT: ...`. Nothing is warped yet. The DLL is not shipped.
+
 ## [0.7.3] — 2026-12-17 — OSD with NR off, faster Frame Warp
 
 ### Fixed

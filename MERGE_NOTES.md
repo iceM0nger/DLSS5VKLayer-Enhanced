@@ -1436,3 +1436,11 @@ DLSSNR_WARP_TEST=1) gates WarpOn, the warp key and the OSD WARP line. GUI: Froze
 and the key row with a FROZEN tag; ReloadOne shows the warpOn switch off. The shm fields and settings
 stay, so profiles keep their values and unfreezing needs no protocol change.
 
+Latewarp stage 1 (2026-12-17): NgxSnippet already serves any snippet; latewarp is feature 15 (from the MIT
+reflex2-framewarp-reshade add-on, which uses D3D12). ViaCore(s) (features 11 and 15) now picks the driver's
+_nvngx.dll, the ProjectID core init, PopulateParameters and the core-first create tries that frame
+generation uses. ApplyLatewarpContract writes Latewarp.Output.Width/Height at init and create. Helper:
+LatewarpProbe runs once after CreateContext when DLSSNR_LATEWARP_PROBE=1, 1920x1080, logs a RESULT line,
+releases the feature and keeps the module loaded. Core log lines still say [mfg]. Not compiled locally (no
+MinGW). Stage 2 (evaluate with flat depth and mouse-rotated matrices) only if the probe says it works.
+

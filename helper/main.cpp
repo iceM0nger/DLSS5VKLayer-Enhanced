@@ -3844,6 +3844,34 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
 
 void StartDxBridge();  // dx_bridge.cpp: frames from the dxgi.dll proxy in DX12 games
 
+// DLSSNR_LATEWARP_PROBE=1 (stage 1 of the latewarp test): once the helper's Vulkan device is up, load the
+// user's own nvngx_latewarp.dll from the binaries folder, build NVIDIA Latewarp (feature 15) through NGX's
+// core on Vulkan, log what every step answered, and release it. Nothing is warped; it only says whether the
+// DLL works on Vulkan here. Never runs unless asked, and the DLL is never shipped.
+static void LatewarpProbe(NeuralState& ns) {
+    const char* v = getenv("DLSSNR_LATEWARP_PROBE");
+    if (!v || v[0] != '1') return;
+    static NgxSnippet lw;  // kept for the process: unloading NGX's core again is not safe
+    lw.snippetName = L"nvngx_latewarp.dll";
+    lw.featureId = 15;
+    const uint32_t w = 1920, h = 1080;
+    Log("[latewarp] probe: building NVIDIA Latewarp (feature 15) on Vulkan at %ux%u", w, h);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!BeginCmd(ns.vk.cmdCreate)) {
+        Log("[latewarp] probe: could not begin a command buffer");
+        return;
+    }
+    NgxTuning t{};
+    const bool ok = NgxLoadAndInit(lw, ns.vk.instance, ns.vk.physical, ns.vk.device, w, h, ns.vk.cmdCreate, t);
+    const bool submitted = SubmitAndWait(ns.vk, ns.vk.cmdCreate);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const bool built = ok && submitted && lw.features[0];
+    Log("[latewarp] probe RESULT: %s (loaded=%d core=%d created=%d submitted=%d, %.0f ms)",
+        built ? "WORKS on Vulkan" : "does NOT work on Vulkan", lw.snippet != nullptr, lw.coreReady ? 1 : 0,
+        lw.features[0] != nullptr, submitted ? 1 : 0, ms);
+    if (lw.features[0]) NgxReleasePass(lw, 0, ns.vk.device);
+}
+
 int main() {
     // Wine delivers OutputDebugString through a debug-print exception. Install the
     // filter before the first log call so that exception can never reach an older or
@@ -3943,6 +3971,7 @@ int main() {
         }
     }
     shm.hdr->helperState.store(kHelperRunning);
+    LatewarpProbe(ns);
     Log("[helper] context ready, waiting for frames");
 
     uint32_t lastReq = shm.hdr->seq_resp.load();
