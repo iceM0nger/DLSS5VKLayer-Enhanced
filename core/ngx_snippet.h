@@ -145,6 +145,9 @@ bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd)
 // vectors: the drawn frame's world-to-view and view-to-clip, the target's (the turned camera), and the
 // 32-float block of target-clip-to-drawn-clip and its inverse. `mask` (may be null): red > 0 keeps the pixel.
 // Contract from the MIT reflex2-framewarp-reshade add-on. Records into recordingCmd; false = refused.
+// Whether a file is in the binaries folder the snippets load from (nvngx_latewarp.dll, the user's own copy).
+bool NgxBinaryPresent(const wchar_t* name);
+
 bool NgxLatewarpEvaluate(NgxSnippet& s, VkCommandBuffer recordingCmd, const NVSDK_NGX_Resource_VK& color,
                          const NVSDK_NGX_Resource_VK& depth, const NVSDK_NGX_Resource_VK& out,
                          const NVSDK_NGX_Resource_VK* mask, const float drawnView[16], const float drawnProj[16],

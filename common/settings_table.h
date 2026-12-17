@@ -90,7 +90,10 @@ inline const SettingEntry kSettings[] = {
     {"set_pass_down_key", &ShmHeader::passDownKey, false, false},
     {"set_frame_warp", &ShmHeader::warpOn, false, false},
     {"set_frame_warp_key", &ShmHeader::warpKey, false, false},
-    {"set_frame_warp_gain", &ShmHeader::warpGainBits, true, false},
+    // Frame warp is NVIDIA latewarp since 0.8.0: the gain means something else, so it is saved under a new key
+    // and old profiles' 1.0 (far too strong for it) is not read back.
+    {"set_frame_warp_turn_gain", &ShmHeader::warpGainBits, true, false},
+    {"set_frame_warp_fov", &ShmHeader::warpFovDeg, false, false},
     {"set_frame_warp_hud_top_left", &ShmHeader::warpHudTopLeft, false, false},
     {"set_frame_warp_hud_top_right", &ShmHeader::warpHudTopRight, false, false},
     {"set_frame_warp_hud_bottom_left", &ShmHeader::warpHudBottomLeft, false, false},

@@ -863,11 +863,6 @@ void ReloadOne(Bound& b) {
     switch (b.kind) {
         case Bound::Bool: {
             bool v = b.invert ? raw == 0 : raw != 0;
-            // Frozen Frame Warp switches show off: nothing uses them.
-            if (b.field == &ShmHeader::warpOn || b.field == &ShmHeader::warpHudTopLeft ||
-                b.field == &ShmHeader::warpHudTopRight || b.field == &ShmHeader::warpHudBottomLeft ||
-                b.field == &ShmHeader::warpHudBottomRight)
-                v = false;
             if (bool(adw_switch_row_get_active(ADW_SWITCH_ROW(b.row))) != v)
                 adw_switch_row_set_active(ADW_SWITCH_ROW(b.row), v);
             break;
@@ -1687,23 +1682,6 @@ void LinuxOnly(Section& s) {
                                         "matches the Linux one.");
 }
 
-// Frame warp is frozen (2026-12-17): its rows stay in the window, greyed, with a FROZEN tag; a switch
-// shows off and its handler does not run, so a saved setting is kept. The layer ignores the setting too.
-void FrozenRow(GtkWidget* row) {
-    if (!row) return;
-    gtk_widget_set_sensitive(row, FALSE);
-    if (ADW_IS_SWITCH_ROW(row)) {
-        const guint notify = g_signal_lookup("notify", G_OBJECT_TYPE(row));
-        g_signal_handlers_block_matched(row, G_SIGNAL_MATCH_ID, notify, 0, nullptr, nullptr, nullptr);
-        adw_switch_row_set_active(ADW_SWITCH_ROW(row), FALSE);
-        g_signal_handlers_unblock_matched(row, G_SIGNAL_MATCH_ID, notify, 0, nullptr, nullptr, nullptr);
-    }
-    GtkWidget* tag = gtk_label_new(nullptr);
-    gtk_label_set_markup(GTK_LABEL(tag), "<span weight=\"bold\" foreground=\"#99c1f1\">FROZEN</span>");
-    gtk_widget_set_valign(tag, GTK_ALIGN_CENTER);
-    if (ADW_IS_ACTION_ROW(row)) adw_action_row_add_suffix(ADW_ACTION_ROW(row), tag);
-}
-
 void LinuxOnlyRow(GtkWidget* row) {
     if (!kNativeWindows || !row) return;
     gtk_widget_set_sensitive(row, FALSE);
@@ -2094,21 +2072,35 @@ GtkWidget* g_warpStatusRow = nullptr;  // frame warp: what the layer says it is 
 void UpdateWarpStatus() {
     if (!g_warpStatusRow || !A.hdr) return;
     std::string text;
-    if (A.hdr->layerWarpState.load() == 0) {
-        text = "Frozen: the layer does not warp.";
+    const uint32_t want = A.hdr->latewarpWant.load();
+    if (!A.hdr->warpOn.load() && want != 2) {
+        text = want == 0 && A.hdr->helperState.load() != 0
+                   ? "Off. nvngx_latewarp.dll is not in the binaries folder, so it could not run."
+                   : "Off.";
     } else {
-        switch (A.hdr->layerWarpState.load()) {
+        switch (A.hdr->latewarpState.load()) {
             case 1:
-                text = Fmt("Warping: the last frame moved %.0f px.", double(BitsToFloat(A.hdr->layerWarpPxBits.load())));
+                text = Fmt("Warping: the last frame turned %.2f degrees, in %.2f ms.",
+                           double(BitsToFloat(A.hdr->latewarpYawBits.load())),
+                           double(BitsToFloat(A.hdr->latewarpMsBits.load())));
                 break;
             case 2:
-                text = "On, but the game's layer cannot read the mouse (no X server, and not in the 'input' group).";
+                text = "Failed: NVIDIA latewarp refused to run. The helper log says why ([latewarp] lines).";
                 break;
             case 3:
                 text = "Paused: the cursor shows (a menu).";
                 break;
+            case 4:
+                text = "On, but the game's layer cannot read the mouse (no X server, and not in the 'input' group).";
+                break;
+            case 5:
+                text = "On, but nvngx_latewarp.dll is not in the binaries folder. Copy it from a Reflex 2 game you own.";
+                break;
+            case 6:
+                text = "On, but paused while frame generation runs.";
+                break;
             default:
-                text = "On. Starts with the next frame of a running game.";
+                text = "On. Works while neural rendering is on; starts with the next frame of a running game.";
         }
     }
     adw_action_row_set_subtitle(ADW_ACTION_ROW(g_warpStatusRow), text.c_str());
@@ -3190,43 +3182,44 @@ void BuildRendering(GtkWidget* stack) {
     }
     {
         Section s = AddSection(page, "EXPERIMENTAL", "red",
-                               "New features that are still being tried out. Frame Warp is frozen for now: it costs too "
-                               "much and looks rough without the game's camera and depth, so its rows are greyed and "
-                               "the layer ignores them.");
+                               "New features that are still being tried out. Off by default; expect rough edges.");
         Bound* warp = AddBool(s, "Frame Warp",
                               &ShmHeader::warpOn,
-                              "Shifts every frame by the mouse movement since it was made, just before it is shown.\n"
-                              "The idea of NVIDIA Reflex 2 Frame Warp, done by the layer alone: a camera turn shows up "
-                              "about a frame sooner, more with frame generation (its frames are shifted too). The strip "
-                              "the shift uncovers takes the edge pixels; the HUD moves with the picture; near objects "
-                              "are not corrected. Mouse only, and it pauses while the cursor shows (menus).\n"
-                              "Set Pixels per mouse count below so a turn neither lags nor overshoots.");
+                              "NVIDIA Reflex 2 Frame Warp on every frame: just before a frame is shown, NVIDIA's latewarp "
+                              "turns it by the mouse movement since the game read the mouse for it, and fills the edges "
+                              "the turn uncovers. A camera turn shows up about a frame sooner.\n"
+                              "Needs nvngx_latewarp.dll, which is not included: copy it from a Reflex 2 game you own "
+                              "(The Finals, for one) into the binaries folder. Works while neural rendering is on, and "
+                              "pauses while frame generation runs or the cursor shows (menus). Turns only: moving "
+                              "sideways is not corrected. Set the two rows below for each game.");
         adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(warp->row), TRUE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(warp->row), "<b>Frame Warp</b>");
-        FrozenRow(warp->row);
-        Bound* gain = AddFloat(s, "Pixels per mouse count", &ShmHeader::warpGainBits, 0.05, 20.0, 0.05,
-                               "How far the picture moves for one count of the mouse, at 1920 pixels wide.\n"
-                               "Depends on the game's mouse sensitivity and field of view. Turn slowly past an edge: "
-                               "if the picture jumps ahead and settles back when you stop, lower it; if it still "
-                               "lags, raise it. Saved with the game's profile.");
-        FrozenRow(gain->row);
-        // The game's HUD is in the frame, so the shift moves it too: these corners are put back unmoved.
+        LinuxOnlyRow(warp->row);
+        Bound* gain = AddFloat(s, "Pixels per mouse count", &ShmHeader::warpGainBits, 0.01, 5.0, 0.01,
+                               "How far a turn moves the picture for one count of the mouse, at 1920 pixels wide.\n"
+                               "Depends on the game's mouse sensitivity. If the picture swings ahead of the turn and "
+                               "settles back when you stop, lower it; if turns still lag, raise it. 0.25 suits a "
+                               "typical sensitivity. Saved with the game's profile.");
+        LinuxOnlyRow(gain->row);
+        LinuxOnlyRow(AddInt(s, "Field of view (degrees across)", &ShmHeader::warpFovDeg, 20, 170,
+                            "The game's horizontal field of view. The warp turns the picture as a camera with this "
+                            "view would; the game's own setting is the right value (90 if unsure).")->row);
+        // The game's HUD is in the frame: these corners are left unwarped (NVIDIA's no-warp mask).
         static const char* kHudHelp =
-            "Keep HUD still: this corner of the frame is put back unmoved after the shift, so the game's HUD "
-            "there does not shake.\nThe scene inside the corner does not move either, so a turn shows a seam at "
-            "its edge. Size the corners with the two rows below.";
+            "Keep HUD still: NVIDIA leaves this corner of the frame unwarped, so the game's HUD there does not "
+            "move with a turn.\nThe scene inside the corner does not turn either. Size the corners with the two "
+            "rows below.";
         const std::pair<const char*, Field> corners[] = {
             {"Keep HUD still: top left", &ShmHeader::warpHudTopLeft},
             {"Keep HUD still: top right", &ShmHeader::warpHudTopRight},
             {"Keep HUD still: bottom left", &ShmHeader::warpHudBottomLeft},
             {"Keep HUD still: bottom right", &ShmHeader::warpHudBottomRight}};
-        for (const auto& c : corners) FrozenRow(AddBool(s, c.first, c.second, kHudHelp)->row);
-        FrozenRow(AddInt(s, "HUD corner width (%)", &ShmHeader::warpHudWidthPct, 1, 50,
-                         "How wide each kept corner is, in percent of the frame's width.")->row);
-        FrozenRow(AddInt(s, "HUD corner height (%)", &ShmHeader::warpHudHeightPct, 1, 50,
-                         "How tall each kept corner is, in percent of the frame's height.")->row);
+        for (const auto& c : corners) LinuxOnlyRow(AddBool(s, c.first, c.second, kHudHelp)->row);
+        LinuxOnlyRow(AddInt(s, "HUD corner width (%)", &ShmHeader::warpHudWidthPct, 1, 50,
+                            "How wide each kept corner is, in percent of the frame's width.")->row);
+        LinuxOnlyRow(AddInt(s, "HUD corner height (%)", &ShmHeader::warpHudHeightPct, 1, 50,
+                            "How tall each kept corner is, in percent of the frame's height.")->row);
         g_warpStatusRow = ActionRow(s, "Status");
-        FrozenRow(g_warpStatusRow);
         UpdateWarpStatus();
     }
     {
@@ -3877,7 +3870,7 @@ void BuildInspect(GtkWidget* stack) {
                               "Switches frame warp (Rendering, EXPERIMENTAL) on and off, with a FRAME WARP label.\n"
                               "Same rules as the toggle key. Use a different key for each.",
                               9, A.hdr ? A.hdr->warpKey.load() : 0u);
-        FrozenRow(A.warpKeyRow);
+        LinuxOnlyRow(A.warpKeyRow);
         GtkWidget* cmd = ActionRow(s, "Desktop shortcut instead",
                                    "If the key does nothing, bind this command to a shortcut in your desktop's settings.");
         GtkWidget* code = gtk_label_new(Fmt("dlssnr-shmctl %s toggle enabled", A.shmPath.c_str()).c_str());

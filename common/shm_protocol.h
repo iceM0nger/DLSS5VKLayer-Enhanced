@@ -66,7 +66,7 @@ static constexpr uint32_t kShmMagic = 0x32524E47;
 // v35: frame warp (warpOn, warpKey, warpGainBits, layerWarp*): every frame shifted by the mouse movement
 // since it was made, just before it is shown.
 // v36: frame warp's HUD corners (warpHud*): corners put back unmoved, so the game's HUD stays still.
-static constexpr uint32_t kShmVersion = 37;
+static constexpr uint32_t kShmVersion = 38;
 
 
 static constexpr uint32_t kMaxW = 7680, kMaxH = 4320;
@@ -752,14 +752,16 @@ struct ShmHeader {
     std::atomic<uint32_t> warpHudHeightPct;
     // v37: the NVIDIA Latewarp test (stage 2). The helper warps each answer with the user's own
     // nvngx_latewarp.dll by the mouse turn since the frame's camera was sampled.
-    std::atomic<uint32_t> latewarpWant;        // helper: 1 = DLSSNR_LATEWARP=1, the layer should send the mouse
+    std::atomic<uint32_t> latewarpWant;        // helper: 1 = it can warp (nvngx_latewarp.dll found), 2 = and DLSSNR_LATEWARP=1 forces it on
     std::atomic<uint32_t> mouseX16, mouseY16;  // layer's mouse thread: running totals x16, wrapping
     std::atomic<uint32_t> frameMouseX16, frameMouseY16;  // layer: the totals when this frame's camera was sampled
     std::atomic<uint32_t> frameMouseValid;     // layer: 1 = the two above belong to this request
     std::atomic<uint32_t> mouseCursorShown;    // layer: 1 = the cursor shows (a menu): do not warp
-    std::atomic<uint32_t> latewarpState;       // helper: 0 off, 1 warping, 2 failed, 3 paused, 4 waiting for the mouse
+    std::atomic<uint32_t> latewarpState;       // helper: 0 off, 1 warping, 2 failed, 3 paused, 4 no mouse, 5 no DLL, 6 off with FG
     std::atomic<uint32_t> latewarpYawBits;     // helper: the last turn, degrees (float bits)
     std::atomic<uint32_t> latewarpMsBits;      // helper: the last warp's time, ms (float bits)
+    // v38: frame warp is NVIDIA latewarp. The game's horizontal field of view, degrees (the camera is not known).
+    std::atomic<uint32_t> warpFovDeg;
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region");
@@ -775,7 +777,8 @@ static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader outgrew its region")
 // The version check already existed to prevent exactly that; what was missing was anything to make
 // someone remember to use it. If these fire, the layout changed: bump kShmVersion in the same commit,
 // then update these numbers.
-static_assert(sizeof(ShmHeader) == 2256, "the header layout changed -- bump kShmVersion");
+static_assert(sizeof(ShmHeader) == 2260, "the header layout changed -- bump kShmVersion");
+static_assert(offsetof(ShmHeader, warpFovDeg) == 2256, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, latewarpMsBits) == 2252, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, latewarpWant) == 2216, "layout changed -- bump kShmVersion");
 static_assert(offsetof(ShmHeader, warpHudHeightPct) == 2212, "layout changed -- bump kShmVersion");
@@ -975,7 +978,8 @@ inline void ShmInitDefaults(ShmHeader* h) {
     h->compareRightKey.store(27);  // KEY_RIGHTBRACE ]
     h->passUpKey.store(103);       // KEY_UP
     h->passDownKey.store(108);     // KEY_DOWN
-    h->warpGainBits.store(FloatToBits(1.0f));
+    h->warpGainBits.store(FloatToBits(0.25f));
+    h->warpFovDeg.store(90);
     h->warpHudTopRight.store(1);
     h->warpHudBottomLeft.store(1);
     h->warpHudBottomRight.store(1);

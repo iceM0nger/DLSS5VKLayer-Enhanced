@@ -2702,7 +2702,8 @@ static void FillResource(NVSDK_NGX_Resource_VK& r, GpuImage& img, bool rw) {
 }
 
 // ---------------------------------------------------------------------------
-// NVIDIA Latewarp test, stage 2 (DLSSNR_LATEWARP=1 at the helper's start)
+// Frame warp: NVIDIA Latewarp (Reflex 2 Frame Warp) on each answer -- the window's Frame Warp switch, or
+// DLSSNR_LATEWARP=1 at the helper's start
 // ---------------------------------------------------------------------------
 // Each answer is warped with the user's own nvngx_latewarp.dll by the mouse turn since the game read the mouse
 // for that frame: the layer stamps the mouse totals of that moment with the frame, its mouse thread keeps the
@@ -2710,9 +2711,9 @@ static void FillResource(NVSDK_NGX_Resource_VK& r, GpuImage& img, bool rw) {
 // drawn camera is the identity, the target is it turned, the projection comes from an assumed field of view
 // (DLSSNR_LATEWARP_FOV, default 90 degrees across), and the depth is flat (far): a pure turn moves every pixel
 // the same way whatever its depth, so for turns that is exact. Moving sideways is not corrected.
-// The turn per mouse count comes from Frame Warp's "pixels per mouse count" (at 1920 wide), or
-// DLSSNR_LATEWARP_GAIN. DLSSNR_LATEWARP_HUD=1 puts the HUD corners Frame Warp keeps still in as the
-// no-warp mask; off by default, because the still corners show as patches when the picture turns.
+// The turn per mouse count is Frame Warp's "pixels per mouse count" (at 1920 wide; DLSSNR_LATEWARP_GAIN
+// overrides), the field of view its own row (DLSSNR_LATEWARP_FOV overrides). The HUD corners it keeps still go
+// in as NVIDIA's no-warp mask (DLSSNR_LATEWARP_HUD=0 warps them too).
 struct LatewarpRun {
     NgxSnippet s;
     GpuImage out, depth, mask;
@@ -2727,7 +2728,14 @@ struct LatewarpRun {
 };
 static LatewarpRun g_lw;
 
-static bool LatewarpWanted() {
+static double LwEnv(const char* name, double def, double lo, double hi) {
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    const double v = atof(e);
+    return v >= lo && v <= hi ? v : def;
+}
+
+static bool LatewarpForced() {
     static const bool v = [] {
         const char* e = getenv("DLSSNR_LATEWARP");
         return e && e[0] == '1';
@@ -2735,11 +2743,13 @@ static bool LatewarpWanted() {
     return v;
 }
 
-static double LwEnv(const char* name, double def, double lo, double hi) {
-    const char* e = getenv(name);
-    if (!e || !*e) return def;
-    const double v = atof(e);
-    return v >= lo && v <= hi ? v : def;
+// On: the window's switch, or DLSSNR_LATEWARP=1.
+static bool LatewarpWanted(ShmHeader* hdr) { return LatewarpForced() || (hdr && hdr->warpOn.load() != 0); }
+
+// The field of view: the window's row, else 90; DLSSNR_LATEWARP_FOV overrides.
+static double LatewarpFov(ShmHeader* hdr) {
+    const uint32_t set = hdr ? hdr->warpFovDeg.load() : 0u;
+    return LwEnv("DLSSNR_LATEWARP_FOV", set >= 20 && set <= 170 ? double(set) : 90.0, 20.0, 170.0);
 }
 
 // Row-major 4x4, row vectors (p' = p * M), as the add-on passes them.
@@ -2781,7 +2791,7 @@ static bool LwInvert(const float m[16], float o[16]) {
 // The no-warp mask from Frame Warp's HUD corners: R8, 255 inside a kept corner. Rebuilt when they change.
 static void LatewarpMask(NeuralState& ns, ShmHeader* hdr, VkCommandBuffer cb) {
     LatewarpRun& L = g_lw;
-    const bool on = LwEnv("DLSSNR_LATEWARP_HUD", 0.0, 0.0, 1.0) != 0.0;  // off unless asked: the kept corners show
+    const bool on = LwEnv("DLSSNR_LATEWARP_HUD", 1.0, 0.0, 1.0) != 0.0;
     const uint32_t tl = hdr->warpHudTopLeft.load(), tr = hdr->warpHudTopRight.load();
     const uint32_t bl = hdr->warpHudBottomLeft.load(), br = hdr->warpHudBottomRight.load();
     const uint32_t wp = std::min(50u, std::max(1u, hdr->warpHudWidthPct.load()));
@@ -2824,7 +2834,7 @@ static void LatewarpFree(NeuralState& ns) {
 }
 
 // Builds (or rebuilds at a new size) the feature and its images. False = latewarp is off for this run.
-static bool LatewarpBuild(NeuralState& ns, uint32_t w, uint32_t h, VkFormat fmt) {
+static bool LatewarpBuild(NeuralState& ns, ShmHeader* hdr, uint32_t w, uint32_t h, VkFormat fmt) {
     LatewarpRun& L = g_lw;
     if (L.built && L.w == w && L.h == h && L.fmt == fmt) return true;
     vkDeviceWaitIdle(ns.vk.device);
@@ -2891,7 +2901,7 @@ static bool LatewarpBuild(NeuralState& ns, uint32_t w, uint32_t h, VkFormat fmt)
     L.built = made && submitted && L.s.features[0];
     Log("[latewarp] %s at %ux%u (format %d, field of view %.0f deg, gain from %s)",
         L.built ? "ready" : "could not be built; off for this run", w, h, int(fmt),
-        LwEnv("DLSSNR_LATEWARP_FOV", 90.0, 20.0, 170.0),
+        LatewarpFov(hdr),
         getenv("DLSSNR_LATEWARP_GAIN") ? "DLSSNR_LATEWARP_GAIN" : "Frame Warp's pixels per mouse count");
     if (!L.built) L.failed = true;
     return L.built;
@@ -2913,7 +2923,7 @@ static void LatewarpStep(NeuralState& ns, ShmHeader* hdr, GpuImage& frame, uint3
         ++L.paused;
         return;
     }
-    if (!LatewarpBuild(ns, w, h, frame.format)) {
+    if (!LatewarpBuild(ns, hdr, w, h, frame.format)) {
         hdr->latewarpState.store(2);
         return;
     }
@@ -2922,8 +2932,8 @@ static void LatewarpStep(NeuralState& ns, ShmHeader* hdr, GpuImage& frame, uint3
     const double cx = double(int32_t(hdr->mouseX16.load() - hdr->frameMouseX16.load())) / 16.0;
     const double cy = double(int32_t(hdr->mouseY16.load() - hdr->frameMouseY16.load())) / 16.0;
     float gainBits = BitsToFloat(hdr->warpGainBits.load());
-    const double gain = LwEnv("DLSSNR_LATEWARP_GAIN", gainBits > 0.0f && gainBits <= 100.0f ? gainBits : 1.0, 0.001, 100.0);
-    const double fov = LwEnv("DLSSNR_LATEWARP_FOV", 90.0, 20.0, 170.0) * 3.14159265358979 / 180.0;
+    const double gain = LwEnv("DLSSNR_LATEWARP_GAIN", gainBits > 0.0f && gainBits <= 100.0f ? gainBits : 0.25, 0.001, 100.0);
+    const double fov = LatewarpFov(hdr) * 3.14159265358979 / 180.0;
     const double invY = LwEnv("DLSSNR_WARP_INVERT_Y", 0.0, 0.0, 1.0) != 0.0 ? -1.0 : 1.0;
     const double focal = 960.0 / std::tan(fov * 0.5);  // pixels, at 1920 wide
     const double yaw = std::atan(cx * gain / focal);   // right: positive
@@ -4022,18 +4032,22 @@ static bool ProcessFrame(NeuralState& ns, ShmMap& shm) {
 
     // The NVIDIA Latewarp test: the finished answer turned by the mouse since its camera was sampled. Not with
     // frame generation in this test (its history would be built from warped frames).
-    if (LatewarpWanted()) {
-        if (!MfgEnabled()) {
-            Stage("latewarp");
+    if (LatewarpWanted(shm.hdr)) {
+        if (shm.hdr->latewarpWant.load() == 0) {
+            shm.hdr->latewarpState.store(5);  // no nvngx_latewarp.dll
+        } else if (!MfgEnabled()) {
+            Stage("frame warp (latewarp)");
             LatewarpStep(ns, shm.hdr, *last, w, h);
         } else {
             static bool said = false;
             if (!said) {
                 said = true;
-                Log("[latewarp] off while frame generation runs (this test warps NR answers without FG)");
+                Log("[latewarp] frame warp is off while frame generation runs");
             }
-            shm.hdr->latewarpState.store(0);
+            shm.hdr->latewarpState.store(6);
         }
+    } else if (shm.hdr->latewarpState.load() != 0) {
+        shm.hdr->latewarpState.store(0);
     }
 
     // Frame generation, between this answer and the previous one (DLSSNR_MFG=1 or fgMode 1).
@@ -4316,13 +4330,15 @@ int main() {
         }
     }
     shm.hdr->helperState.store(kHelperRunning);
-    if (LatewarpWanted()) {
-        Log("[latewarp] DLSSNR_LATEWARP=1: answers are warped by the mouse turn (NVIDIA Latewarp test, stage 2)");
-    } else {
-        LatewarpProbe(ns);
+    LatewarpProbe(ns);
+    {
+        const bool dll = NgxBinaryPresent(L"nvngx_latewarp.dll");
+        Log("[latewarp] frame warp %s (nvngx_latewarp.dll %s)%s", dll ? "available" : "unavailable",
+            dll ? "found" : "not in the binaries folder", LatewarpForced() ? "; DLSSNR_LATEWARP=1 forces it on" : "");
+        shm.hdr->latewarpState.store(0);
+        // 1 = available (the layer sends the mouse while warpOn), 2 = available and forced on.
+        shm.hdr->latewarpWant.store(dll ? (LatewarpForced() ? 2u : 1u) : 0u);
     }
-    shm.hdr->latewarpState.store(0);
-    shm.hdr->latewarpWant.store(LatewarpWanted() ? 1u : 0u);
     Log("[helper] context ready, waiting for frames");
 
     uint32_t lastReq = shm.hdr->seq_resp.load();

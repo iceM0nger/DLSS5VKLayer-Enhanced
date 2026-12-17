@@ -1323,8 +1323,8 @@ static void InjectSleep(ShmHeader* h, const char* why) {
     g_asleepLabelUntilMs = NowMs() + 3300.0;
 }
 
-// Frame warp is frozen (2026-12-17): the window greys it out and the layer ignores the saved switch, so a
-// profile saved with it on does not warp. DLSSNR_WARP_TEST=1 lets it run again, for working on it.
+// The layer's own copy-based shift (FrameWarpVk), replaced by NVIDIA latewarp in the helper in 0.8.0: the
+// Frame Warp switch no longer runs it. DLSSNR_WARP_TEST=1 still does, for comparison.
 static bool WarpUnfrozen() {
     static const bool v = [] {
         const char* e = getenv("DLSSNR_WARP_TEST");
@@ -1474,7 +1474,7 @@ static void PollHotkeys(DeviceChain* dc) {
     }
 
     // Frame warp: on <-> off, as the window's switch, with a FRAME WARP label.
-    const uint32_t wkey = WarpUnfrozen() ? WarpKey(h) : 0u;
+    const uint32_t wkey = WarpKey(h);
     if (wkey && wkey != key && wkey != ckey && wkey != okey && wkey != fkey && g_hotkeys.Pressed(wkey)) {
         const bool on = h->warpOn.load() != 0;
         h->warpOn.store(on ? 0u : 1u);
@@ -2968,7 +2968,9 @@ static bool WarpCursorPause() {
 static void LatewarpStamp(DeviceChain* dc, SwapchainState& sc) {
     ShmHeader* h = dc->shm.hdr;
     if (!h) return;
-    if (h->latewarpWant.load() != 1) {
+    // While frame warp is on and the helper can do it (1), or the helper forces it (2, DLSSNR_LATEWARP=1).
+    const uint32_t want = h->latewarpWant.load();
+    if (!(want == 2 || (want == 1 && h->warpOn.load() != 0))) {
         if (h->frameMouseValid.load()) h->frameMouseValid.store(0);
         return;
     }
@@ -2978,7 +2980,7 @@ static void LatewarpStamp(DeviceChain* dc, SwapchainState& sc) {
         mouse.Open();
         // The header stays mapped for the life of the process, so the reader may write into it.
         mouse.Publish(&h->mouseX16, &h->mouseY16);
-        Log("[latewarp] the helper asks for the mouse: %s, lead %.2f frame", mouse.Backend(), WarpLead());
+        Log("[latewarp] frame warp: reading the mouse for the helper (%s), lead %.2f frame", mouse.Backend(), WarpLead());
     });
     h->mouseCursorShown.store(WarpCursorPause() ? 1u : 0u);
     const double made = sc.warpCurMs;
@@ -3256,18 +3258,22 @@ static std::vector<dlssnr::OsdLine> OsdLines(DeviceChain* dc, SwapchainState& sc
         lines.push_back({"HOOK", dc->instance ? dc->instance->api : "VULKAN"});
         lines.push_back({"MODE", OsdFmt("%s | %s | %uX%u", fgShown ? OsdFmt(fgShown != h->fgMode.load() ? "FG %uX FIT" : "FG %uX", fgShown + 1).c_str() : "FG OFF",
                                         h->pipeline.load() ? "ALONGSIDE" : "IN SYNC", sc.width, sc.height)});
-        if (h->latewarpWant.load() == 1) {
+        if (h->warpOn.load() != 0 || h->latewarpWant.load() == 2) {
             const uint32_t st = h->latewarpState.load();
-            lines.push_back({"LATEWARP", st == 1   ? OsdFmt("ON  %.2f DEG  %.2f MS", double(BitsToFloat(h->latewarpYawBits.load())),
-                                                            double(BitsToFloat(h->latewarpMsBits.load())))
-                                         : st == 2 ? std::string("FAILED")
-                                         : st == 3 ? std::string("PAUSED  CURSOR")
-                                         : st == 4 ? std::string("NO MOUSE")
-                                                   : std::string("WAITING")});
+            const bool nr = ShmNeuralEnabled(dc->shm);
+            lines.push_back({"WARP", !nr      ? std::string("NEEDS NR ON")
+                                     : st == 1 ? OsdFmt("ON  %.2f DEG  %.2f MS", double(BitsToFloat(h->latewarpYawBits.load())),
+                                                        double(BitsToFloat(h->latewarpMsBits.load())))
+                                     : st == 2 ? std::string("FAILED  SEE HELPER LOG")
+                                     : st == 3 ? std::string("PAUSED  CURSOR")
+                                     : st == 4 ? std::string("NO MOUSE")
+                                     : st == 5 ? std::string("NO NVNGX_LATEWARP.DLL")
+                                     : st == 6 ? std::string("OFF WITH FG")
+                                               : std::string("STARTING")});
         }
         if (WarpOn(dc)) {
             const uint32_t st = h->layerWarpState.load();
-            lines.push_back({"WARP", st == 2   ? std::string("NO MOUSE")
+            lines.push_back({"SHIFT", st == 2   ? std::string("NO MOUSE")
                                      : st == 3 ? std::string("PAUSED  CURSOR")
                                                : OsdFmt("ON  %.0f PX  GAIN %.2f  GPU %.2f MS",
                                                         double(BitsToFloat(h->layerWarpPxBits.load())),

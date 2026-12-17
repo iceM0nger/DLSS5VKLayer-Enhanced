@@ -914,6 +914,11 @@ bool NgxEvaluatePass(NgxSnippet& s, uint32_t pass, VkCommandBuffer recordingCmd)
     return true;
 }
 
+bool NgxBinaryPresent(const wchar_t* name) {
+    const std::wstring dir = ResolveBinDir();
+    return !dir.empty() && FileExists(dir + L"\\" + name);
+}
+
 bool NgxLatewarpEvaluate(NgxSnippet& s, VkCommandBuffer recordingCmd, const NVSDK_NGX_Resource_VK& color,
                          const NVSDK_NGX_Resource_VK& depth, const NVSDK_NGX_Resource_VK& out,
                          const NVSDK_NGX_Resource_VK* mask, const float drawnView[16], const float drawnProj[16],

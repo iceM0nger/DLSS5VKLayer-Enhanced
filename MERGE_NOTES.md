@@ -1462,3 +1462,13 @@ the layer asleep). Nothing in the logs: the helper idles with NR off. CountPrese
 worst gap, NR/OSD state, and DrawToggleLabel's time from the label-ring fence wait to vkQueueSubmit (RecordOsd
 included) avg/max, and the fence wait alone. Next: compare OSD shown vs hidden with NR off.
 
+Frame Warp unfrozen as NVIDIA latewarp (2026-12-17, user: "a way better" at gain 0.25 with the HUD
+corners): shm v38 adds warpFovDeg (default 90); warpGainBits default 0.25 and saved as
+set_frame_warp_turn_gain (old set_frame_warp_gain values meant the copy shift). latewarpWant: 0 no DLL,
+1 available, 2 forced (DLSSNR_LATEWARP=1); the helper sets it at start from NgxBinaryPresent. Helper warps
+when warpOn or forced (LatewarpWanted(hdr)); states 5 no DLL, 6 FG on. HUD mask on by default again (the
+user preferred it at the lower gain). Layer: the warp key works again (WarpUnfrozen only gates the old
+FrameWarpVk shift now, OSD line SHIFT), LatewarpStamp runs while want 2 or (want 1 and warpOn), OSD WARP
+line from latewarpState with NEEDS NR ON. GUI: FrozenRow removed, rows LinuxOnlyRow, new texts, Field of
+view row, status from latewarpState.
+
