@@ -1413,3 +1413,11 @@ unmoved scratch image in a second vkCmdCopyImage after a TRANSFER write->write b
 may not overlap). RecordWarp builds the rects from the header. Window: four switches and two sizes in
 EXPERIMENTAL.
 
+NR-off swapchain setup (2026-12-17, user: FG switched on with NR off, OSD gone and would not come back):
+the game's new swapchain (asked for the spare image, VK_SUBOPTIMAL_KHR) was never ClaimPrimary'd nor given
+CreateResources, because only the NR-on branch of PresentInner did that; DrawToggleLabel skips a swapchain
+that is not ready or not primary, so OSD, labels and warp were off on it. The NR-off branch now claims and
+sets up the swapchain the same way (CreateResources: pool, command buffers, fences, Composition object)
+before CountPresent. The same gap explains a game started with NR off having no OSD/badges until the first
+NR toggle (the ENV_MOD session-key fix covered only the saved-profile half of that).
+

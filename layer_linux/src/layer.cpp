@@ -4889,7 +4889,29 @@ static VkResult PresentInner(VkQueue queue, const VkPresentInfoKHR* pPresentInfo
             // Nothing is composed, but the frames still count for the OSD.
             for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
                 auto sit = dc->swapchains.find(pPresentInfo->pSwapchains[i]);
-                if (sit != dc->swapchains.end() && !sit->second.passThrough) CountPresent(dc, sit->second);
+                if (sit == dc->swapchains.end() || sit->second.passThrough) continue;
+                SwapchainState& sc = sit->second;
+                // A swapchain made while neural rendering is off (the game makes a new one when frame
+                // generation is switched on, or at a resolution change) is set up here too: the OSD, the
+                // labels and frame warp draw on it with the command pool this makes, and without it they
+                // stayed off on that swapchain until neural rendering was switched on.
+                if (Awake() && !sc.ready && !dc->shm.dead && pPresentInfo->pImageIndices[i] < sc.images.size() &&
+                    ClaimPrimary(dc->self, pPresentInfo->pSwapchains[i], sc.width, sc.height)) {
+                    uint32_t family = 0;
+                    auto qit = dc->queueFamilies.find(queue);
+                    if (qit != dc->queueFamilies.end()) family = qit->second;
+                    sc.queue = queue;
+                    if (CreateResources(dc, sc, family)) {
+                        sc.ready = true;
+                    } else {
+                        Log("[layer] staging resources failed for swapchain %p (%ux%u, family %u); passing it through",
+                            (void*)pPresentInfo->pSwapchains[i], sc.width, sc.height, family);
+                        sc.passThrough = true;
+                        ReleasePrimary(dc->self, pPresentInfo->pSwapchains[i]);
+                        continue;
+                    }
+                }
+                CountPresent(dc, sc);
             }
             // The toggle key's "OFF" label may still be fading out, and the OSD may be shown.
             DrawToggleLabel(dc, queue, pPresentInfo, &waitsConsumed, 0, 0.0);

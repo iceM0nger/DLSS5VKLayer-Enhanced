@@ -7,6 +7,13 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+### Fixed
+- **No OSD, labels or Frame Warp on a swapchain made while neural rendering was off.** The layer set a
+  new swapchain up only on the neural rendering path, so when the game made one with NR off (switching
+  frame generation on does that, so does a resolution change, and a game started with NR off) the OSD
+  could not be switched back on until NR was. Swapchains are now set up with NR off too. This is also the
+  likely cause of games starting without the OSD and logos until NR was toggled.
+
 ## [0.7.2] — 2026-12-17 — Frame Warp keeps the HUD still
 
 ### Added
