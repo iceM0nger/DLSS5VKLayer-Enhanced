@@ -13,6 +13,9 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
   The code stays; `DLSSNR_WARP_TEST=1` in a game's environment brings it back for testing.
 
 ### Added
+- **A `[pace]` line in the layer log every 10 s:** the game's fps as the layer sees it, the worst frame,
+  whether NR and the OSD are on, and what the layer's overlay submit (OSD, labels) cost each frame, with its
+  wait for an old overlay. For finding what costs frames when NR is off.
 - **Latewarp test, stage 1.** `DLSSNR_LATEWARP_PROBE=1 dlssnr-helper start` makes the helper load your own
   `nvngx_latewarp.dll` (NVIDIA Reflex 2 Frame Warp) from the binaries folder, build it on Vulkan through
   NVIDIA's NGX core, and log `[latewarp] probe RESULT: ...`. Nothing is warped yet. The DLL is not shipped.

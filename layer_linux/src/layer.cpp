@@ -896,6 +896,10 @@ struct SwapchainState {
     double warpCurMs = 0.0, warpPrevMs = 0.0;
     double warpGenPrevMs = 0.0, warpGenCurMs = 0.0;
     // Frame warp's figures for the log, every 10 s (RecordWarp).
+    // The pace log (CountPresent, every 10 s): frames, the worst gap, and the layer's own overlay time.
+    double paceLogMs = 0.0, paceWorstMs = 0.0, paceOverlayMs = 0.0, paceOverlayMax = 0.0;
+    double paceWaitMs = 0.0, paceWaitMax = 0.0;
+    uint32_t paceFrames = 0, paceOverlays = 0;
     double warpLogMs = 0.0, warpCpuMs = 0.0, warpShiftSum = 0.0;
     uint32_t warpN = 0, warpShiftMax = 0;
     uint64_t warpEvents = 0;
@@ -3126,6 +3130,26 @@ static void CountPresent(DeviceChain* dc, SwapchainState& sc) {
             }
         }
     }
+    // Every 10 s: the game's frame rate as the layer sees it, the worst gap, and what the layer's overlay
+    // submit (OSD, labels) cost on the game's present, its wait for an old overlay to finish included.
+    if (sc.lastRealMs > 0.0) sc.paceWorstMs = std::max(sc.paceWorstMs, now - sc.lastRealMs);
+    ++sc.paceFrames;
+    if (sc.paceLogMs == 0.0) {
+        sc.paceLogMs = now;
+        sc.paceFrames = 0;
+        sc.paceWorstMs = 0.0;
+    } else if (now - sc.paceLogMs >= 10000.0) {
+        const double secs = (now - sc.paceLogMs) / 1000.0;
+        const uint32_t n = std::max(1u, sc.paceOverlays);
+        Log("[pace] last %.0f s: %.1f fps, worst frame %.1f ms; NR %s, OSD %s; overlay %u x %.2f ms avg %.2f max "
+            "(waiting for an old overlay %.2f avg %.2f max)",
+            secs, sc.paceFrames / secs, sc.paceWorstMs, dc->shm.hdr && ShmNeuralEnabled(dc->shm) ? "on" : "off",
+            dc->shm.hdr && dc->shm.hdr->osdShown.load() ? "shown" : "hidden", sc.paceOverlays,
+            sc.paceOverlayMs / n, sc.paceOverlayMax, sc.paceWaitMs / n, sc.paceWaitMax);
+        sc.paceLogMs = now;
+        sc.paceFrames = sc.paceOverlays = 0;
+        sc.paceWorstMs = sc.paceOverlayMs = sc.paceOverlayMax = sc.paceWaitMs = sc.paceWaitMax = 0.0;
+    }
     sc.lastRealMs = now;
     ++sc.osdFrames;
 }
@@ -3395,9 +3419,13 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         // A slot three labels old. Waited on briefly; if the GPU is that far behind, skip this frame's
         // label rather than stall the game for it.
         const uint32_t slot = sc.labelSlot;
+        const double tOverlay = NowMs();
         if (sc.labelSubmitted[slot]) {
-            if (dc->vkWaitForFences(d, 1, &sc.labelFence[slot], VK_TRUE, 50ull * 1000ull * 1000ull) != VK_SUCCESS)
-                return;
+            const VkResult wr = dc->vkWaitForFences(d, 1, &sc.labelFence[slot], VK_TRUE, 50ull * 1000ull * 1000ull);
+            const double waited = NowMs() - tOverlay;
+            sc.paceWaitMs += waited;
+            sc.paceWaitMax = std::max(sc.paceWaitMax, waited);
+            if (wr != VK_SUCCESS) return;
             dc->vkResetFences(d, 1, &sc.labelFence[slot]);
             sc.labelSubmitted[slot] = false;
         }
@@ -3426,6 +3454,12 @@ static void DrawToggleLabel(DeviceChain* dc, VkQueue queue, const VkPresentInfoK
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb;
         if (dc->vkQueueSubmit(queue, 1, &si, sc.labelFence[slot]) != VK_SUCCESS) return;
+        {
+            const double took = NowMs() - tOverlay;
+            sc.paceOverlayMs += took;
+            sc.paceOverlayMax = std::max(sc.paceOverlayMax, took);
+            ++sc.paceOverlays;
+        }
         sc.labelSubmitted[slot] = true;
         sc.labelSlot = (slot + 1) % SwapchainState::kLabelRing;
         if (waitCount) *waitsConsumed = true;

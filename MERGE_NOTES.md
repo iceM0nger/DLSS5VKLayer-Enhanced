@@ -1457,3 +1457,8 @@ three refused evaluates turn it off. Not with FG. Not compiled locally (no MinGW
 Latewarp HUD mask off by default (user saw the kept corners as still patches in the test): DLSSNR_LATEWARP_HUD
 now defaults to 0. The window shows the frozen HUD-corner switches off too (ReloadOne); stored values stay.
 
+Pace log (user: NR and FG off, 44 fps with 130 ms spikes while the helper runs, 80+ with it stopped, i.e.
+the layer asleep). Nothing in the logs: the helper idles with NR off. CountPresent now logs every 10 s fps,
+worst gap, NR/OSD state, and DrawToggleLabel's time from the label-ring fence wait to vkQueueSubmit (RecordOsd
+included) avg/max, and the fence wait alone. Next: compare OSD shown vs hidden with NR off.
+
