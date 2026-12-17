@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.7.2}
+%{!?dlssnr_version: %global dlssnr_version 0.7.3}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.7.3-1
+- OSD on swapchains made with NR off; Frame Warp fills its edge strip by doubling (no fps drops).
+
 * Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.7.2-1
 - Frame Warp: Keep HUD still (chosen corners stay unmoved).
 

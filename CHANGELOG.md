@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.7.3] — 2026-12-17 — OSD with NR off, faster Frame Warp
+
 ### Fixed
 - **Frame Warp could drop the frame rate to 20 during fast turns.** The strip a shift uncovers was filled
   with one copy per pixel column or row, up to about 300 small copies a frame on a fast turn. It is now
