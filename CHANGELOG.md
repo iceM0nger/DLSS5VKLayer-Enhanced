@@ -7,6 +7,17 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+- Updates: when a package manager installed the layer (its manifest in /usr/share/vulkan/implicit_layer.d
+  and its library in /usr/lib, both owned by a package), `dlssnr-update` never downloads or replaces
+  files. It still looks for new releases, and the NEW BUILD notice says the update comes with the system
+  update (`pala -Syu`); the window hides **Update now** for it. A user install in `~/.local` keeps
+  updating itself, and wins when both are there.
+- `local_install.sh --prefix /usr` with `DESTDIR` installs into a staging root for packages: the 64-bit
+  and 32-bit layers, both manifests, the helper, the windows and `dlssnr-update`, and nothing per user.
+  With no arguments it installs to `~/.local` as before.
+- README: a new "Install and update Enhanced" section: installing from this repository on Linux and
+  Windows, how updating works, and package installs.
+
 ## [0.8.0] — 2026-12-17 — Frame Warp with NVIDIA Reflex 2 latewarp
 
 ### Changed

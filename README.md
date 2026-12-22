@@ -6,6 +6,98 @@
 > GTK4 / libadwaita control window with a system tray, in-game ON / OFF and compare labels, and an FPS
 > monitor. What changed is listed in [MERGE_NOTES.md](MERGE_NOTES.md).
 
+## Install and update Enhanced
+
+Enhanced lives at **https://github.com/iceM0nger/DLSS5VKLayer-Enhanced** (branch `enhanced`). Releases
+are tagged `x.y.z-1` and listed under [Releases](https://github.com/iceM0nger/DLSS5VKLayer-Enhanced/releases);
+what each one changed is in [CHANGELOG.md](CHANGELOG.md).
+
+The NVIDIA DLLs are not part of this repository. Import them once from the window (gear menu -> **NGX
+binaries**) or see [NVIDIA NGX DLLs](#nvidia-ngx-dlls).
+
+### Linux: install from the repository
+
+On Arch, CachyOS and other Arch-based systems, install the build tools first:
+
+```bash
+pala -S --needed base-devel git clang llvm meson ninja mingw-w64-gcc lib32-glibc lib32-gcc-libs qt6-base qt6-tools gtk4 libadwaita
+```
+
+Then clone, build and install for your user (everything goes to `~/.local`, no root needed):
+
+```bash
+git clone -b enhanced https://github.com/iceM0nger/DLSS5VKLayer-Enhanced.git
+cd DLSS5VKLayer-Enhanced
+tools/meson-build.sh && ./local_install.sh
+```
+
+Keep the clone: it is where updates are built. Make sure `~/.local/bin` is in your `PATH`, then start
+the window with `dlssnr-gui-gtk` (or from the app menu).
+
+### Linux: updating
+
+The first install turns on a daily check for new releases. When one is out, the window shows a
+yellow **NEW BUILD** mark at the top (and the tray icon blinks). Click it to read what changed, then
+**Update now**: a terminal fetches the release, builds it, installs it and restarts the helper and the
+windows. Restart running games to load the new layer.
+
+The same from a terminal:
+
+```bash
+dlssnr-update check
+```
+
+```bash
+dlssnr-update apply
+```
+
+How often it checks, and whether it follows tagged releases (the default) or every pushed commit, is
+set in the window's **Settings -> Updates**, or with `dlssnr-update set interval daily` and
+`dlssnr-update set follow releases`.
+
+By hand, in the clone:
+
+```bash
+git pull --ff-only && tools/meson-build.sh && ./local_install.sh
+```
+
+The updater never overwrites your own work: a clone with local commits, or local changes in files the
+update touches, is left alone, and the notice says why.
+
+### Linux: installed by the package manager
+
+On Arch or FrostLion OS, install from the [frostlion] repo and update with `pala -Syu`.
+<!-- TODO: the [frostlion] repo URL, once it is public (beta). -->
+
+When the layer is installed by a package (its manifest in `/usr/share/vulkan/implicit_layer.d` and its
+library in `/usr/lib`, both owned by the package), `dlssnr-update` never downloads or replaces files.
+It still looks for new releases, and the notice says: *Update available: it comes with the system
+update. Run `pala -Syu`.* Don't mix the two: a user install in `~/.local` is the one that updates
+itself, and it takes over from a package install.
+
+For packagers: after `tools/meson-build.sh`, install into a staging root with
+
+```bash
+DESTDIR="$pkgdir" ./local_install.sh --prefix /usr
+```
+
+It installs the 64-bit and 32-bit layers, both manifests, the helper, the windows and `dlssnr-update`,
+and nothing per user.
+
+### Windows
+
+Download `dlssnr-windows-x.y.z-1.zip` from the newest
+[release](https://github.com/iceM0nger/DLSS5VKLayer-Enhanced/releases/latest), unpack it, and in the
+unpacked folder run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Updates work like on Linux: the window's **NEW BUILD** mark, then **Update now**, which downloads the
+new zip and installs it (`update.ps1 apply` does the same). No Administrator is needed. See
+[WINDOWS_PORT.md](WINDOWS_PORT.md) for details.
+
 # DLSS5VKLayer
 
 **English** · [简体中文](README.zh-CN.md)

@@ -1,15 +1,38 @@
 #!/bin/bash
 set -euo pipefail
 
-LIBDIR="$HOME/.local/lib/dlssnr"
-BINDIR="$HOME/.local/bin"
-DATADIR="$HOME/.local/share"
+# Installs the build in build/ (tools/meson-build.sh).
+#
+#   ./local_install.sh                         into ~/.local, for this user (what the updater does)
+#   DESTDIR="$pkgdir" ./local_install.sh --prefix /usr
+#                                              for a package: the same files under $DESTDIR/usr, with the
+#                                              manifests and menu entries naming /usr; nothing per-user
+#                                              (no installed.ini, no update timer, no desktop caches), so the
+#                                              package manager owns the install and dlssnr-update stands aside.
+PREFIX=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) PREFIX="${2:?--prefix needs a directory}"; shift ;;
+    --prefix=*) PREFIX="${1#*=}" ;;
+    -h|--help) sed -n '4,10p' "$0"; exit 0 ;;
+    *) echo "local_install.sh: unknown option $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+DESTDIR="${DESTDIR:-}"
+ROOT="${PREFIX:-$HOME/.local}"
+
+# Where the files are when installed (named in the manifests and menu entries), and where they are written.
+LIBDIR="$ROOT/lib/dlssnr"
+BINDIR="$ROOT/bin"
+DATADIR="$ROOT/share"
 DOCDIR="$DATADIR/doc/dlssnr"
 MANIFEST_DIR="$DATADIR/vulkan/implicit_layer.d"
 APP_DIR="$DATADIR/applications"
+D="$DESTDIR"
 
-mkdir -p "$LIBDIR/layer" "$LIBDIR/layer32" "$LIBDIR/helper" "$LIBDIR/bin"
-mkdir -p "$BINDIR" "$MANIFEST_DIR" "$APP_DIR" "$DOCDIR"
+mkdir -p "$D$LIBDIR/layer" "$D$LIBDIR/layer32" "$D$LIBDIR/helper" "$D$LIBDIR/bin"
+mkdir -p "$D$BINDIR" "$D$MANIFEST_DIR" "$D$APP_DIR" "$D$DOCDIR"
 
 # Replace by rename, never by writing over the file in place.
 #
@@ -20,7 +43,7 @@ mkdir -p "$BINDIR" "$MANIFEST_DIR" "$APP_DIR" "$DOCDIR"
 # picks the new one up next time it starts. It also means an install no longer fails merely because
 # the GUI happens to be open.
 install_file() {
-  src="$1"; dst="$2"
+  src="$1"; dst="$D$2"
   cp -a "$src" "$dst.new.$$"
   mv -f "$dst.new.$$" "$dst"
 }
@@ -38,7 +61,7 @@ install_file packaging/dlssnr.desktop "$APP_DIR/dlssnr.desktop"
 
 # The app icon (green: helper running, grey: stopped) and the project logo.
 ICON_DIR="$DATADIR/icons/hicolor/scalable/apps"
-mkdir -p "$ICON_DIR"
+mkdir -p "$D$ICON_DIR"
 install_file packaging/icons/io.github.dlss5vklayer.gui.svg "$ICON_DIR/io.github.dlss5vklayer.gui.svg"
 install_file packaging/icons/io.github.dlss5vklayer.gui-off.svg "$ICON_DIR/io.github.dlss5vklayer.gui-off.svg"
 # The same two in a yellow glow with a badge: the tray blinks to them while a new build is offered.
@@ -53,31 +76,38 @@ if [ -f build/native/gui_gtk/dlssnr_gui_gtk ]; then
   # Named after the app id, so a Wayland desktop matches the window and its tray icon to this entry.
   # The entry from earlier builds (dlssnr-gtk.desktop) is replaced by it.
   install_file packaging/dlssnr-gtk.desktop "$APP_DIR/io.github.dlss5vklayer.gui.desktop"
-  if [ -f "$APP_DIR/dlssnr-gtk.desktop" ]; then mv -f "$APP_DIR/dlssnr-gtk.desktop" "$APP_DIR/dlssnr-gtk.desktop.old"; fi
-  chmod 755 "$BINDIR/dlssnr-gui-gtk"
+  if [ -f "$D$APP_DIR/dlssnr-gtk.desktop" ]; then mv -f "$D$APP_DIR/dlssnr-gtk.desktop" "$D$APP_DIR/dlssnr-gtk.desktop.old"; fi
+  chmod 755 "$D$BINDIR/dlssnr-gui-gtk"
 fi
 
-ln -sf ../lib/dlssnr/bin/runner_probe "$BINDIR/dlssnr-runner-probe"
-ln -sf ../lib/dlssnr/bin/dlssnr-shmctl "$BINDIR/dlssnr-shmctl"
+ln -sf ../lib/dlssnr/bin/runner_probe "$D$BINDIR/dlssnr-runner-probe"
+ln -sf ../lib/dlssnr/bin/dlssnr-shmctl "$D$BINDIR/dlssnr-shmctl"
 
 sed -e "s#./libVkLayer_NV_dlssnr.so#$LIBDIR/layer/libVkLayer_NV_dlssnr.so#" \
     -e 's#"implementation_version"#"library_arch": "64",\n    "implementation_version"#' \
-    layer_linux/manifest/VK_LAYER_NV_dlssnr.json > "$MANIFEST_DIR/VK_LAYER_NV_dlssnr.x86_64.json"
+    layer_linux/manifest/VK_LAYER_NV_dlssnr.json > "$D$MANIFEST_DIR/VK_LAYER_NV_dlssnr.x86_64.json"
 sed -e "s#./libVkLayer_NV_dlssnr.so#$LIBDIR/layer32/libVkLayer_NV_dlssnr.so#" \
     -e 's#"VK_LAYER_NV_dlssnr"#"VK_LAYER_NV_dlssnr_32"#' \
     -e 's#"implementation_version"#"library_arch": "32",\n    "implementation_version"#' \
-    layer_linux/manifest/VK_LAYER_NV_dlssnr.json > "$MANIFEST_DIR/VK_LAYER_NV_dlssnr.i686.json"
+    layer_linux/manifest/VK_LAYER_NV_dlssnr.json > "$D$MANIFEST_DIR/VK_LAYER_NV_dlssnr.i686.json"
 
-chmod 755 "$BINDIR/dlssnr-helper" "$BINDIR/dlssnr-update" "$BINDIR/dlssnr-gui" "$LIBDIR/bin/runner_probe" "$LIBDIR/bin/dlssnr-shmctl"
-chmod 755 "$LIBDIR/layer/libVkLayer_NV_dlssnr.so" "$LIBDIR/layer32/libVkLayer_NV_dlssnr.so"
-chmod 755 "$LIBDIR/helper/dlssnr_helper.exe"
+chmod 755 "$D$BINDIR/dlssnr-helper" "$D$BINDIR/dlssnr-update" "$D$BINDIR/dlssnr-gui" "$D$LIBDIR/bin/runner_probe" "$D$LIBDIR/bin/dlssnr-shmctl"
+chmod 755 "$D$LIBDIR/layer/libVkLayer_NV_dlssnr.so" "$D$LIBDIR/layer32/libVkLayer_NV_dlssnr.so"
+chmod 755 "$D$LIBDIR/helper/dlssnr_helper.exe"
 
 # The menu entries name the programs by their full path: the desktop session's PATH often lacks
 # ~/.local/bin, so a bare "dlssnr-gui" fails from the menu while it works in a terminal.
-sed -i -e "s#^Exec=dlssnr-gui\$#Exec=$BINDIR/dlssnr-gui#" "$APP_DIR/dlssnr.desktop"
-if [ -f "$APP_DIR/io.github.dlss5vklayer.gui.desktop" ]; then
+sed -i -e "s#^Exec=dlssnr-gui\$#Exec=$BINDIR/dlssnr-gui#" "$D$APP_DIR/dlssnr.desktop"
+if [ -f "$D$APP_DIR/io.github.dlss5vklayer.gui.desktop" ]; then
   sed -i -e "s#^Exec=dlssnr-gui-gtk#Exec=$BINDIR/dlssnr-gui-gtk#" \
-         -e "s#^TryExec=dlssnr-gui-gtk#TryExec=$BINDIR/dlssnr-gui-gtk#" "$APP_DIR/io.github.dlss5vklayer.gui.desktop"
+         -e "s#^TryExec=dlssnr-gui-gtk#TryExec=$BINDIR/dlssnr-gui-gtk#" "$D$APP_DIR/io.github.dlss5vklayer.gui.desktop"
+fi
+
+# A package install stops here: the desktop caches, installed.ini and the update timer are the user's, and
+# the package manager owns these files (dlssnr-update sees that and leaves updates to pala -Syu).
+if [ -n "$PREFIX" ]; then
+  echo "DLSS5-NR-VKLayer Enhanced installed to ${DESTDIR}${PREFIX}"
+  exit 0
 fi
 
 # Let the desktop pick up the new menu entries and icon now rather than at the next login.

@@ -9,6 +9,11 @@
 # the check fetches (the working tree is never touched) and compares. "apply" fast-forwards, builds,
 # installs and restarts the helper and both windows. A clone with local commits, or local changes in the
 # files an update touches, is left alone and the notice says why.
+#
+# Package installs (the layer's manifest in /usr/share/vulkan/implicit_layer.d and its library in /usr/lib,
+# both owned by a package, e.g. from the [frostlion] repo): this never downloads or replaces their files.
+# It still looks for a newer release tag and says that it comes with the system update (pala -Syu). A user
+# install in ~/.local keeps updating itself as above.
 set -uo pipefail
 
 PROG=dlssnr-update
@@ -81,6 +86,57 @@ envmod_dir() {
 }
 
 is_clone() { [ -n "$1" ] && git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+# Where releases are looked up for a package install (there is no clone to fetch): update.ini's release_url.
+RELEASE_URL_DEFAULT="https://github.com/iceM0nger/DLSS5VKLayer-Enhanced.git"
+
+# Prints the package that owns the layer when a package manager installed it, else fails. A user install
+# (a manifest in ~/.local) is the one the user updates, so it wins over a system one. Managed means the
+# manifest is under /usr/share and its library under /usr/lib (not /usr/local), and the package database
+# owns both. (pacman is asked directly here: it is what pala drives, and it is on every Arch system.)
+managed_layer() {
+  local user_manifest="${XDG_DATA_HOME:-$HOME/.local/share}/vulkan/implicit_layer.d/VK_LAYER_NV_dlssnr.x86_64.json"
+  [ -f "$user_manifest" ] && return 1
+  command -v pacman >/dev/null 2>&1 || return 1
+  local m so pkg
+  for m in /usr/share/vulkan/implicit_layer.d/VK_LAYER_NV_dlssnr.x86_64.json \
+           /usr/share/vulkan/implicit_layer.d/VK_LAYER_NV_dlssnr.json; do
+    [ -f "$m" ] || continue
+    so="$(sed -n 's/.*"library_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$m" | head -1)"
+    case "$so" in /usr/lib/*|/usr/lib64/*) ;; *) continue ;; esac
+    [ -f "$so" ] || continue
+    pkg="$(pacman -Qqo "$m" 2>/dev/null)" || continue
+    pacman -Qqo "$so" >/dev/null 2>&1 || continue
+    printf '%s' "$pkg"
+    return 0
+  done
+  return 1
+}
+
+# A package install: what is installed (the package's version) against the newest release tag. Sets the
+# same R_* as check_repo; R_STATE is "system" when a newer release is out (it comes with pala -Syu), never
+# "update", so nothing here downloads or installs.
+check_managed() {  # package
+  local pkg="$1" url latest
+  R_STATE=error; R_NOTE=""; R_TO=""; R_TARGET=""; R_COUNT=0
+  R_FROM="$(pacman -Q "$pkg" 2>/dev/null | awk '{print $2}')"
+  R_FROM="${R_FROM#*:}"; R_FROM="${R_FROM%-*}"
+  url="$(ini_get "$CONFIG" release_url)"; [ -n "$url" ] || url="$RELEASE_URL_DEFAULT"
+  latest="$(timeout 60 git ls-remote --tags --refs "$url" 2>/dev/null | sed 's#.*refs/tags/##' |
+            grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$' | sed 's/^v//; s/-[0-9]*$//' | sort -V | tail -1)"
+  if [ -z "$latest" ]; then
+    R_NOTE="installed by the package manager ($pkg); could not reach $url to look for a newer release"
+    return
+  fi
+  R_TO="$latest"
+  if [ -n "$R_FROM" ] && [ "$(printf '%s\n%s\n' "$R_FROM" "$latest" | sort -V | tail -1)" = "$R_FROM" ]; then
+    R_STATE=current
+    R_NOTE="installed by the package manager ($pkg)"
+    return
+  fi
+  R_STATE=system
+  R_NOTE="it comes with the system update: run pala -Syu"
+}
 
 # ── one program's check ──────────────────────────────────────────────────────
 #
@@ -205,14 +261,25 @@ check_locked() {
     if [ -z "$vinst" ] && is_clone "$vdir"; then
       vinst="$(sed -n 's/^#define DLSSNR_VERSION "\(.*\)"/\1/p' "$vdir/common/version.h" 2>/dev/null)"
     fi
-    if [ -n "$vdir" ]; then
+    local vpkg=""
+    if vpkg="$(managed_layer)"; then
+      vdir=""
+      check_managed "$vpkg"
+      vinst="$R_FROM"
+    elif [ -n "$vdir" ]; then
       check_repo "$vdir" "$follow" "$vinst" "$(ini_get "$INSTALLED" commit)"
     else
       R_STATE=absent; R_NOTE="install location unknown (run local_install.sh once)"; R_FROM="$vinst"; R_TO=""; R_TARGET=""; R_COUNT=0
     fi
+    printf 'vklayer_package=%s\n' "$vpkg"
     printf 'vklayer_dir=%s\nvklayer_state=%s\nvklayer_note=%s\nvklayer_installed=%s\nvklayer_latest=%s\nvklayer_target=%s\nvklayer_commits=%s\n' \
       "$vdir" "$R_STATE" "$R_NOTE" "$R_FROM" "$R_TO" "$R_TARGET" "$R_COUNT"
     if [ "$R_STATE" = update ]; then any=1; notes_for "DLSS5-NR-VKLayer Enhanced $R_TO" "$vdir" "$R_TARGET" "$vinst" >> "$ntmp"; fi
+    if [ "$R_STATE" = system ]; then
+      any=1
+      printf '# DLSS5-NR-VKLayer Enhanced %s\n\nInstalled by the package manager (%s, %s). The new version comes with the system update:\n\n    pala -Syu\n\n' \
+        "$R_TO" "$vpkg" "$R_FROM" >> "$ntmp"
+    fi
 
     # ENV_MOD runs from its clone: what is checked out is what runs.
     edir="$(envmod_dir)"
@@ -254,6 +321,8 @@ headline() {
   if [ "$(ini_get "$STATE" vklayer_state)" = update ]; then
     v="$(ini_get "$STATE" vklayer_latest)"
     case "$v" in *commit*) out="DLSS5-NR-VKLayer: $v" ;; *) out="$v available" ;; esac
+  elif [ "$(ini_get "$STATE" vklayer_state)" = system ]; then
+    out="$(ini_get "$STATE" vklayer_latest) available: it comes with the system update. Run pala -Syu"
   fi
   if [ "$(ini_get "$STATE" envmod_state)" = update ]; then
     e="ENV_MOD: $(ini_get "$STATE" envmod_latest)"
@@ -303,6 +372,16 @@ cmd_apply() {
   local vs es vdir edir games ans ok=1 did=0
   vs="$(ini_get "$STATE" vklayer_state)"; es="$(ini_get "$STATE" envmod_state)"
   vdir="$(ini_get "$STATE" vklayer_dir)"; edir="$(ini_get "$STATE" envmod_dir)"
+  # A package install is never touched here: its files belong to the package manager.
+  if [ -n "$(ini_get "$STATE" vklayer_package)" ]; then
+    say ""
+    say "DLSS5-NR-VKLayer Enhanced is installed by the package manager ($(ini_get "$STATE" vklayer_package))."
+    if [ "$vs" = system ]; then
+      say "$(ini_get "$STATE" vklayer_latest) is out: it comes with the system update. Run: pala -Syu"
+    else
+      say "Its updates come with the system update (pala -Syu)."
+    fi
+  fi
   if [ "$vs" != update ] && [ "$es" != update ]; then
     say "Nothing to install."
     return 0

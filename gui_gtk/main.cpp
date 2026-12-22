@@ -6131,6 +6131,9 @@ std::string Headline(const std::vector<std::pair<std::string, std::string>>& st)
     if (Get(st, "vklayer_state") == "update") {
         const std::string v = Get(st, "vklayer_latest");
         out = v.find("commit") != std::string::npos ? "DLSS5-NR-VKLayer: " + v : v + " available";
+    } else if (Get(st, "vklayer_state") == "system") {
+        // Installed by the package manager: the update comes with the system's, not from here.
+        out = Get(st, "vklayer_latest") + " available: it comes with the system update. Run pala -Syu";
     }
     if (Get(st, "envmod_state") == "update") {
         const std::string v = Get(st, "envmod_latest");
@@ -6220,7 +6223,9 @@ void Refresh() {
         SetText(g_notes, checked.empty() ? std::string("No check for a newer build yet.")
                                          : "No newer build found (checked " + checked + ").");
     }
-    gtk_widget_set_visible(g_updateBtn, g_offered);
+    // Update now only for what dlssnr-update installs itself; a package install updates with pala -Syu.
+    const bool installable = Get(kv, "vklayer_state") == "update" || Get(kv, "envmod_state") == "update";
+    gtk_widget_set_visible(g_updateBtn, g_offered && installable);
     if (g_header) {
         if (g_offered) gtk_widget_add_css_class(g_header, "update-offered");
         else gtk_widget_remove_css_class(g_header, "update-offered");

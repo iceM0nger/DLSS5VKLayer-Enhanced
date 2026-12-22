@@ -1472,3 +1472,18 @@ FrameWarpVk shift now, OSD line SHIFT), LatewarpStamp runs while want 2 or (want
 line from latewarpState with NEEDS NR ON. GUI: FrozenRow removed, rows LinuxOnlyRow, new texts, Field of
 view row, status from latewarpState.
 
+
+## Package installs stand aside from the updater (2026-12-23)
+
+Asked for by the FrostLion OS work (a [frostlion] pacman repo is planned). `tools/dlssnr-update`:
+`managed_layer` finds a system manifest under /usr/share whose library_path is under /usr/lib (not
+/usr/local) and asks `pacman -Qqo` whether a package owns both; a manifest in ~/.local wins. Then
+`check_managed` compares the package version (`pacman -Q`) with the newest release tag from
+`git ls-remote` (update.ini `release_url`, default this repo) and writes `vklayer_state=system` and
+`vklayer_package`. `apply` installs nothing for it; the headline (script and window) reads
+"x.y.z available: it comes with the system update. Run pala -Syu", and the window shows no Update now
+button unless something is installable. User-facing text says pala, never pacman.
+`local_install.sh` gained `--prefix` and `DESTDIR`; with a prefix it skips the per-user steps
+(installed.ini, timer, desktop caches). Tested in a scratch tree with a fake pacman: current, newer
+release, apply, user install present, unreachable URL; and both install modes with dummy build files.
+README has an install and update section for this repository.
