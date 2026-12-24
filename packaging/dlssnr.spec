@@ -3,7 +3,7 @@
 %global _include_debuginfo_sources 0
 # Overridable version (packaging/make-dist.sh passes these from
 # DLSSNR_VERSION/DLSSNR_RELEASE via --define; defaults keep local builds working).
-%{!?dlssnr_version: %global dlssnr_version 0.8.0}
+%{!?dlssnr_version: %global dlssnr_version 0.8.1}
 %{!?dlssnr_release: %global dlssnr_release 1}
 %global pkg_release %{dlssnr_release}
 
@@ -83,6 +83,9 @@ fi
 /sbin/ldconfig || :
 
 %changelog
+* Thu Dec 24 2026 DLSS5-NR-VKLayer Enhanced - 0.8.1-1
+- The updater leaves package-manager installs alone; local_install.sh --prefix and DESTDIR; README install guide.
+
 * Thu Dec 17 2026 DLSS5-NR-VKLayer Enhanced - 0.8.0-1
 - Frame Warp is now NVIDIA Reflex 2 latewarp (user-supplied nvngx_latewarp.dll), set up from the window.
 

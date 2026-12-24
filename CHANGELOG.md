@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-24 — Package installs and an install guide
+
 - Updates: when a package manager installed the layer (its manifest in /usr/share/vulkan/implicit_layer.d
   and its library in /usr/lib, both owned by a package), `dlssnr-update` never downloads or replaces
   files. It still looks for new releases, and the NEW BUILD notice says the update comes with the system
