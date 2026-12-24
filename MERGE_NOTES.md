@@ -1487,3 +1487,6 @@ button unless something is installable. User-facing text says pala, never pacman
 (installed.ini, timer, desktop caches). Tested in a scratch tree with a fake pacman: current, newer
 release, apply, user install present, unreachable URL; and both install modes with dummy build files.
 README has an install and update section for this repository.
+
+README screenshots (2026-12-24): `docs/screenshots/`. The `window-*.png` pages are the real 0.8.1 window rendered
+off-screen with default settings and a neutral home folder; the `game-*.webp` ones are from the user's own play.

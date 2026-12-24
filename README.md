@@ -6,6 +6,27 @@
 > GTK4 / libadwaita control window with a system tray, in-game ON / OFF and compare labels, and an FPS
 > monitor. What changed is listed in [MERGE_NOTES.md](MERGE_NOTES.md).
 
+## Screenshots
+
+**In game** (Atomic Heart, DX12 through VKD3D-Proton, 3440x1440, RTX 5080): neural rendering on, with the
+in-game OSD.
+
+![Atomic Heart with neural rendering on and the in-game OSD](docs/screenshots/game-osd.webp)
+
+**Frame generation 4x**: 104 fps on screen, 26 from the game and 78 generated.
+
+![The OSD with 4x frame generation](docs/screenshots/game-frame-generation.webp)
+
+**The control window**
+
+![Info page: status, FPS and frame pacing](docs/screenshots/window-info.png)
+
+| Rendering | Tuning |
+| --- | --- |
+| [![Rendering page](docs/screenshots/window-rendering.png)](docs/screenshots/window-rendering.png) | [![Tuning page](docs/screenshots/window-tuning.png)](docs/screenshots/window-tuning.png) |
+| **Inspect** | **Settings** |
+| [![Inspect page](docs/screenshots/window-inspect.png)](docs/screenshots/window-inspect.png) | [![Settings page](docs/screenshots/window-settings.png)](docs/screenshots/window-settings.png) |
+
 ## Install and update Enhanced
 
 Enhanced lives at **https://github.com/iceM0nger/DLSS5VKLayer-Enhanced** (branch `enhanced`). Releases

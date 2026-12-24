@@ -7,6 +7,8 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+- README: screenshots of the in-game OSD, frame generation and the control window.
+
 ## [0.8.1] — 2026-12-24 — Package installs and an install guide
 
 - Updates: when a package manager installed the layer (its manifest in /usr/share/vulkan/implicit_layer.d
