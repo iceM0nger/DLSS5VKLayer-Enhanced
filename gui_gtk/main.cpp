@@ -2637,6 +2637,127 @@ gboolean OnPerfTick(gpointer) {
     return G_SOURCE_CONTINUE;
 }
 
+// Decorative light only. The Info page's status card remains the source of live data.
+void DrawCores(cairo_t* cr, int w, int h, double t, bool dark) {
+    constexpr double tau = 6.283185307179586;
+    const double gutter = (w - (h - 20) * 3.75) * .5;
+    if (gutter < 38 || h < 40) return;
+    const double r = std::min(gutter * .255, h * .245);
+    for (int side : {-1, 1}) {
+        cairo_save(cr);
+        cairo_translate(cr, side < 0 ? 0 : w, h * .5);
+        cairo_scale(cr, -side, 1);
+        cairo_rectangle(cr, 2, -h * .43, gutter - 3, h * .86);
+        cairo_clip(cr);
+        auto ink = [&](double alpha) {
+            cairo_set_source_rgba(cr, dark ? .60 : .17, dark ? 1 : .48, dark ? .13 : .04, alpha);
+        };
+        auto light = [&](double x, double y, double radius, double power) {
+            auto* p = cairo_pattern_create_radial(x, y, 0, x, y, radius);
+            cairo_pattern_add_color_stop_rgba(p, 0, .74, 1, .24, power);
+            cairo_pattern_add_color_stop_rgba(p, .32, .36, 1, .05, power * .35);
+            cairo_pattern_add_color_stop_rgba(p, 1, .24, .93, .12, 0);
+            cairo_set_source(cr, p);
+            cairo_pattern_destroy(p);
+            cairo_rectangle(cr, x - radius, y - radius, 2 * radius, 2 * radius);
+            cairo_fill(cr);
+        };
+        const double cx = gutter * .48;
+        const double phase = t * .85 + side * .7;
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        // Parallel PCB tracks carry staggered packets toward the centre logo.
+        for (int i = -4; i <= 4; ++i) {
+            const double a = i * h * .082, b = i * h * .046;
+            const double bend = cx + r * 1.14 - std::abs(i) * 3;
+            const double len = std::abs(a - b);
+            cairo_move_to(cr, 0, a);
+            cairo_line_to(cr, bend, a);
+            cairo_line_to(cr, bend + len, b);
+            cairo_line_to(cr, gutter, b);
+            ink(.22 + .1 * std::cos(i + phase));
+            cairo_set_line_width(cr, .85);
+            cairo_stroke(cr);
+            const double x = std::fmod(t * (62 + i * 4) + (i + 5) * 89., gutter);
+            const double y = len ? a + (b - a) * std::clamp((x - bend) / len, 0., 1.) : a;
+            light(x, y, 10, .72);
+            cairo_arc(cr, x, y, 1.45, 0, tau);
+            ink(.98);
+            cairo_fill(cr);
+        }
+        cairo_translate(cr, cx, 0);
+        light(0, 0, r * 1.85, .58);
+        cairo_arc(cr, 0, 0, r, 0, tau);
+        cairo_set_source_rgba(cr, .02, .10, .045, dark ? .94 : .8);
+        cairo_fill(cr);
+        // Project a spinning, tilted sphere. Bright near-side edges stand
+        // out against a dim back hemisphere, even on the light theme.
+        struct Point { double x, y, z; };
+        Point grid[9][14];
+        const double tilt = .38 * std::sin(phase * .76);
+        for (int j = 0; j < 9; ++j) {
+            const double lat = (j - 4) * tau / 16;
+            for (int k = 0; k < 14; ++k) {
+                const double lon = k * tau / 14 + phase + j * .12;
+                const double x = std::cos(lat) * std::cos(lon);
+                const double y = std::sin(lat);
+                const double z = std::cos(lat) * std::sin(lon);
+                grid[j][k] = {r*x, r*(y*std::cos(tilt) - z*std::sin(tilt)),
+                              y*std::sin(tilt) + z*std::cos(tilt)};
+            }
+        }
+        cairo_set_line_width(cr, .85);
+        for (int j = 0; j < 8; ++j) {
+            for (int k = 0; k < 14; ++k) {
+                const auto p = grid[j][k], q = grid[j][(k+1)%14], v = grid[j+1][k];
+                const double depth = std::max(0., p.z);
+                cairo_move_to(cr, q.x, q.y);
+                cairo_line_to(cr, p.x, p.y);
+                cairo_line_to(cr, v.x, v.y);
+                ink(.13 + depth * .62);
+                cairo_stroke(cr);
+                if (depth > .18 && (j+k)%3 == 0) {
+                    cairo_arc(cr, p.x, p.y, .6 + depth, 0, tau);
+                    cairo_set_source_rgba(cr, .85, 1, .62, .96);
+                    cairo_fill(cr);
+                }
+            }
+        }
+        for (int ring = 0; ring < 2; ++ring) {
+            const double angle = phase * (ring ? -1.6 : 1.25);
+            const double radius = r * (1.13 + .15 * ring);
+            for (int n = 0; n < 3; ++n) {
+                const double start = angle + n * tau / 3;
+                cairo_arc(cr, 0, 0, radius, start, start + (ring ? .89 : 1.68));
+                cairo_set_line_width(cr, ring ? 1.8 : 1);
+                ink(ring ? .54 : .87);
+                cairo_stroke(cr);
+            }
+            light(radius * std::cos(angle), radius * std::sin(angle), 9, 1);
+        }
+        cairo_restore(cr);
+    }
+}
+
+struct CoreClock { gint64 last = 0; double time = 0; };
+
+gboolean AdvanceCores(GtkWidget* area, GdkFrameClock* clock, gpointer data) {
+    auto& timer = *static_cast<CoreClock*>(data);
+    const gint64 now = gdk_frame_clock_get_frame_time(clock);
+    if (now - timer.last < 33000) return G_SOURCE_CONTINUE;
+    const auto delta = now - timer.last;
+    timer.last = now;
+    GtkRoot* root = gtk_widget_get_root(area);
+    if (!GTK_IS_WINDOW(root) || !gtk_window_is_active(GTK_WINDOW(root)) ||
+        gtk_widget_get_width(area) < 640) return G_SOURCE_CONTINUE;
+    gboolean animate = TRUE;
+    g_object_get(gtk_widget_get_settings(area), "gtk-enable-animations", &animate, nullptr);
+    if (animate) {
+        timer.time += std::min(.1, delta / 1e6);
+        gtk_widget_queue_draw(area);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 GtkWidget* g_logo = nullptr;
 
 // Draws whichever logo suits the current style; called again when the style switches light/dark.
@@ -2758,7 +2879,22 @@ void BuildInfo(GtkWidget* stack) {
     gtk_widget_set_hexpand(g_logo, TRUE);
     gtk_widget_set_margin_top(g_logo, 4);
     gtk_widget_add_css_class(g_logo, "logo-banner");
-    gtk_box_append(GTK_BOX(page), g_logo);
+    GtkWidget* frame = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(frame), g_logo);
+    GtkWidget* cores = gtk_drawing_area_new();
+    gtk_widget_set_can_target(cores, FALSE);
+    gtk_widget_set_margin_top(cores, 4);
+    gtk_overlay_add_overlay(GTK_OVERLAY(frame), cores);
+    g_object_bind_property(g_logo, "visible", frame, "visible", G_BINDING_SYNC_CREATE);
+    auto* timer = new CoreClock;
+    g_object_set_data_full(G_OBJECT(cores), "clock", timer, [](gpointer p) { delete static_cast<CoreClock*>(p); });
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(cores),
+        [](GtkDrawingArea*, cairo_t* cr, int w, int h, gpointer data) {
+            DrawCores(cr, w, h, static_cast<CoreClock*>(data)->time,
+                      adw_style_manager_get_dark(adw_style_manager_get_default()));
+        }, timer, nullptr);
+    gtk_widget_add_tick_callback(cores, AdvanceCores, timer, nullptr);
+    gtk_box_append(GTK_BOX(page), frame);
     UpdateLogo();
     g_signal_connect(adw_style_manager_get_default(), "notify::dark", G_CALLBACK(OnStyleDark), nullptr);
     {
@@ -5805,6 +5941,29 @@ std::string BuildCss() {
         "radial-gradient(ellipse 130px 50px at 150px 50%, alpha(#ffd60a, .22), transparent), "
         "linear-gradient(90deg, alpha(#76b900, .16), alpha(#76b900, .05) 30%, transparent 55%, "
         "alpha(#76b900, .04) 85%, alpha(#76b900, .10)); }\n"
+        R"FROST(
+@keyframes frost-dlss {
+  from { background-position: 0% 50%, 100% 50%, -40% 50%, 8% 100%, center, center; }
+  to { background-position: 100% 50%, 0% 50%, 140% 50%, 92% 100%, center, center; }
+}
+headerbar.dlss-header {
+  background-image: radial-gradient(ellipse 50% 100% at 50% 100%, alpha(#afff42, .31), transparent),
+    radial-gradient(ellipse 50% 95% at 50% 0%, alpha(#50df93, .24), transparent),
+    linear-gradient(64deg, transparent 26%, alpha(#afff42, .08) 47%, alpha(#afff42, .26) 49%, transparent 50%, alpha(#50df93, .11) 55%, transparent 72%),
+    radial-gradient(ellipse 50% 100% at 50% 100%, alpha(#afff42, .95), transparent),
+    none, linear-gradient(98deg, alpha(#50df93, .17), transparent 49%, alpha(#afff42, .10));
+  background-repeat: no-repeat;
+  background-size: 58% 100%, 48% 100%, 35% 100%, 24% 2px, 100% 100%, 100% 100%;
+  background-position: 0% 50%, 100% 50%, -40% 50%, 8% 100%, center, center;
+  animation: frost-dlss 8s ease-in-out infinite alternate;
+}
+headerbar.dlss-header:backdrop { animation-play-state: paused; }
+headerbar.dlss-header.update-offered { background-image: radial-gradient(ellipse 50% 100% at 50% 100%, alpha(#afff42, .31), transparent),
+    radial-gradient(ellipse 50% 95% at 50% 0%, alpha(#50df93, .24), transparent),
+    linear-gradient(64deg, transparent 26%, alpha(#afff42, .08) 47%, alpha(#afff42, .26) 49%, transparent 50%, alpha(#50df93, .11) 55%, transparent 72%),
+    radial-gradient(ellipse 50% 100% at 50% 100%, alpha(#afff42, .95), transparent),
+    radial-gradient(ellipse 130px 50px at 150px 50%, alpha(#ffd60a, .22), transparent), linear-gradient(98deg, alpha(#50df93, .17), transparent 49%, alpha(#afff42, .10)); }
+)FROST"
         // The NEW BUILD mark: yellow, glowing softly.
         "@keyframes new-build-glow { from { text-shadow: 0 0 4px alpha(#ffd60a, .55); } "
         "to { text-shadow: 0 0 10px alpha(#ffd60a, .95), 0 0 18px alpha(#ffb000, .55); } }\n"
