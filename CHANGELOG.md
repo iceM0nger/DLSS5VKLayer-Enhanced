@@ -7,6 +7,14 @@ entry (what was measured, why it was done that way) is in `MERGE_NOTES.md`.
 
 ## [Unreleased]
 
+## [0.8.2] — 2026-12-27 — Animated banner and title bar
+
+- Window: the Info page's banner has an animated energy core on each side of the logo, a turning sphere with
+  light running along circuit tracks toward the logo. It is decoration only; the status card below still shows
+  the live data. On a narrow window the cores are left out.
+- Window: soft green light moves across the title bar. The NEW BUILD glow still shows on top of it.
+- Both stop moving while the window is not the active one (in a game), and when animations are turned off in
+  the desktop's settings. ENV_MOD gets the matching title bar and banner.
 - README: screenshots of the in-game OSD, frame generation and the control window.
 
 ## [0.8.1] — 2026-12-24 — Package installs and an install guide

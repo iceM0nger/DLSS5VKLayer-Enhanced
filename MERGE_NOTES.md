@@ -1490,3 +1490,11 @@ README has an install and update section for this repository.
 
 README screenshots (2026-12-24): `docs/screenshots/`. The `window-*.png` pages are the real 0.8.1 window rendered
 off-screen with default settings and a neutral home folder; the `game-*.webp` ones are from the user's own play.
+
+## Animated banner and title bar (2026-12-27, art by Snippy)
+
+`gui_gtk/main.cpp`: `DrawCores` (cairo, in a drawing area laid over the logo, no pointer input) and
+`AdvanceCores`, a tick callback capped at about 30 redraws per second that advances only while the window is
+active, at least 640 px wide and `gtk-enable-animations` is on. The title bar is the `frost-dlss` CSS animation,
+paused in `:backdrop`. Checked off-screen in dark and light style: compiles, no CSS parser warnings.
+Known: the tick callback itself still runs every display frame while the window is visible, also when paused.
